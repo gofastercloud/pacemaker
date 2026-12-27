@@ -1,0 +1,46 @@
+/// Entrypoint for the standalone `pacemaker` CLI and continuous daemon.
+namespace pacemaker
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SystemProbe, SystemEventSink } {
+        let raw_args = std.os.args()
+        let parsed = parse_cli_args(raw_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("pacemaker error: ${e}")
+                return 2u8
+            }
+        }
+        match parsed.mode {
+            .Help => {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(usage_text()).view_of())? }
+                return 0u8
+            }
+            .Version => {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("pacemaker 0.1.0\n").view_of())? }
+                return 0u8
+            }
+            .Once => {
+                let engine = PacemakerEngine.new(parsed.cfg)
+                let _ = engine.step(std.sys.Clock.now()) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("pacemaker error: ${e}")
+                        return 1u8
+                    }
+                }
+                return 0u8
+            }
+            .Watch => {
+                let engine = PacemakerEngine.new(parsed.cfg)
+                let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
+                while true {
+                    let res = try { engine.step(std.sys.Clock.now())? }
+                    if res is .Err(e) {
+                        std.sys.Stdio.eprintln("pacemaker step error: ${e}")
+                    }
+                    std.sys.Clock.sleep(dur)
+                }
+                return 0u8
+            }
+        }
+    }
+}

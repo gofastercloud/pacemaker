@@ -1,0 +1,154 @@
+/// Swappable host telemetry `ProbeBackend` and decoupled `EventSink` services.
+namespace pacemaker
+
+/// Swappable telemetry collector seam (mockable for 100% deterministic tests).
+pub service ProbeBackend default SystemProbe {
+    fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError };
+}
+
+/// Decoupled event output sink (stdout NDJSON/compact + optional UDS wake-up notification).
+pub service EventSink default SystemEventSink {
+    fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError };
+}
+
+priv fn run_cmd_stdout(program: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    out.stdout
+}
+
+priv fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process } {
+    let out = Vec.new<MountStat>()
+    for i in 0..watch_mounts.len() {
+        let mp = watch_mounts[i]
+        let raw = run_cmd_stdout("df", ["-k", mp.clone()])
+        if parse_df_k(raw, mp) is .Some(ms) {
+            out.push(ms)
+        }
+    }
+    out
+}
+
+priv fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs } {
+    let out = Vec.new<DirStat>()
+    for i in 0..budgets.len() {
+        let b = budgets[i]
+        let exists = std.sys.Fs.exists(b.path) catch { _ => false }
+        if !exists {
+            continue
+        }
+        let raw = run_cmd_stdout("du", ["-sk", b.path.clone()])
+        let used_mib = parse_du_sk_mib(raw)
+        out.push(DirStat { path: b.path.clone(), used_mib: used_mib, max_mib: b.max_mib })
+    }
+    out
+}
+
+priv fn collect_procs(prefixes: [str]) -> Vec<ProcStat> needs { std.sys.Process } {
+    if prefixes.len() == 0u64 {
+        return []
+    }
+    let raw = run_cmd_stdout("ps", ["-eo", "pid,pcpu,rss,comm"])
+    parse_ps_filtered(raw, prefixes)
+}
+
+/// Production `ProbeBackend` supporting direct Linux `/proc` and lightweight macOS `sysctl`/`vm_stat`.
+pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process } {
+    fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+        let target = std.os.target()
+        let mounts = collect_mounts(cfg.watch_mounts.view_of())
+        let dirs = collect_dirs(cfg.dir_budgets.view_of())
+        let procs = collect_procs(cfg.proc_prefixes.view_of())
+
+        if target == .Linux {
+            let load_raw = std.sys.Fs.read_text("/proc/loadavg") catch { _ => "" }
+            let (l1, l5, l15) = parse_proc_loadavg(load_raw)
+            let mem_raw = std.sys.Fs.read_text("/proc/meminfo") catch { _ => "" }
+            let mem = parse_proc_meminfo(mem_raw)
+            let stat_raw = std.sys.Fs.read_text("/proc/stat") catch { _ => "" }
+            let (_ticks, cores) = parse_proc_stat(stat_raw)
+            let psi_raw = std.sys.Fs.read_text("/proc/pressure/memory") catch { _ => "" }
+            let psi = parse_psi_some_avg10(psi_raw)
+            let cpu_pct = if cores > 0u64 {
+                let raw_pct = (l1 * 100.0) / cores.to_f64()
+                if raw_pct > 100.0 { 100.0 } else { raw_pct }
+            } else {
+                0.0
+            }
+            return SystemSnapshot {
+                ts_ns: now_ns,
+                os_name: "linux",
+                cpu_cores: cores,
+                load_1m: l1,
+                load_5m: l5,
+                load_15m: l15,
+                cpu_busy_pct: cpu_pct,
+                mem_total_mib: mem.total_mib,
+                mem_avail_mib: mem.avail_mib,
+                mem_free_pct: mem.free_pct,
+                swap_used_pct: mem.swap_used_pct,
+                psi_mem_some_avg10: psi,
+                mounts: mounts,
+                dirs: dirs,
+                procs: procs,
+            }
+        }
+
+        // macOS native lightweight probes
+        let load_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg"])
+        let (l1, l5, l15) = parse_macos_loadavg(load_raw)
+        let ncpu_raw = run_cmd_stdout("sysctl", ["-n", "hw.ncpu"]).trim()
+        let cores = std.num.parse_u64(ncpu_raw) catch { _ => 1u64 }
+        let mem_raw = run_cmd_stdout("sysctl", ["-n", "hw.memsize"]).trim()
+        let mem_bytes = std.num.parse_u64(mem_raw) catch { _ => 0u64 }
+        let vm_raw = run_cmd_stdout("vm_stat", [])
+        let swap_raw = run_cmd_stdout("sysctl", ["-n", "vm.swapusage"])
+        let mem = parse_macos_vm_stat(vm_raw, mem_bytes, swap_raw)
+        let cpu_pct = if cores > 0u64 {
+            let raw_pct = (l1 * 100.0) / cores.to_f64()
+            if raw_pct > 100.0 { 100.0 } else { raw_pct }
+        } else {
+            0.0
+        }
+        SystemSnapshot {
+            ts_ns: now_ns,
+            os_name: "macos",
+            cpu_cores: if cores == 0u64 { 1u64 } else { cores },
+            load_1m: l1,
+            load_5m: l5,
+            load_15m: l15,
+            cpu_busy_pct: cpu_pct,
+            mem_total_mib: mem.total_mib,
+            mem_avail_mib: mem.avail_mib,
+            mem_free_pct: mem.free_pct,
+            swap_used_pct: mem.swap_used_pct,
+            psi_mem_some_avg10: 0.0,
+            mounts: mounts,
+            dirs: dirs,
+            procs: procs,
+        }
+    }
+}
+
+/// Production `EventSink` writing lines to stdout (and optionally notifying a decoupled UDS path via `nc -U`).
+pub layer SystemEventSink: EventSink needs { std.sys.Stdio, std.sys.Process } {
+    fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError } {
+        let payload = "${line}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(payload).view_of()) catch {
+            _ => fail .SinkFailed { reason: "failed writing pacemaker output to stdout" }
+        }
+        if notify_uds is .Some(sock) && !sock.trim().is_empty() {
+            // Best-effort decoupled wake-up ping over UDS (zero coupling to any specific consumer)
+            let cmd = std.sys.command("sh")
+            cmd.args.push("-c")
+            cmd.args.push("printf '%s\\n' \"$1\" | nc -U -w 1 \"$2\" >/dev/null 2>&1 || true")
+            cmd.args.push("_")
+            cmd.args.push(line.clone())
+            cmd.args.push(sock.clone())
+            let _ = std.sys.Process.run(cmd) catch { _ => return }
+        }
+    }
+}

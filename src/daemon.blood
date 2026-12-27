@@ -1,0 +1,158 @@
+/// Stateful `PacemakerEngine`, formatters, CLI flag parsing, and continuous daemon runner.
+namespace pacemaker
+
+/// Outcome of a single `PacemakerEngine.step` tick.
+@derive(Eq, Show)
+pub struct StepResult {
+    pub snapshot: SystemSnapshot,
+    pub anomalies: Vec<AnomalyEvent>,
+}
+
+/// Continuous monitoring engine holding bounded history ring and online statistical detectors.
+@derive(Eq, Show)
+pub struct PacemakerEngine {
+    pub cfg: PacemakerConfig,
+    pub ring: HistoryRing,
+    pub detector: AnomalyDetector,
+}
+
+/// Creates a new `PacemakerEngine` for `cfg`.
+pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
+    PacemakerEngine {
+        cfg: cfg.clone(),
+        ring: HistoryRing.new(cfg.history_capacity),
+        detector: AnomalyDetector.new(),
+    }
+}
+
+/// Formats a `SystemSnapshot` as a crisp single-line human summary.
+pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
+    let disk_str = if s.mounts.is_empty() {
+        "disk=n/a"
+    } else {
+        let m = s.mounts[0]
+        "disk(${m.mount_point})=${m.free_pct}% free"
+    }
+    "pacemaker[${s.os_name}] load=${s.load_1m}/${s.load_5m}/${s.load_15m} (${s.cpu_cores}c) mem=${s.mem_avail_mib}/${s.mem_total_mib}MiB (${s.mem_free_pct}% free) swap=${s.swap_used_pct}% ${disk_str}"
+}
+
+/// Executes one collection, history-buffer update, statistical anomaly evaluation, and sink emission.
+pub fn PacemakerEngine.step(
+    mut engine: PacemakerEngine,
+    now_ns: u64,
+) -> StepResult needs { ProbeBackend, EventSink } fails { PacemakerError } {
+    let snap = ProbeBackend.collect(engine.cfg, now_ns)?
+    engine.ring.push(snap.clone())
+    let anomalies = engine.detector.evaluate(engine.cfg, engine.ring, snap.clone())
+
+    if !engine.cfg.anomalies_only {
+        let line = match engine.cfg.format {
+            .Compact => format_compact_snapshot(snap),
+            .Json => std.json.encode(snap),
+            .Ndjson => std.json.encode(snap),
+        }
+        EventSink.emit_line(line, .None)?
+    }
+
+    for i in 0..anomalies.len() {
+        let ev_json = std.json.encode(anomalies[i])
+        EventSink.emit_line(ev_json, engine.cfg.notify_uds)?
+    }
+
+    StepResult { snapshot: snap, anomalies: anomalies }
+}
+
+/// Parsed CLI mode for `pacemaker`.
+@derive(Eq, Show)
+pub enum CliMode {
+    Once,
+    Watch,
+    Help,
+    Version,
+}
+
+/// Parsed CLI invocation combining `CliMode` and `PacemakerConfig`.
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub mode: CliMode,
+    pub cfg: PacemakerConfig,
+}
+
+/// Parses `--watch-dir PATH:MAX_MIB` into a `DirBudget`.
+pub fn parse_dir_budget(raw: str) -> DirBudget fails { PacemakerError } {
+    let parts = raw.split(":")
+    if parts.len() != 2u64 || parts[0].trim().is_empty() {
+        fail .InvalidConfig { reason: "watch-dir must be PATH:MAX_MIB (got '${raw}')" }
+    }
+    let max_mib = std.num.parse_u64(parts[1].trim()) catch {
+        _ => fail .InvalidConfig { reason: "invalid MAX_MIB in '${raw}'" }
+    }
+    DirBudget { path: parts[0].trim().clone(), max_mib: max_mib }
+}
+
+/// Parses `pacemaker` CLI arguments into `CliArgs`.
+pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
+    let mode = CliMode.Once
+    let cfg = PacemakerConfig.defaults()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return CliArgs { mode: .Help, cfg: cfg }
+        } else if a == "--version" || a == "-V" {
+            return CliArgs { mode: .Version, cfg: cfg }
+        } else if a == "--once" {
+            mode = .Once
+        } else if a == "--watch" {
+            mode = .Watch
+        } else if a == "--json" {
+            cfg.format = .Json
+        } else if a == "--ndjson" {
+            cfg.format = .Ndjson
+        } else if a == "--anomalies-only" {
+            cfg.anomalies_only = true
+        } else if a == "--interval-ms" && (i + 1u64) < args.len() {
+            i += 1u64
+            let v = std.num.parse_u64(args[i]) catch {
+                _ => fail .InvalidConfig { reason: "invalid --interval-ms '${args[i]}'" }
+            }
+            if v < 100u64 {
+                fail .InvalidConfig { reason: "--interval-ms must be >= 100" }
+            }
+            cfg.interval_ms = v
+        } else if a == "--history" && (i + 1u64) < args.len() {
+            i += 1u64
+            let v = std.num.parse_u64(args[i]) catch {
+                _ => fail .InvalidConfig { reason: "invalid --history '${args[i]}'" }
+            }
+            if v == 0u64 {
+                fail .InvalidConfig { reason: "--history must be >= 1" }
+            }
+            cfg.history_capacity = v
+        } else if a == "--z-threshold" && (i + 1u64) < args.len() {
+            i += 1u64
+            let v = std.num.parse_f64(args[i]) catch {
+                _ => fail .InvalidConfig { reason: "invalid --z-threshold '${args[i]}'" }
+            }
+            cfg.z_threshold = v
+        } else if a == "--watch-dir" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.dir_budgets.push(parse_dir_budget(args[i])?)
+        } else if a == "--watch-proc" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.proc_prefixes.push(args[i].clone())
+        } else if a == "--notify-uds" && (i + 1u64) < args.len() {
+            i += 1u64
+            cfg.notify_uds = .Some(args[i].clone())
+        } else {
+            fail .InvalidConfig { reason: "unknown flag '${a}'" }
+        }
+        i += 1u64
+    }
+    CliArgs { mode: mode, cfg: cfg }
+}
+
+/// Returns concise CLI usage text.
+pub fn usage_text() -> str {
+    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n  pacemaker --version | --help\n"
+}

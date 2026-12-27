@@ -1,0 +1,5 @@
+[audit]
+new-access = "error"
+
+[complexity]
+max-file-lines = 500

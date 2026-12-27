@@ -1,0 +1,168 @@
+/// Core data types, configuration, snapshots, and anomaly events for `pacemaker`.
+namespace pacemaker
+
+/// Metric channel tracked by the statistical anomaly detector.
+@derive(Eq, Show, Copy, std.Json)
+pub enum MetricKind {
+    CpuLoadPerCore,
+    CpuBusyPct,
+    MemFreePct,
+    SwapUsedPct,
+    DiskFreePct,
+    DirUsageMiB,
+}
+
+/// Classification of how an anomaly was detected.
+@derive(Eq, Show, Copy, std.Json)
+pub enum AnomalyKind {
+    StatisticalZScore,
+    DriftSlope,
+    EmergencyBackstop,
+}
+
+/// Severity level emitted on decoupled anomaly wake-up events.
+@derive(Eq, Show, Copy, std.Json)
+pub enum Severity {
+    Warning,
+    Critical,
+}
+
+/// Watched directory with an emergency MiB ceiling (statistical drift fires earlier).
+@derive(Eq, Show, std.Json)
+pub struct DirBudget {
+    pub path: str,
+    pub max_mib: u64,
+}
+
+/// Hard-limit emergency backstops (used only as circuit breakers behind statistical detection).
+@derive(Eq, Show, std.Json)
+pub struct HardBackstops {
+    pub min_mem_free_pct: f64,
+    pub min_disk_free_pct: f64,
+    pub max_load_per_core: f64,
+    pub max_swap_used_pct: f64,
+}
+
+/// Default conservative emergency backstops.
+pub fn HardBackstops.defaults() -> HardBackstops {
+    HardBackstops {
+        min_mem_free_pct: 12.0,
+        min_disk_free_pct: 10.0,
+        max_load_per_core: 3.0,
+        max_swap_used_pct: 85.0,
+    }
+}
+
+/// Output format for CLI and continuous daemon mode.
+@derive(Eq, Show, Copy, std.Json)
+pub enum OutputFormat {
+    Compact,
+    Json,
+    Ndjson,
+}
+
+/// Configurable runtime options for `pacemaker`.
+@derive(Eq, Show, std.Json)
+pub struct PacemakerConfig {
+    pub interval_ms: u64,
+    pub history_capacity: u64,
+    pub warmup_samples: u64,
+    pub z_threshold: f64,
+    pub drift_slope_mib_per_min: f64,
+    pub cooldown_samples: u64,
+    pub watch_mounts: Vec<str>,
+    pub dir_budgets: Vec<DirBudget>,
+    pub proc_prefixes: Vec<str>,
+    pub notify_uds: Option<str>,
+    pub anomalies_only: bool,
+    pub format: OutputFormat,
+    pub backstops: HardBackstops,
+}
+
+/// Default `pacemaker` configuration (1 Hz sampling, 3600s history ring, statistical detection).
+pub fn PacemakerConfig.defaults() -> PacemakerConfig {
+    PacemakerConfig {
+        interval_ms: 1000u64,
+        history_capacity: 3600u64,
+        warmup_samples: 30u64,
+        z_threshold: 3.5,
+        drift_slope_mib_per_min: 10.0,
+        cooldown_samples: 5u64,
+        watch_mounts: ["/"],
+        dir_budgets: [],
+        proc_prefixes: [],
+        notify_uds: .None,
+        anomalies_only: false,
+        format: .Compact,
+        backstops: HardBackstops.defaults(),
+    }
+}
+
+/// Mounted filesystem utilisation snapshot.
+@derive(Eq, Show, std.Json)
+pub struct MountStat {
+    pub mount_point: str,
+    pub total_kib: u64,
+    pub avail_kib: u64,
+    pub free_pct: f64,
+}
+
+/// Watched directory disk-usage snapshot.
+@derive(Eq, Show, std.Json)
+pub struct DirStat {
+    pub path: str,
+    pub used_mib: u64,
+    pub max_mib: u64,
+}
+
+/// Matched process resource snapshot.
+@derive(Eq, Show, std.Json)
+pub struct ProcStat {
+    pub pid: u64,
+    pub name: str,
+    pub cpu_pct: f64,
+    pub rss_kib: u64,
+}
+
+/// Single point-in-time host telemetry snapshot.
+@derive(Eq, Show, std.Json)
+pub struct SystemSnapshot {
+    pub ts_ns: u64,
+    pub os_name: str,
+    pub cpu_cores: u64,
+    pub load_1m: f64,
+    pub load_5m: f64,
+    pub load_15m: f64,
+    pub cpu_busy_pct: f64,
+    pub mem_total_mib: u64,
+    pub mem_avail_mib: u64,
+    pub mem_free_pct: f64,
+    pub swap_used_pct: f64,
+    pub psi_mem_some_avg10: f64,
+    pub mounts: Vec<MountStat>,
+    pub dirs: Vec<DirStat>,
+    pub procs: Vec<ProcStat>,
+}
+
+/// Structured anomaly wake-up event emitted to stdout/UDS consumers.
+@derive(Eq, Show, std.Json)
+pub struct AnomalyEvent {
+    pub event_type: str,
+    pub ts_ns: u64,
+    pub metric: MetricKind,
+    pub kind: AnomalyKind,
+    pub severity: Severity,
+    pub target: str,
+    pub value: f64,
+    pub baseline: f64,
+    pub score: f64,
+    pub summary: str,
+}
+
+/// Typed error returned by `pacemaker` probes, parsers, or CLI options.
+@derive(Eq, Show)
+pub enum PacemakerError {
+    InvalidConfig { reason: str },
+    ProbeFailed { reason: str },
+    SinkFailed { reason: str },
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+blood test
+blood check

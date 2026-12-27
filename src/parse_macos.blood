@@ -1,0 +1,158 @@
+/// Pure parsers for macOS (`sysctl`, `vm_stat`) and POSIX (`df -k`, `du -sk`, `ps`) probes.
+namespace pacemaker
+
+/// Parses macOS `sysctl -n vm.loadavg` (`"{ 4.98 4.78 5.22 }"`) -> `(load_1m, load_5m, load_15m)`.
+pub fn parse_macos_loadavg(raw: str) -> (f64, f64, f64) {
+    let cleaned = raw.replace("{", " ").replace("}", " ")
+    parse_proc_loadavg(cleaned)
+}
+
+/// Strips a trailing ASCII `.` or `:` from a numeric token (e.g. `vm_stat` page counts like `"12345."`).
+priv fn trim_num_punct(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(".") || t.ends_with(":") || t.ends_with("M") || t.ends_with("%") {
+        t[0..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+/// Parses macOS `vm_stat` + total physical bytes (`hw.memsize`) into `MemSummary`.
+pub fn parse_macos_vm_stat(vm_stat_raw: str, total_mem_bytes: u64, swap_raw: str) -> MemSummary {
+    let page_size: u64 = 16384u64
+    let pages_free: u64 = 0u64
+    let pages_inactive: u64 = 0u64
+    let pages_speculative: u64 = 0u64
+    let pages_purgeable: u64 = 0u64
+
+    let lines = vm_stat_raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.contains("page size of ") {
+            let toks = split_ws(line)
+            for j in 0..toks.len() {
+                if toks[j] == "of" && (j + 1u64) < toks.len() {
+                    let ps = std.num.parse_u64(toks[j + 1u64]) catch { _ => page_size }
+                    if ps > 0u64 {
+                        page_size = ps
+                    }
+                }
+            }
+            continue
+        }
+        let toks = split_ws(line)
+        if toks.is_empty() {
+            continue
+        }
+        let last = trim_num_punct(toks[toks.len() - 1u64])
+        let val = std.num.parse_u64(last) catch { _ => 0u64 }
+        if line.starts_with("Pages free:") {
+            pages_free = val
+        } else if line.starts_with("Pages inactive:") {
+            pages_inactive = val
+        } else if line.starts_with("Pages speculative:") {
+            pages_speculative = val
+        } else if line.starts_with("Pages purgeable:") {
+            pages_purgeable = val
+        }
+    }
+
+    let avail_bytes = (pages_free + pages_inactive + pages_speculative + pages_purgeable) * page_size
+    let clamped_avail = if total_mem_bytes > 0u64 && avail_bytes > total_mem_bytes {
+        total_mem_bytes
+    } else {
+        avail_bytes
+    }
+    let free_pct = if total_mem_bytes > 0u64 {
+        (clamped_avail.to_f64() * 100.0) / total_mem_bytes.to_f64()
+    } else {
+        0.0
+    }
+
+    // Parse `vm.swapusage`: "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)"
+    let swap_total = 0.0
+    let swap_used = 0.0
+    let sw_toks = split_ws(swap_raw)
+    for i in 0..sw_toks.len() {
+        if sw_toks[i] == "total" && (i + 2u64) < sw_toks.len() && sw_toks[i + 1u64] == "=" {
+            swap_total = std.num.parse_f64(trim_num_punct(sw_toks[i + 2u64])) catch { _ => 0.0 }
+        } else if sw_toks[i] == "used" && (i + 2u64) < sw_toks.len() && sw_toks[i + 1u64] == "=" {
+            swap_used = std.num.parse_f64(trim_num_punct(sw_toks[i + 2u64])) catch { _ => 0.0 }
+        }
+    }
+    let swap_pct = if swap_total > 0.0 { (swap_used * 100.0) / swap_total } else { 0.0 }
+
+    MemSummary {
+        total_mib: total_mem_bytes / (1024u64 * 1024u64),
+        avail_mib: clamped_avail / (1024u64 * 1024u64),
+        free_pct: free_pct,
+        swap_used_pct: swap_pct,
+    }
+}
+
+/// Parses POSIX `df -k <mount>` output (last data line) into a `MountStat`.
+pub fn parse_df_k(raw: str, mount_point: str) -> Option<MountStat> {
+    let lines = raw.lines()
+    if lines.len() < 2u64 {
+        return .None
+    }
+    let last = lines[lines.len() - 1u64].trim()
+    let toks = split_ws(last)
+    if toks.len() < 4u64 {
+        return .None
+    }
+    let total_kib = std.num.parse_u64(toks[1]) catch { _ => return .None }
+    let avail_kib = std.num.parse_u64(toks[3]) catch { _ => return .None }
+    let free_pct = if total_kib > 0u64 {
+        (avail_kib.to_f64() * 100.0) / total_kib.to_f64()
+    } else {
+        0.0
+    }
+    .Some(MountStat {
+        mount_point: mount_point.clone(),
+        total_kib: total_kib,
+        avail_kib: avail_kib,
+        free_pct: free_pct,
+    })
+}
+
+/// Parses `du -sk <path>` output (`"4096\t/path"`) into MiB.
+pub fn parse_du_sk_mib(raw: str) -> u64 {
+    let toks = split_ws(raw)
+    if toks.is_empty() {
+        return 0u64
+    }
+    let kib = std.num.parse_u64(toks[0]) catch { _ => 0u64 }
+    kib / 1024u64
+}
+
+/// Parses `ps -eo pid,pcpu,rss,comm` lines matching any prefix in `prefixes`.
+pub fn parse_ps_filtered(raw: str, prefixes: [str]) -> Vec<ProcStat> {
+    if prefixes.len() == 0u64 {
+        return []
+    }
+    let out = Vec.new<ProcStat>()
+    let lines = raw.lines()
+    for i in 1..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 4u64 {
+            continue
+        }
+        let name = toks[3]
+        let matched = false
+        for p in 0..prefixes.len() {
+            if name.contains(prefixes[p]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            continue
+        }
+        let pid = std.num.parse_u64(toks[0]) catch { _ => continue }
+        let cpu = std.num.parse_f64(toks[1]) catch { _ => 0.0 }
+        let rss = std.num.parse_u64(toks[2]) catch { _ => 0u64 }
+        out.push(ProcStat { pid: pid, name: name.clone(), cpu_pct: cpu, rss_kib: rss })
+    }
+    out
+}

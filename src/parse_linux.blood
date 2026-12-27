@@ -1,0 +1,154 @@
+/// Pure zero-subprocess Linux `/proc` telemetry parsers for `pacemaker`.
+namespace pacemaker
+
+/// Splits `s` on ASCII whitespace into non-empty tokens.
+pub fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_ws {
+            if !cur.is_empty() {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push(s[i..(i + 1u64)])
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+/// Parses Linux `/proc/loadavg` (`"1.23 2.34 3.45 1/512 999"`) -> `(load_1m, load_5m, load_15m)`.
+pub fn parse_proc_loadavg(raw: str) -> (f64, f64, f64) {
+    let toks = split_ws(raw)
+    if toks.len() < 3u64 {
+        return (0.0, 0.0, 0.0)
+    }
+    let l1 = std.num.parse_f64(toks[0]) catch { _ => 0.0 }
+    let l5 = std.num.parse_f64(toks[1]) catch { _ => 0.0 }
+    let l15 = std.num.parse_f64(toks[2]) catch { _ => 0.0 }
+    (l1, l5, l15)
+}
+
+/// Parsed `/proc/meminfo` summary in MiB and percentages.
+@derive(Eq, Show)
+pub struct MemSummary {
+    pub total_mib: u64,
+    pub avail_mib: u64,
+    pub free_pct: f64,
+    pub swap_used_pct: f64,
+}
+
+/// Parses Linux `/proc/meminfo` (`MemTotal`, `MemAvailable`, `SwapTotal`, `SwapFree`).
+pub fn parse_proc_meminfo(raw: str) -> MemSummary {
+    let mem_total_kib: u64 = 0u64
+    let mem_avail_kib: u64 = 0u64
+    let mem_free_kib: u64 = 0u64
+    let swap_total_kib: u64 = 0u64
+    let swap_free_kib: u64 = 0u64
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 2u64 {
+            continue
+        }
+        let val = std.num.parse_u64(toks[1]) catch { _ => 0u64 }
+        if toks[0] == "MemTotal:" {
+            mem_total_kib = val
+        } else if toks[0] == "MemAvailable:" {
+            mem_avail_kib = val
+        } else if toks[0] == "MemFree:" {
+            mem_free_kib = val
+        } else if toks[0] == "SwapTotal:" {
+            swap_total_kib = val
+        } else if toks[0] == "SwapFree:" {
+            swap_free_kib = val
+        }
+    }
+    let eff_avail = if mem_avail_kib > 0u64 { mem_avail_kib } else { mem_free_kib }
+    let free_pct = if mem_total_kib > 0u64 {
+        (eff_avail.to_f64() * 100.0) / mem_total_kib.to_f64()
+    } else {
+        0.0
+    }
+    let swap_used_pct = if swap_total_kib > 0u64 && swap_total_kib >= swap_free_kib {
+        ((swap_total_kib - swap_free_kib).to_f64() * 100.0) / swap_total_kib.to_f64()
+    } else {
+        0.0
+    }
+    MemSummary {
+        total_mib: mem_total_kib / 1024u64,
+        avail_mib: eff_avail / 1024u64,
+        free_pct: free_pct,
+        swap_used_pct: swap_used_pct,
+    }
+}
+
+/// Cumulative CPU tick counters from `/proc/stat` (`cpu ...`).
+@derive(Eq, Show, Copy)
+pub struct CpuTicks {
+    pub busy: u64,
+    pub total: u64,
+}
+
+/// Parses the aggregate `cpu ` line from `/proc/stat` and counts logical `cpuN` cores.
+pub fn parse_proc_stat(raw: str) -> (CpuTicks, u64) {
+    let ticks = CpuTicks { busy: 0u64, total: 0u64 }
+    let cores: u64 = 0u64
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.is_empty() {
+            continue
+        }
+        if toks[0] == "cpu" && toks.len() >= 5u64 {
+            let user = std.num.parse_u64(toks[1]) catch { _ => 0u64 }
+            let nice = std.num.parse_u64(toks[2]) catch { _ => 0u64 }
+            let sys = std.num.parse_u64(toks[3]) catch { _ => 0u64 }
+            let idle = std.num.parse_u64(toks[4]) catch { _ => 0u64 }
+            let iowait = if toks.len() > 5u64 { std.num.parse_u64(toks[5]) catch { _ => 0u64 } } else { 0u64 }
+            let irq = if toks.len() > 6u64 { std.num.parse_u64(toks[6]) catch { _ => 0u64 } } else { 0u64 }
+            let softirq = if toks.len() > 7u64 { std.num.parse_u64(toks[7]) catch { _ => 0u64 } } else { 0u64 }
+            let steal = if toks.len() > 8u64 { std.num.parse_u64(toks[8]) catch { _ => 0u64 } } else { 0u64 }
+            let busy = user + nice + sys + irq + softirq + steal
+            let total = busy + idle + iowait
+            ticks = CpuTicks { busy: busy, total: total }
+        } else if toks[0].starts_with("cpu") && toks[0].len() > 3u64 {
+            cores += 1u64
+        }
+    }
+    (ticks, if cores == 0u64 { 1u64 } else { cores })
+}
+
+/// Computes CPU busy % between two consecutive `CpuTicks` readings.
+pub fn cpu_busy_pct_delta(prev: CpuTicks, curr: CpuTicks) -> f64 {
+    if curr.total <= prev.total {
+        return 0.0
+    }
+    let dt = curr.total - prev.total
+    let db = if curr.busy >= prev.busy { curr.busy - prev.busy } else { 0u64 }
+    (db.to_f64() * 100.0) / dt.to_f64()
+}
+
+/// Parses Linux PSI `some avg10=1.25 ...` line from `/proc/pressure/memory`.
+pub fn parse_psi_some_avg10(raw: str) -> f64 {
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("some ") {
+            let toks = split_ws(lines[i])
+            for j in 0..toks.len() {
+                if toks[j].starts_with("avg10=") {
+                    let num_str = toks[j][6..toks[j].len()]
+                    return std.num.parse_f64(num_str) catch { _ => 0.0 }
+                }
+            }
+        }
+    }
+    0.0
+}

@@ -1,0 +1,141 @@
+/// Deterministic unit tests for `pacemaker` (zero wall-clock sleeps, fixture-backed).
+namespace pacemaker
+
+fn sample_snap(ts_ns: u64, load1: f64, mem_free: f64, dir_mib: u64) -> SystemSnapshot {
+    SystemSnapshot {
+        ts_ns: ts_ns,
+        os_name: "linux",
+        cpu_cores: 4u64,
+        load_1m: load1,
+        load_5m: load1,
+        load_15m: load1,
+        cpu_busy_pct: 25.0,
+        mem_total_mib: 16384u64,
+        mem_avail_mib: 8192u64,
+        mem_free_pct: mem_free,
+        swap_used_pct: 5.0,
+        psi_mem_some_avg10: 0.0,
+        mounts: [MountStat { mount_point: "/", total_kib: 1000000u64, avail_kib: 500000u64, free_pct: 50.0 }],
+        dirs: [DirStat { path: "/tmp/worktree-dbs", used_mib: dir_mib, max_mib: 4096u64 }],
+        procs: [],
+    }
+}
+
+test "HistoryRing enforces fixed capacity and chronological wrap-around" {
+    let ring = HistoryRing.new(3u64)
+    assert(ring.len() == 0u64)
+    ring.push(sample_snap(100u64, 1.0, 60.0, 100u64))
+    ring.push(sample_snap(200u64, 1.2, 59.0, 110u64))
+    ring.push(sample_snap(300u64, 1.4, 58.0, 120u64))
+    ring.push(sample_snap(400u64, 1.6, 57.0, 130u64))
+    assert(ring.len() == 3u64)
+    assert(ring.total_pushed == 4u64)
+    let .Some(oldest) = ring.oldest() else { assert(false) }
+    let .Some(latest) = ring.latest() else { assert(false) }
+    assert(oldest.ts_ns == 200u64)
+    assert(latest.ts_ns == 400u64)
+    let rec = ring.recent(2u64)
+    assert(rec.len() == 2u64 && rec[0].ts_ns == 300u64 && rec[1].ts_ns == 400u64)
+}
+
+test "Linux /proc parsers handle loadavg, meminfo, stat, and PSI fixtures" {
+    let (l1, l5, l15) = parse_proc_loadavg("2.50 1.75 1.25 2/412 12345\n")
+    assert(l1 == 2.5 && l5 == 1.75 && l15 == 1.25)
+
+    let mem = parse_proc_meminfo("MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\nSwapTotal:       4096000 kB\nSwapFree:        3072000 kB\n")
+    assert(mem.total_mib == 16000u64 && mem.avail_mib == 8000u64)
+    assert(mem.free_pct == 50.0 && mem.swap_used_pct == 25.0)
+
+    let (t1, c1) = parse_proc_stat("cpu  100 0 100 800 0 0 0 0\ncpu0 50 0 50 400\ncpu1 50 0 50 400\n")
+    let (t2, _c2) = parse_proc_stat("cpu  150 0 150 900 0 0 0 0\ncpu0 75 0 75 450\ncpu1 75 0 75 450\n")
+    assert(c1 == 2u64)
+    assert(cpu_busy_pct_delta(t1, t2) == 50.0)
+
+    let psi = parse_psi_some_avg10("some avg10=4.25 avg60=2.10 avg300=1.00 total=999\n")
+    assert(psi == 4.25)
+}
+
+test "macOS sysctl, vm_stat, df -k, du -sk, and ps parsers work on real fixtures" {
+    let (l1, l5, l15) = parse_macos_loadavg("{ 4.50 3.25 2.00 }\n")
+    assert(l1 == 4.5 && l5 == 3.25 && l15 == 2.0)
+
+    let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               1024.\nPages active:                             2048.\nPages inactive:                           1024.\nPages speculative:                           0.\nPages purgeable:                             0.\n"
+    let swap = "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n"
+    let total_bytes = 64u64 * 1024u64 * 1024u64
+    let mem = parse_macos_vm_stat(vm, total_bytes, swap)
+    assert(mem.total_mib == 64u64 && mem.avail_mib == 32u64)
+    assert(mem.free_pct == 50.0 && mem.swap_used_pct == 25.0)
+
+    let df_raw = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3 1000000 400000 600000 40% /\n"
+    let .Some(m) = parse_df_k(df_raw, "/") else { assert(false) }
+    assert(m.total_kib == 1000000u64 && m.avail_kib == 600000u64 && m.free_pct == 60.0)
+
+    assert(parse_du_sk_mib("4096\t/Users/dave/.blood/worktree-dbs\n") == 4u64)
+
+    let ps_raw = "  PID  %CPU   RSS COMM\n 1001  12.5 51200 jugular\n 1002   0.0  1024 sleep\n"
+    let procs = parse_ps_filtered(ps_raw, ["jugular"])
+    assert(procs.len() == 1u64 && procs[0].pid == 1001u64 && procs[0].rss_kib == 51200u64)
+}
+
+test "Statistical z-score detects sudden CPU load spike after warmup and respects cooldown" {
+    let cfg = PacemakerConfig.defaults()
+    cfg.warmup_samples = 10u64
+    cfg.z_threshold = 3.5
+    cfg.cooldown_samples = 3u64
+    let ring = HistoryRing.new(64u64)
+    let det = AnomalyDetector.new()
+
+    // Steady baseline: load_1m ~ 2.0 on 4 cores (0.50 load/core)
+    for i in 0..12 {
+        let s = sample_snap((i + 1u64) * 1_000_000_000u64, 2.0, 60.0, 500u64)
+        ring.push(s.clone())
+        let evs = det.evaluate(cfg, ring, s)
+        assert(evs.is_empty())
+    }
+
+    // Sudden statistical surge: load_1m jumps to 8.0 (2.0 load/core — well below hard backstop 3.0!)
+    let spike = sample_snap(15_000_000_000u64, 8.0, 60.0, 500u64)
+    ring.push(spike.clone())
+    let evs1 = det.evaluate(cfg, ring, spike)
+    assert(evs1.len() == 1u64)
+    assert(evs1[0].metric == .CpuLoadPerCore && evs1[0].kind == .StatisticalZScore)
+
+    // Immediate next tick suppressed by cooldown
+    let spike2 = sample_snap(16_000_000_000u64, 8.2, 60.0, 500u64)
+    ring.push(spike2.clone())
+    let evs2 = det.evaluate(cfg, ring, spike2)
+    assert(evs2.is_empty())
+}
+
+test "Drift-slope detector catches directory leak before hard emergency backstop" {
+    let cfg = PacemakerConfig.defaults()
+    cfg.warmup_samples = 50u64
+    cfg.drift_slope_mib_per_min = 50.0
+    let ring = HistoryRing.new(64u64)
+    let det = AnomalyDetector.new()
+
+    // Growing +100 MiB every 60s (100 MiB/min > 50 MiB/min threshold, still far below 4096 MiB backstop)
+    let found_drift = false
+    for i in 0..5 {
+        let ts = (i + 1u64) * 60_000_000_000u64
+        let s = sample_snap(ts, 1.0, 60.0, 500u64 + i * 100u64)
+        ring.push(s.clone())
+        let evs = det.evaluate(cfg, ring, s)
+        for j in 0..evs.len() {
+            if evs[j].kind == .DriftSlope && evs[j].metric == .DirUsageMiB {
+                found_drift = true
+            }
+        }
+    }
+    assert(found_drift)
+}
+
+test "CLI parser validates flags, watch-dir budgets, and rejects bad input" {
+    let parsed = parse_cli_args(["--watch", "--interval-ms", "500", "--history", "1800", "--ndjson", "--anomalies-only", "--watch-dir", "/tmp/x:2048", "--notify-uds", "/tmp/p.sock"])?
+    assert(parsed.mode == .Watch)
+    assert(parsed.cfg.interval_ms == 500u64)
+    assert(parsed.cfg.history_capacity == 1800u64)
+    assert(parsed.cfg.format == .Ndjson && parsed.cfg.anomalies_only)
+    assert(parsed.cfg.dir_budgets.len() == 1u64 && parsed.cfg.dir_budgets[0].max_mib == 2048u64)
+    assert(parsed.cfg.notify_uds == .Some("/tmp/p.sock"))
+}

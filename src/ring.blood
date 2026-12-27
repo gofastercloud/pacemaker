@@ -1,0 +1,80 @@
+/// Fixed-capacity O(1) circular history buffer for continuous `pacemaker` samples.
+namespace pacemaker
+
+/// Bounded ring buffer storing up to `capacity` `SystemSnapshot`s with zero unbounded growth.
+@derive(Eq, Show)
+pub struct HistoryRing {
+    pub capacity: u64,
+    pub items: Vec<SystemSnapshot>,
+    pub write_idx: u64,
+    pub total_pushed: u64,
+}
+
+/// Creates a new `HistoryRing` with at least 1 slot (defaults to `3600` when `0` is passed).
+pub fn HistoryRing.new(capacity: u64) -> HistoryRing {
+    let cap = if capacity == 0u64 { 3600u64 } else { capacity }
+    HistoryRing {
+        capacity: cap,
+        items: Vec.with_capacity<SystemSnapshot>(if cap > 4096u64 { 4096u64 } else { cap }),
+        write_idx: 0u64,
+        total_pushed: 0u64,
+    }
+}
+
+/// Appends `snap`, overwriting the oldest entry once `capacity` is reached.
+pub fn HistoryRing.push(mut ring: HistoryRing, snap: SystemSnapshot) {
+    if ring.items.len() < ring.capacity {
+        ring.items.push(snap.clone())
+        ring.write_idx = ring.items.len() % ring.capacity
+    } else {
+        ring.items[ring.write_idx] = snap.clone()
+        ring.write_idx = (ring.write_idx + 1u64) % ring.capacity
+    }
+    ring.total_pushed += 1u64
+}
+
+/// Returns the number of snapshots currently retained in `ring`.
+pub fn HistoryRing.len(ring: HistoryRing) -> u64 {
+    ring.items.len()
+}
+
+/// Returns the most recently pushed snapshot, or `.None` if empty.
+pub fn HistoryRing.latest(ring: HistoryRing) -> Option<SystemSnapshot> {
+    if ring.items.is_empty() {
+        return .None
+    }
+    let idx = if ring.items.len() < ring.capacity {
+        ring.items.len() - 1u64
+    } else if ring.write_idx == 0u64 {
+        ring.capacity - 1u64
+    } else {
+        ring.write_idx - 1u64
+    }
+    .Some(ring.items[idx].clone())
+}
+
+/// Returns the oldest retained snapshot, or `.None` if empty.
+pub fn HistoryRing.oldest(ring: HistoryRing) -> Option<SystemSnapshot> {
+    if ring.items.is_empty() {
+        return .None
+    }
+    let idx = if ring.items.len() < ring.capacity { 0u64 } else { ring.write_idx }
+    .Some(ring.items[idx].clone())
+}
+
+/// Returns the `n` most recent snapshots in chronological order (oldest -> newest).
+pub fn HistoryRing.recent(ring: HistoryRing, max_n: u64) -> Vec<SystemSnapshot> {
+    let total = ring.items.len()
+    if total == 0u64 || max_n == 0u64 {
+        return []
+    }
+    let take = if max_n < total { max_n } else { total }
+    let out = Vec.with_capacity<SystemSnapshot>(take)
+    let start_offset = total - take
+    let oldest_idx = if total < ring.capacity { 0u64 } else { ring.write_idx }
+    for i in 0..take {
+        let idx = (oldest_idx + start_offset + i) % total
+        out.push(ring.items[idx].clone())
+    }
+    out
+}

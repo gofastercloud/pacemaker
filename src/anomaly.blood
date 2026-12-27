@@ -1,0 +1,293 @@
+/// Online statistical anomaly detector (Welford z-score + linear drift slope) with hard emergency backstops.
+namespace pacemaker
+
+/// Online Welford mean/variance tracker with cooldown hysteresis.
+@derive(Eq, Show)
+pub struct OnlineSeries {
+    pub count: u64,
+    pub mean: f64,
+    pub m2: f64,
+    pub cooldown_remaining: u64,
+}
+
+/// Creates an empty `OnlineSeries`.
+pub fn OnlineSeries.new() -> OnlineSeries {
+    OnlineSeries { count: 0u64, mean: 0.0, m2: 0.0, cooldown_remaining: 0u64 }
+}
+
+/// Integer-safe Newton-Raphson square root for non-negative `f64`.
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _i in 0..24 {
+        let next = 0.5 * (g + x / g)
+        if next == g {
+            return next
+        }
+        g = next
+    }
+    g
+}
+
+/// Computes sample standard deviation (with a small floor to prevent divide-by-zero on flat series).
+pub fn OnlineSeries.stddev(s: OnlineSeries) -> f64 {
+    if s.count < 2u64 {
+        return 0.0
+    }
+    let var = s.m2 / (s.count - 1u64).to_f64()
+    sqrt_f64(var)
+}
+
+/// Evaluates `value` against the current distribution BEFORE updating it, then updates Welford stats.
+/// Returns `Some(z_score)` when `count >= warmup`, cooldown is 0, and signed deviation exceeds `z_threshold`.
+/// `higher_is_worse`: if `true`, only positive z-scores trigger; if `false`, only negative z-scores trigger.
+pub fn OnlineSeries.observe(
+    mut s: OnlineSeries,
+    value: f64,
+    warmup: u64,
+    z_threshold: f64,
+    cooldown: u64,
+    higher_is_worse: bool,
+) -> Option<f64> {
+    let triggered: Option<f64> = .None
+    if s.cooldown_remaining > 0u64 {
+        s.cooldown_remaining -= 1u64
+    } else if s.count >= warmup {
+        let sd = s.stddev()
+        let floor_sd = if sd < 0.25 { 0.25 } else { sd }
+        let z = (value - s.mean) / floor_sd
+        let bad = if higher_is_worse { z >= z_threshold } else { z <= (0.0 - z_threshold) }
+        if bad {
+            triggered = .Some(z)
+            s.cooldown_remaining = cooldown
+        }
+    }
+
+    // Welford online update (dampen extreme anomaly influence slightly only if triggered)
+    s.count += 1u64
+    let delta = value - s.mean
+    s.mean = s.mean + delta / s.count.to_f64()
+    let delta2 = value - s.mean
+    s.m2 = s.m2 + delta * delta2
+    triggered
+}
+
+/// Stateful anomaly detector combining online z-score, directory drift slope, and hard backstops.
+@derive(Eq, Show)
+pub struct AnomalyDetector {
+    pub load_series: OnlineSeries,
+    pub mem_series: OnlineSeries,
+    pub cpu_series: OnlineSeries,
+    pub dir_cooldowns: Map<str, u64>,
+}
+
+/// Creates a fresh `AnomalyDetector`.
+pub fn AnomalyDetector.new() -> AnomalyDetector {
+    AnomalyDetector {
+        load_series: OnlineSeries.new(),
+        mem_series: OnlineSeries.new(),
+        cpu_series: OnlineSeries.new(),
+        dir_cooldowns: Map.new<str, u64>(),
+    }
+}
+
+/// Computes linear drift slope in MiB/min for `dir_path` over `recent` snapshots.
+pub fn compute_dir_slope_mib_per_min(recent: [SystemSnapshot], dir_path: str) -> Option<f64> {
+    if recent.len() < 3u64 {
+        return .None
+    }
+    let first_ts: u64 = 0u64
+    let last_ts: u64 = 0u64
+    let first_val: f64 = 0.0
+    let last_val: f64 = 0.0
+    let seen: u64 = 0u64
+
+    for i in 0..recent.len() {
+        let snap = recent[i]
+        for j in 0..snap.dirs.len() {
+            if snap.dirs[j].path == dir_path {
+                if seen == 0u64 {
+                    first_ts = snap.ts_ns
+                    first_val = snap.dirs[j].used_mib.to_f64()
+                }
+                last_ts = snap.ts_ns
+                last_val = snap.dirs[j].used_mib.to_f64()
+                seen += 1u64
+            }
+        }
+    }
+    if seen < 3u64 || last_ts <= first_ts {
+        return .None
+    }
+    let dt_min = (last_ts - first_ts).to_f64() / 60_000_000_000.0
+    if dt_min <= 0.0 {
+        return .None
+    }
+    .Some((last_val - first_val) / dt_min)
+}
+
+/// Evaluates `snap` against statistical baselines + drift slope + emergency backstops.
+pub fn AnomalyDetector.evaluate(
+    mut det: AnomalyDetector,
+    cfg: PacemakerConfig,
+    ring: HistoryRing,
+    snap: SystemSnapshot,
+) -> Vec<AnomalyEvent> {
+    let events = Vec.new<AnomalyEvent>()
+    let cores = if snap.cpu_cores == 0u64 { 1.0 } else { snap.cpu_cores.to_f64() }
+    let load_per_core = snap.load_1m / cores
+
+    // 1. Statistical z-score checks (primary signal)
+    let load_mean = det.load_series.mean
+    if det.load_series.observe(load_per_core, cfg.warmup_samples, cfg.z_threshold, cfg.cooldown_samples, true) is .Some(z) {
+        events.push(AnomalyEvent {
+            event_type: "pacemaker.anomaly",
+            ts_ns: snap.ts_ns,
+            metric: .CpuLoadPerCore,
+            kind: .StatisticalZScore,
+            severity: .Warning,
+            target: "host",
+            value: load_per_core,
+            baseline: load_mean,
+            score: z,
+            summary: "CPU load/core statistical spike (z=${z})",
+        })
+    }
+
+    let mem_mean = det.mem_series.mean
+    if det.mem_series.observe(snap.mem_free_pct, cfg.warmup_samples, cfg.z_threshold, cfg.cooldown_samples, false) is .Some(z) {
+        events.push(AnomalyEvent {
+            event_type: "pacemaker.anomaly",
+            ts_ns: snap.ts_ns,
+            metric: .MemFreePct,
+            kind: .StatisticalZScore,
+            severity: .Warning,
+            target: "host",
+            value: snap.mem_free_pct,
+            baseline: mem_mean,
+            score: z,
+            summary: "Memory free % statistical drop (z=${z})",
+        })
+    }
+
+    let cpu_mean = det.cpu_series.mean
+    if det.cpu_series.observe(snap.cpu_busy_pct, cfg.warmup_samples, cfg.z_threshold, cfg.cooldown_samples, true) is .Some(z) {
+        events.push(AnomalyEvent {
+            event_type: "pacemaker.anomaly",
+            ts_ns: snap.ts_ns,
+            metric: .CpuBusyPct,
+            kind: .StatisticalZScore,
+            severity: .Warning,
+            target: "host",
+            value: snap.cpu_busy_pct,
+            baseline: cpu_mean,
+            score: z,
+            summary: "CPU busy % statistical surge (z=${z})",
+        })
+    }
+
+    // 2. Directory growth drift-slope detection (catches cache/worktree leaks early)
+    let recent = ring.recent(60u64)
+    for i in 0..snap.dirs.len() {
+        let d = snap.dirs[i]
+        let cd = det.dir_cooldowns.lookup(d.path) ?? 0u64
+        if cd > 0u64 {
+            det.dir_cooldowns.insert(d.path.clone(), cd - 1u64)
+        } else if compute_dir_slope_mib_per_min(recent.view_of(), d.path) is .Some(slope) {
+            if slope >= cfg.drift_slope_mib_per_min {
+                det.dir_cooldowns.insert(d.path.clone(), cfg.cooldown_samples)
+                events.push(AnomalyEvent {
+                    event_type: "pacemaker.anomaly",
+                    ts_ns: snap.ts_ns,
+                    metric: .DirUsageMiB,
+                    kind: .DriftSlope,
+                    severity: .Warning,
+                    target: d.path.clone(),
+                    value: d.used_mib.to_f64(),
+                    baseline: cfg.drift_slope_mib_per_min,
+                    score: slope,
+                    summary: "Directory '${d.path}' growing at ${slope} MiB/min",
+                })
+            }
+        }
+        // Emergency dir budget backstop
+        if d.max_mib > 0u64 && d.used_mib >= d.max_mib {
+            events.push(AnomalyEvent {
+                event_type: "pacemaker.anomaly",
+                ts_ns: snap.ts_ns,
+                metric: .DirUsageMiB,
+                kind: .EmergencyBackstop,
+                severity: .Critical,
+                target: d.path.clone(),
+                value: d.used_mib.to_f64(),
+                baseline: d.max_mib.to_f64(),
+                score: d.used_mib.to_f64() / d.max_mib.to_f64(),
+                summary: "Directory '${d.path}' exceeded emergency budget (${d.used_mib}/${d.max_mib} MiB)",
+            })
+        }
+    }
+
+    // 3. Emergency hard backstops (circuit breakers)
+    if snap.mem_free_pct <= cfg.backstops.min_mem_free_pct {
+        events.push(AnomalyEvent {
+            event_type: "pacemaker.anomaly",
+            ts_ns: snap.ts_ns,
+            metric: .MemFreePct,
+            kind: .EmergencyBackstop,
+            severity: .Critical,
+            target: "host",
+            value: snap.mem_free_pct,
+            baseline: cfg.backstops.min_mem_free_pct,
+            score: snap.mem_free_pct,
+            summary: "Memory free % hit emergency backstop (${snap.mem_free_pct}%)",
+        })
+    }
+    if load_per_core >= cfg.backstops.max_load_per_core {
+        events.push(AnomalyEvent {
+            event_type: "pacemaker.anomaly",
+            ts_ns: snap.ts_ns,
+            metric: .CpuLoadPerCore,
+            kind: .EmergencyBackstop,
+            severity: .Critical,
+            target: "host",
+            value: load_per_core,
+            baseline: cfg.backstops.max_load_per_core,
+            score: load_per_core,
+            summary: "CPU load/core hit emergency backstop (${load_per_core})",
+        })
+    }
+    if snap.swap_used_pct >= cfg.backstops.max_swap_used_pct {
+        events.push(AnomalyEvent {
+            event_type: "pacemaker.anomaly",
+            ts_ns: snap.ts_ns,
+            metric: .SwapUsedPct,
+            kind: .EmergencyBackstop,
+            severity: .Critical,
+            target: "host",
+            value: snap.swap_used_pct,
+            baseline: cfg.backstops.max_swap_used_pct,
+            score: snap.swap_used_pct,
+            summary: "Swap usage hit emergency backstop (${snap.swap_used_pct}%)",
+        })
+    }
+    for i in 0..snap.mounts.len() {
+        let m = snap.mounts[i]
+        if m.free_pct <= cfg.backstops.min_disk_free_pct {
+            events.push(AnomalyEvent {
+                event_type: "pacemaker.anomaly",
+                ts_ns: snap.ts_ns,
+                metric: .DiskFreePct,
+                kind: .EmergencyBackstop,
+                severity: .Critical,
+                target: m.mount_point.clone(),
+                value: m.free_pct,
+                baseline: cfg.backstops.min_disk_free_pct,
+                score: m.free_pct,
+                summary: "Mount '${m.mount_point}' free space hit emergency backstop (${m.free_pct}%)",
+            })
+        }
+    }
+    events
+}
