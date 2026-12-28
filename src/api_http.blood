@@ -1,0 +1,217 @@
+/// Local API transports: minimal HTTP/1.1 over a UID-scoped 0700 UDS and optional loopback TCP, plus SSE.
+namespace pacemaker
+
+/// Max accepted request size (headers + body).
+pub const API_MAX_REQUEST: u64 = 16384u64
+
+/// Max concurrent SSE clients.
+pub const API_MAX_SSE: u64 = 16u64
+
+/// Parsed HTTP request line + body.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub target: str,
+    pub body: str,
+}
+
+/// Parses one complete HTTP request; `.None` when malformed or body is incomplete.
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let head_end = raw.split("\r\n\r\n")
+    if head_end.len() < 2u64 {
+        return .None
+    }
+    let lines = head_end[0].split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3u64 || !first[2].starts_with("HTTP/1.") {
+        return .None
+    }
+    let want = 0u64
+    for i in 1..lines.len() {
+        let kv = lines[i].split(":")
+        if kv.len() >= 2u64 && kv[0].trim().lower() == "content-length" {
+            want = std.num.parse_u64(kv[1].trim()) catch { _ => return .None }
+        }
+    }
+    let body = head_end[1].clone()
+    for i in 2..head_end.len() {
+        body.push("\r\n\r\n")
+        body.push(head_end[i])
+    }
+    if body.len() < want {
+        return .None
+    }
+    .Some(HttpRequest { method: first[0].clone(), target: first[1].clone(), body: body[0u64..want].clone() })
+}
+
+fn reason_of(status: u16) -> str {
+    if status == 200u16 { "OK" } else if status == 201u16 { "Created" } else if status == 400u16 { "Bad Request" } else if status == 404u16 { "Not Found" } else if status == 405u16 { "Method Not Allowed" } else if status == 429u16 { "Too Many Requests" } else { "Error" }
+}
+
+/// Serializes a response with `Connection: close`.
+pub fn format_http_response(r: ApiResponse) -> str {
+    "HTTP/1.1 ${r.status} ${reason_of(r.status)}\r\nContent-Type: application/json\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
+}
+
+/// SSE handshake header.
+pub fn sse_header() -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: ok\n\n"
+}
+
+/// Formats one SSE frame.
+pub fn sse_frame(json_line: str) -> str {
+    "data: ${json_line}\n\n"
+}
+
+/// Listening endpoints plus connected SSE streams (raw fds; -1 = absent; rewrapped with `std.os.from_raw` per use).
+pub struct ApiServer {
+    pub uds: i32,
+    pub http: i32,
+    pub sse: Vec<i32>,
+    pub uds_path: str,
+}
+
+fn close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.close(move fd) catch { _ => () }
+}
+
+/// Starts listeners. UDS is created with mode 0700 (removing a stale *socket* only); HTTP binds 127.0.0.1 only.
+pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
+    let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+    if uds_path is .Some(p) {
+        let st = try { std.sys.Fs.lstat(p)? }
+        if st is .Ok(s) {
+            if s.kind != .Other {
+                fail .SinkFailed { reason: "api uds path '${p}' exists and is not a socket" }
+            }
+            let _ = std.sys.Fs.remove(p) catch { _ => () }
+        }
+        let fd = std.sys.Unix.listen_with_mode(p, 16, 448u32) catch {
+            e => fail .SinkFailed { reason: "api uds listen '${p}': ${e}" }
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            e => {
+                close_quiet(move fd)
+                fail .SinkFailed { reason: "api uds nonblocking: ${e}" }
+            }
+        }
+        srv.uds = std.os.into_raw(move fd)
+        srv.uds_path = p.clone()
+    }
+    if http_port is .Some(port) {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
+            e => fail .SinkFailed { reason: "api http listen: ${e}" }
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            e => {
+                close_quiet(move fd)
+                fail .SinkFailed { reason: "api http nonblocking: ${e}" }
+            }
+        }
+        srv.http = std.os.into_raw(move fd)
+    }
+    srv
+}
+
+/// Reads one request from `fd`, routes it, replies, closes (SSE `GET /v1/events` is retained in `srv.sse`).
+pub fn serve_conn(mut st: ApiState, mut srv: ApiServer, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net } {
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    let buf = std.bytes.Bytes.with_capacity(API_MAX_REQUEST)
+    let n = std.sys.Fs.read_some(fd, mut buf) catch { _ => 0u64 }
+    if n == 0u64 {
+        close_quiet(move fd)
+        return
+    }
+    let parsed = parse_http_request(std.text.from_utf8_lossy(buf.view_of()))
+    let resp = match parsed {
+        .None => format_http_response(ApiResponse { status: 400u16, body: "{\"error\":\"bad request\"}" }),
+        .Some(rq) => {
+            if rq.method == "GET" && rq.target == "/v1/events" {
+                if srv.sse.len() < API_MAX_SSE {
+                    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str(sse_header()).view_of()) catch { _ => () }
+                    srv.sse.push(std.os.into_raw(move fd))
+                    return
+                }
+                format_http_response(ApiResponse { status: 429u16, body: "{\"error\":\"sse limit\"}" })
+            } else {
+                format_http_response(handle_request(mut st, rq.method, rq.target, rq.body))
+            }
+        }
+    }
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str(resp).view_of()) catch { _ => () }
+    close_quiet(move fd)
+}
+
+fn accept_some(mut st: ApiState, mut srv: ApiServer, raw: i32, check_uid: Option<u32>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let listener = std.os.from_raw(raw)
+    for _i in 0..8u64 {
+        let c = std.sys.Net.accept_nonblocking(listener) catch {
+            _ => {
+                let _ = std.os.into_raw(move listener)
+                return
+            }
+        }
+        if check_uid is .Some(uid) {
+            let peer = std.sys.Unix.peer(c) catch {
+                _ => {
+                    close_quiet(move c)
+                    continue
+                }
+            }
+            if peer.uid() != uid {
+                close_quiet(move c)
+                continue
+            }
+        }
+        serve_conn(mut st, mut srv, c)
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+/// One non-blocking service pass: accepts pending clients (same-UID only on UDS) then pushes SSE events.
+pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if srv.uds >= 0 {
+        accept_some(mut st, mut srv, srv.uds, .Some(my_uid))
+    }
+    if srv.http >= 0 {
+        accept_some(mut st, mut srv, srv.http, .None)
+    }
+    let evs = collect_events(mut st)
+    if evs.is_empty() {
+        return
+    }
+    let alive: Vec<i32> = []
+    for i in 0..srv.sse.len() {
+        let fd = std.os.from_raw(srv.sse[i])
+        let ok = true
+        for j in 0..evs.len() {
+            let w = try { std.sys.Fs.write_all(fd, std.bytes.of_str(sse_frame(evs[j])).view_of())? }
+            if w is .Err(_) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            alive.push(std.os.into_raw(move fd))
+        } else {
+            close_quiet(move fd)
+        }
+    }
+    srv.sse = alive
+}
+
+/// Current process uid via a socketpair peer credential.
+pub fn current_uid() -> u32 needs { std.sys.Unix, std.sys.Fs } {
+    let (a, b) = std.sys.Unix.pair() catch { _ => return 0u32 }
+    let peer = std.sys.Unix.peer(a) catch {
+        _ => {
+            close_quiet(move a)
+            close_quiet(move b)
+            return 0u32
+        }
+    }
+    let uid = peer.uid()
+    close_quiet(move a)
+    close_quiet(move b)
+    uid
+}

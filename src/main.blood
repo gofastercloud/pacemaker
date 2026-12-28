@@ -39,16 +39,62 @@ pub fn main() -> u8 {
         .Watch => {
             provide { std.sys.Host, SystemProbe, SystemEventSink } {
                 let engine = PacemakerEngine.new(parsed.cfg)
+                let api = api_setup() catch {
+                    e => {
+                        std.sys.Stdio.eprintln("pacemaker api error: ${e}")
+                        return 1u8
+                    }
+                }
+                let state = ApiState.new(MetricRegistry.with_defaults())
+                let my_uid = current_uid()
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
+                let slice = std.time.millis(100i64)
                 while true {
                     let res = try { engine.step(std.sys.Clock.now())? }
-                    if res is .Err(e) {
+                    if res is .Ok(step) {
+                        record_snapshot(mut state, step.snapshot)
+                    } else if res is .Err(e) {
                         std.sys.Stdio.eprintln("pacemaker step error: ${e}")
                     }
-                    std.sys.Clock.sleep(dur)
+                    if api.uds >= 0 || api.http >= 0 {
+                        // Serve the local API between ticks in short slices.
+                        let waited = 0u64
+                        while waited < parsed.cfg.interval_ms {
+                            api.pump(mut state, my_uid)
+                            std.sys.Clock.sleep(slice)
+                            waited += 100u64
+                        }
+                    } else {
+                        std.sys.Clock.sleep(dur)
+                    }
                 }
             }
             return 0u8
         }
     }
+}
+
+/// Reads optional API endpoints from `PACEMAKER_API_UDS` (path) and `PACEMAKER_API_HTTP_PORT` (loopback only).
+fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
+    let uds = std.sys.Env.var_non_empty("PACEMAKER_API_UDS")
+    let port: Option<u16> = .None
+    if std.sys.Env.var_non_empty("PACEMAKER_API_HTTP_PORT") is .Some(raw) {
+        let v = std.num.parse_u64(raw) catch { _ => fail .InvalidConfig { reason: "invalid PACEMAKER_API_HTTP_PORT '${raw}'" } }
+        if v == 0u64 || v > 65535u64 {
+            fail .InvalidConfig { reason: "PACEMAKER_API_HTTP_PORT out of range" }
+        }
+        port = .Some(v.to_u16())
+    }
+    ApiServer.start(uds, port)?
+}
+
+/// Feeds the latest snapshot into the API metric registry.
+fn record_snapshot(mut st: ApiState, s: SystemSnapshot) {
+    let t = s.ts_ns
+    let _ = try { st.registry.record("host_load_1m", [], t, s.load_1m)? }
+    let _ = try { st.registry.record("host_load_5m", [], t, s.load_5m)? }
+    let _ = try { st.registry.record("host_load_15m", [], t, s.load_15m)? }
+    let _ = try { st.registry.record("host_cpu_busy_pct", [], t, s.cpu_busy_pct)? }
+    let _ = try { st.registry.record("host_mem_free_pct", [], t, s.mem_free_pct)? }
+    let _ = try { st.registry.record("host_swap_used_pct", [], t, s.swap_used_pct)? }
 }

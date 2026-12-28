@@ -1,0 +1,327 @@
+/// Local API core: transport-independent router over `MetricRegistry`, subscriptions and alarms.
+namespace pacemaker
+
+/// Max subscriptions / alarms (bounds memory).
+pub const API_MAX_ENTRIES: u64 = 64u64
+
+/// Max points returned by one query.
+pub const API_MAX_POINTS: u64 = 3600u64
+
+/// Subscription: emits new points of one series as they arrive.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub id: u64,
+    pub name: str,
+    pub labels: Vec<MetricLabel>,
+    pub last_ts: u64,
+}
+
+/// Threshold alarm on the latest value of one series (`gt` or `lt`); edge-triggered.
+@derive(Eq, Show)
+pub struct Alarm {
+    pub id: u64,
+    pub name: str,
+    pub labels: Vec<MetricLabel>,
+    pub gt: bool,
+    pub threshold: f64,
+    pub firing: bool,
+}
+
+/// Mutable API state shared by every transport.
+pub struct ApiState {
+    pub registry: MetricRegistry,
+    pub subs: Vec<Subscription>,
+    pub alarms: Vec<Alarm>,
+    pub next_id: u64,
+}
+
+/// Router response.
+@derive(Eq, Show)
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+pub fn ApiState.new(move registry: MetricRegistry) -> ApiState {
+    ApiState { registry: registry, subs: [], alarms: [], next_id: 1u64 }
+}
+
+fn reply(status: u16, move body: str) -> ApiResponse {
+    ApiResponse { status: status, body: body }
+}
+
+fn err_reply(status: u16, msg: str) -> ApiResponse {
+    reply(status, "{\"error\":${std.json.encode(msg)}}")
+}
+
+/// Parses `a=b&c=d` (no percent-decoding beyond `+`-free plain tokens) into pairs.
+pub fn parse_params(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts = raw.split("&")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() {
+            continue
+        }
+        let kv = p.split("=")
+        if kv.len() >= 2u64 {
+            out.push((kv[0].trim().clone(), kv[1].trim().clone()))
+        } else {
+            out.push((kv[0].clone(), ""))
+        }
+    }
+    out
+}
+
+fn param(ps: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..ps.len() {
+        if ps[i].0 == key {
+            return .Some(ps[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Labels are passed as `l.<key>=<value>` params.
+fn labels_of(ps: Vec<(str, str)>) -> Vec<MetricLabel> {
+    let out: Vec<MetricLabel> = []
+    for i in 0..ps.len() {
+        if ps[i].0.starts_with("l.") && ps[i].0.len() > 2u64 {
+            out.push(MetricLabel { key: ps[i].0[2u64..ps[i].0.len()].clone(), value: ps[i].1.clone() })
+        }
+    }
+    out
+}
+
+fn labels_json(ls: Vec<MetricLabel>) -> str {
+    let s = "{"
+    for i in 0..ls.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        s.push("${std.json.encode(ls[i].key)}:${std.json.encode(ls[i].value)}")
+    }
+    s.push("}")
+    s
+}
+
+fn points_json(pts: Vec<SeriesPoint>) -> str {
+    let s = "["
+    for i in 0..pts.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        s.push("[${pts[i].ts_ns},${pts[i].value}]")
+    }
+    s.push("]")
+    s
+}
+
+fn metrics_json(reg: MetricRegistry) -> str {
+    let names = reg.metric_names()
+    let s = "{\"metrics\":["
+    for i in 0..names.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        let keys = "["
+        let series = 0u64
+        if reg.schema_of(names[i]) is .Some(sc) {
+            series = sc.series_count
+            for j in 0..sc.label_keys.len() {
+                if j > 0u64 {
+                    keys.push(",")
+                }
+                keys.push(std.json.encode(sc.label_keys[j]))
+            }
+        }
+        keys.push("]")
+        s.push("{\"name\":${std.json.encode(names[i])},\"series\":${series},\"label_keys\":${keys}}")
+    }
+    s.push("]}")
+    s
+}
+
+fn parse_id(raw: str) -> Option<u64> {
+    let v = std.num.parse_u64(raw) catch { _ => return .None }
+    .Some(v)
+}
+
+fn subs_json(st: ApiState) -> str {
+    let s = "{\"subscriptions\":["
+    for i in 0..st.subs.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        let x = st.subs[i]
+        s.push("{\"id\":${x.id},\"name\":${std.json.encode(x.name)},\"labels\":${labels_json(x.labels)}}")
+    }
+    s.push("]}")
+    s
+}
+
+fn alarms_json(st: ApiState) -> str {
+    let s = "{\"alarms\":["
+    for i in 0..st.alarms.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        let a = st.alarms[i]
+        let op = if a.gt { "gt" } else { "lt" }
+        s.push("{\"id\":${a.id},\"name\":${std.json.encode(a.name)},\"labels\":${labels_json(a.labels)},\"op\":\"${op}\",\"threshold\":${a.threshold},\"firing\":${a.firing}}")
+    }
+    s.push("]}")
+    s
+}
+
+fn create_sub(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
+    let labels = labels_of(ps)
+    if !validate_metric_name(name) {
+        return err_reply(400u16, "invalid metric name")
+    }
+    if st.subs.len() >= API_MAX_ENTRIES {
+        return err_reply(429u16, "subscription limit reached")
+    }
+    // Start at the newest known point so only future samples are delivered.
+    let last = 0u64
+    let pts = st.registry.recent(name, labels, 1u64)
+    if pts.len() > 0u64 {
+        last = pts[0].ts_ns
+    }
+    let id = st.next_id
+    st.next_id += 1u64
+    st.subs.push(Subscription { id: id, name: name.clone(), labels: labels, last_ts: last })
+    reply(201u16, "{\"id\":${id}}")
+}
+
+fn create_alarm(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
+    let .Some(op) = param(ps, "op") else { return err_reply(400u16, "missing op (gt|lt)") }
+    let .Some(th_raw) = param(ps, "threshold") else { return err_reply(400u16, "missing threshold") }
+    if !validate_metric_name(name) {
+        return err_reply(400u16, "invalid metric name")
+    }
+    if op != "gt" && op != "lt" {
+        return err_reply(400u16, "op must be gt or lt")
+    }
+    let th = std.num.parse_f64(th_raw) catch { _ => return err_reply(400u16, "invalid threshold") }
+    if st.alarms.len() >= API_MAX_ENTRIES {
+        return err_reply(429u16, "alarm limit reached")
+    }
+    let id = st.next_id
+    st.next_id += 1u64
+    st.alarms.push(Alarm { id: id, name: name.clone(), labels: labels_of(ps), gt: op == "gt", threshold: th, firing: false })
+    reply(201u16, "{\"id\":${id}}")
+}
+
+/// Removes entry `id` from subs (`is_sub`) or alarms; returns whether it existed.
+fn delete_entry(mut st: ApiState, is_sub: bool, id: u64) -> bool {
+    if is_sub {
+        let kept: Vec<Subscription> = []
+        let found = false
+        for i in 0..st.subs.len() {
+            if st.subs[i].id == id { found = true } else { kept.push(st.subs[i].clone()) }
+        }
+        st.subs = kept
+        found
+    } else {
+        let kept: Vec<Alarm> = []
+        let found = false
+        for i in 0..st.alarms.len() {
+            if st.alarms[i].id == id { found = true } else { kept.push(st.alarms[i].clone()) }
+        }
+        st.alarms = kept
+        found
+    }
+}
+
+fn query(st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
+    let labels = labels_of(ps)
+    if !validate_metric_name(name) {
+        return err_reply(400u16, "invalid metric name")
+    }
+    let n = 60u64
+    if param(ps, "n") is .Some(raw) {
+        n = std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid n") }
+    }
+    if n > API_MAX_POINTS {
+        n = API_MAX_POINTS
+    }
+    match st.registry.slot_of(name, labels) {
+        .None => err_reply(404u16, "unknown series"),
+        .Some(_) => reply(200u16, "{\"name\":${std.json.encode(name)},\"labels\":${labels_json(labels)},\"points\":${points_json(st.registry.recent(name, labels, n))}}")
+    }
+}
+
+/// Routes `method path?query` + form-encoded `body` to a response.
+pub fn handle_request(mut st: ApiState, method: str, target: str, body: str) -> ApiResponse {
+    let pq = target.split("?")
+    let path = pq[0].clone()
+    let ps = if pq.len() > 1u64 { parse_params(pq[1]) } else { [] }
+    let bps = parse_params(body)
+    for i in 0..bps.len() {
+        ps.push(bps[i].clone())
+    }
+    if method == "GET" && path == "/v1/metrics" {
+        return reply(200u16, metrics_json(st.registry))
+    }
+    if method == "GET" && path == "/v1/query" {
+        return query(st, ps)
+    }
+    if path == "/v1/subscriptions" {
+        if method == "GET" { return reply(200u16, subs_json(st)) }
+        if method == "POST" { return create_sub(mut st, ps) }
+    }
+    if path == "/v1/alarms" {
+        if method == "GET" { return reply(200u16, alarms_json(st)) }
+        if method == "POST" { return create_alarm(mut st, ps) }
+    }
+    if method == "DELETE" {
+        let is_sub = path.starts_with("/v1/subscriptions/")
+        let is_alarm = path.starts_with("/v1/alarms/")
+        if is_sub || is_alarm {
+            let raw = if is_sub { path["/v1/subscriptions/".len()..path.len()].clone() } else { path["/v1/alarms/".len()..path.len()].clone() }
+            let .Some(id) = parse_id(raw) else { return err_reply(400u16, "invalid id") }
+            if delete_entry(mut st, is_sub, id) {
+                return reply(200u16, "{\"deleted\":${id}}")
+            }
+            return err_reply(404u16, "no such id")
+        }
+    }
+    if path.starts_with("/v1/") {
+        return err_reply(405u16, "method not allowed or unknown route")
+    }
+    err_reply(404u16, "not found")
+}
+
+/// Collects pending events (new subscription points + alarm edge transitions) as JSON lines.
+pub fn collect_events(mut st: ApiState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..st.subs.len() {
+        let sub = st.subs[i].clone()
+        let pts = st.registry.recent(sub.name, sub.labels, API_MAX_POINTS)
+        for j in 0..pts.len() {
+            if pts[j].ts_ns > sub.last_ts {
+                out.push("{\"type\":\"sample\",\"sub\":${sub.id},\"name\":${std.json.encode(sub.name)},\"ts\":${pts[j].ts_ns},\"value\":${pts[j].value}}")
+                st.subs[i].last_ts = pts[j].ts_ns
+            }
+        }
+    }
+    for i in 0..st.alarms.len() {
+        let a = st.alarms[i].clone()
+        let pts = st.registry.recent(a.name, a.labels, 1u64)
+        if pts.len() == 0u64 {
+            continue
+        }
+        let v = pts[0].value
+        let hit = if a.gt { v > a.threshold } else { v < a.threshold }
+        if hit != a.firing {
+            st.alarms[i].firing = hit
+            let kind = if hit { "alarm_fired" } else { "alarm_cleared" }
+            out.push("{\"type\":\"${kind}\",\"alarm\":${a.id},\"name\":${std.json.encode(a.name)},\"value\":${v},\"threshold\":${a.threshold}}")
+        }
+    }
+    out
+}

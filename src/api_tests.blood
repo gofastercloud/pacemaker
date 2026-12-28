@@ -1,0 +1,142 @@
+/// Deterministic API tests (no wall-clock sleeps; socketpairs instead of timers).
+namespace pacemaker
+
+fn new_state() -> ApiState {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    st.registry.record("cpu", [MetricLabel { key: "core", value: "0" }], 1u64, 0.5) catch { _ => assert(false) }
+    st
+}
+
+test "metrics and query routes" {
+    let st = new_state()
+    let m = handle_request(mut st, "GET", "/v1/metrics", "")
+    assert(m.status == 200u16 && m.body.contains("\"name\":\"cpu\""))
+    let q = handle_request(mut st, "GET", "/v1/query?name=cpu&l.core=0&n=5", "")
+    assert(q.status == 200u16 && q.body.contains("[1,0.5]"))
+    assert(handle_request(mut st, "GET", "/v1/query?name=nope", "").status == 404u16)
+    assert(handle_request(mut st, "GET", "/v1/query?name=a{b}", "").status == 400u16)
+    assert(handle_request(mut st, "GET", "/v1/query", "").status == 400u16)
+    assert(handle_request(mut st, "GET", "/v1/zzz", "").status == 405u16)
+    assert(handle_request(mut st, "GET", "/other", "").status == 404u16)
+}
+
+test "subscriptions create, emit new points only, delete" {
+    let st = new_state()
+    let r = handle_request(mut st, "POST", "/v1/subscriptions", "name=cpu&l.core=0")
+    assert(r.status == 201u16 && r.body == "{\"id\":1}")
+    assert(collect_events(mut st).len() == 0u64)
+    st.registry.record("cpu", [MetricLabel { key: "core", value: "0" }], 2u64, 0.7) catch { _ => assert(false) }
+    let ev = collect_events(mut st)
+    assert(ev.len() == 1u64 && ev[0].contains("\"ts\":2"))
+    assert(collect_events(mut st).len() == 0u64)
+    assert(handle_request(mut st, "DELETE", "/v1/subscriptions/9", "").status == 404u16)
+    assert(handle_request(mut st, "DELETE", "/v1/subscriptions/x", "").status == 400u16)
+    assert(handle_request(mut st, "DELETE", "/v1/subscriptions/1", "").status == 200u16)
+    assert(st.subs.len() == 0u64)
+    assert(handle_request(mut st, "POST", "/v1/subscriptions", "name=bad name").status == 400u16)
+}
+
+test "alarms are edge triggered and deletable" {
+    let st = new_state()
+    let l = [MetricLabel { key: "core", value: "0" }]
+    assert(handle_request(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=0.9&l.core=0").status == 201u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms", "name=cpu&op=eq&threshold=1").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=abc").status == 400u16)
+    assert(collect_events(mut st).len() == 0u64)
+    st.registry.record("cpu", l, 2u64, 0.95) catch { _ => assert(false) }
+    let ev = collect_events(mut st)
+    assert(ev.len() == 1u64 && ev[0].contains("alarm_fired"))
+    st.registry.record("cpu", l, 3u64, 0.96) catch { _ => assert(false) }
+    assert(collect_events(mut st).len() == 0u64)
+    st.registry.record("cpu", l, 4u64, 0.1) catch { _ => assert(false) }
+    assert(collect_events(mut st)[0].contains("alarm_cleared"))
+    assert(handle_request(mut st, "GET", "/v1/alarms", "").body.contains("\"op\":\"gt\""))
+    assert(handle_request(mut st, "DELETE", "/v1/alarms/1", "").status == 200u16)
+    assert(st.alarms.len() == 0u64)
+}
+
+test "http parsing and formatting" {
+    let ok = parse_http_request("POST /v1/alarms HTTP/1.1\r\nContent-Length: 5\r\n\r\na=b&c")
+    assert(ok is .Some(r) && r.method == "POST" && r.body == "a=b&c")
+    assert(parse_http_request("garbage") is .None)
+    assert(parse_http_request("GET / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab") is .None)
+    let out = format_http_response(ApiResponse { status: 404u16, body: "{}" })
+    assert(out.starts_with("HTTP/1.1 404 Not Found") && out.contains("Content-Length: 2"))
+    assert(sse_frame("x") == "data: x\n\n")
+}
+
+test "serve_conn answers over a socketpair and retains SSE streams" {
+    provide { std.sys.Host } {
+        let st = new_state()
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let (c, s) = std.sys.Unix.pair() catch {
+            _ => {
+                assert(false)
+                (std.os.from_raw(-1), std.os.from_raw(-1))
+            }
+        }
+        std.sys.Fs.write_all(c, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s)
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Fs.read_some(c, mut buf) catch { _ => 0u64 }
+        assert(n > 0u64)
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        assert(text.starts_with("HTTP/1.1 200 OK") && text.contains("cpu"))
+
+        let (c2, s2) = std.sys.Unix.pair() catch {
+            _ => {
+                assert(false)
+                (std.os.from_raw(-1), std.os.from_raw(-1))
+            }
+        }
+        std.sys.Fs.write_all(c2, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s2)
+        assert(srv.sse.len() == 1u64)
+        handle_request(mut st, "POST", "/v1/subscriptions", "name=cpu&l.core=0")
+        st.registry.record("cpu", [MetricLabel { key: "core", value: "0" }], 5u64, 1.0) catch { _ => assert(false) }
+        srv.pump(mut st, current_uid())
+        let buf2 = std.bytes.Bytes.with_capacity(4096u64)
+        let n2 = std.sys.Fs.read_some(c2, mut buf2) catch { _ => 0u64 }
+        assert(n2 > 0u64 && std.text.from_utf8_lossy(buf2.view_of()).contains("data: {"))
+        let _ = std.sys.Fs.close(move c) catch { _ => () }
+        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+    }
+}
+
+test "uds listener is 0700 and same-uid clients are served" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-api-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
+            _ => {
+                assert(false)
+                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+            }
+        }
+        let stt = std.sys.Fs.stat(path) catch { _ => { assert(false); return } }
+        assert((stt.mode & 511u16) == 448u16)
+        let st = new_state()
+        let cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(cl, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump(mut st, current_uid())
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Fs.read_some(cl, mut buf) catch { _ => 0u64 }
+        assert(n > 0u64)
+        // Wrong-UID expectation drops the client without a reply.
+        let cl2 = std.sys.Unix.connect(path) catch {
+            _ => {
+                let _ = std.sys.Fs.close(move cl) catch { _ => () }
+                assert(false)
+                return
+            }
+        }
+        srv.pump(mut st, current_uid() + 1u32)
+        let b2 = std.bytes.Bytes.with_capacity(64u64)
+        let n2 = std.sys.Fs.read_some(cl2, mut b2) catch { _ => 0u64 }
+        assert(n2 == 0u64)
+        let _ = std.sys.Fs.close(move cl) catch { _ => () }
+        let _ = std.sys.Fs.close(move cl2) catch { _ => () }
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}
