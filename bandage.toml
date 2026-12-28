@@ -1,5 +1,15 @@
-[audit]
+# Pacemaker mechanical governance rules (enforced via `bandage audit`).
+
+[rules]
+unused-variant = "error"
+duplicate-function = "error"
+untested-change = "warn"
 new-access = "error"
+unused-file = "warn"
+unused-function = "warn"
+unused-type = "warn"
+unused-const = "warn"
+test-only-definition = "warn"
 
 [complexity]
-max-file-lines = 500
+max = 30
