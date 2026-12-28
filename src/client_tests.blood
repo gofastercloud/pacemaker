@@ -38,6 +38,31 @@ test "client requests round-trip through the router" {
     assert(handle_request(mut st, ur.method, ur.target, ur.body).status == 200u16)
 }
 
+test "client push helpers validate and round-trip POST /v1/ingest" {
+    let l: Vec<MetricLabel> = [MetricLabel { key: "job", value: "sync" }]
+    assert(client_push_gauge("bad name", l.clone(), 1.0, 1u64) is .None)
+    assert(client_push_gauge("g", l.clone(), 0.0 / 0.0, 1u64) is .None)
+    assert(client_push_gauge("g", l.clone(), 1.0 / 0.0, 1u64) is .None)
+    assert(client_push_counter("c", l.clone(), -2.0, 1u64) is .None)
+
+    let g = client_push_gauge("queue_depth", l.clone(), 4.5, 10u64) ?? client_metrics()
+    assert(g.method == "POST" && g.target == "/v1/ingest" && g.body.contains("type=gauge"))
+    let c = client_push_counter("items_total", l.clone(), 9.0, 11u64) ?? client_metrics()
+    assert(c.method == "POST" && c.target == "/v1/ingest" && c.body.contains("type=counter"))
+
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let rg = handle_request(mut st, g.method, g.target, g.body)
+    assert(rg.status == 200u16 && rg.body.contains("\"accepted\":true"))
+    let rc = handle_request(mut st, c.method, c.target, c.body)
+    assert(rc.status == 200u16 && rc.body.contains("\"type\":\"counter\""))
+    let q = client_query("queue_depth", l, 5u64) ?? client_metrics()
+    let qr = handle_request(mut st, q.method, q.target, q.body)
+    let pts = parse_points(qr.body)
+    assert(pts.len() == 1u64 && pts[0].0 == 10u64 && pts[0].1 == 4.5)
+    let prom = handle_request(mut st, "GET", "/metrics", "")
+    assert(prom.status == 200u16 && prom.body.contains("items_total{job=\"sync\"} 9"))
+}
+
 test "response and sse parsing" {
     assert(parse_response("junk") is .None)
     assert(parse_response("HTTP/1.1 999 X\r\n\r\n") is .None)

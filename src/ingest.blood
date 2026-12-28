@@ -1,0 +1,313 @@
+/// External metric push ingestion engine (POST /v1/ingest).
+/// Validates gauges/counters, enforces bounded cardinality, writes non-blocking into
+/// `MetricRegistry` ring buffers, updates online Welford/EWMA/MAD anomaly detection,
+/// and renders Prometheus text exposition for `/metrics`.
+namespace pacemaker
+
+/// Default max distinct external series tracked for anomaly detection and `/metrics`.
+pub const INGEST_MAX_SERIES: u64 = 256u64
+
+/// Max queued SSE anomaly events retained in memory (non-blocking drop on overflow).
+pub const INGEST_MAX_EVENTS: u64 = 64u64
+
+/// Bounded sliding window length for robust MAD z-score calculation.
+pub const INGEST_MAD_WINDOW: u64 = 32u64
+
+/// Default EWMA smoothing factor.
+pub const INGEST_EWMA_ALPHA: f64 = 0.2
+
+/// Default warmup samples before statistical anomaly scoring triggers.
+pub const INGEST_WARMUP_SAMPLES: u64 = 10u64
+
+/// Default anomaly z-score threshold.
+pub const INGEST_Z_THRESHOLD: f64 = 3.5
+
+/// Default anomaly cooldown samples.
+pub const INGEST_COOLDOWN_SAMPLES: u64 = 5u64
+
+/// Supported external metric types.
+@derive(Eq, Show, Copy)
+pub enum IngestKind {
+    Gauge,
+    Counter,
+}
+
+/// Wire-format string for `IngestKind`.
+pub fn IngestKind.as_str(k: IngestKind) -> str {
+    match k {
+        .Gauge => "gauge",
+        .Counter => "counter",
+    }
+}
+
+/// Parses `"gauge"` or `"counter"`.
+pub fn parse_ingest_kind(raw: str) -> Option<IngestKind> {
+    if raw == "gauge" {
+        .Some(.Gauge)
+    } else if raw == "counter" {
+        .Some(.Counter)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` for finite floating-point numbers (rejects NaN, +Inf, -Inf).
+pub fn is_finite_f64(v: f64) -> bool {
+    (v - v) == 0.0
+}
+
+/// Validated external metric sample ready to ingest.
+@derive(Eq, Show)
+pub struct IngestSample {
+    pub name: str,
+    pub labels: Vec<MetricLabel>,
+    pub kind: IngestKind,
+    pub value: f64,
+    pub ts_ns: u64,
+}
+
+/// Anomaly detected on an ingested external metric series.
+@derive(Eq, Show)
+pub struct IngestAnomaly {
+    pub name: str,
+    pub labels: Vec<MetricLabel>,
+    pub ts_ns: u64,
+    pub value: f64,
+    pub welford_z: Option<f64>,
+    pub ewma_mean: f64,
+    pub mad_z: Option<f64>,
+}
+
+/// Per-series online statistical state and latest value for Prometheus exposition.
+@derive(Eq, Show)
+pub struct IngestSeriesState {
+    pub name: str,
+    pub labels: Vec<MetricLabel>,
+    pub kind: IngestKind,
+    pub last_value: f64,
+    pub last_ts: u64,
+    pub welford: OnlineSeries,
+    pub ewma: Ewma,
+    pub window: Vec<f64>,
+    pub window_idx: u64,
+}
+
+/// Outcome of one `IngestEngine.ingest` call.
+@derive(Eq, Show)
+pub struct IngestResult {
+    pub accepted: bool,
+    pub status: u16,
+    pub error: str,
+    pub anomaly: Option<IngestAnomaly>,
+}
+
+/// Bounded-cardinality ingestion engine with online Welford/EWMA/MAD anomaly tracking.
+pub struct IngestEngine {
+    pub max_series: u64,
+    pub warmup: u64,
+    pub z_threshold: f64,
+    pub cooldown: u64,
+    pub series_index: Map<str, u64>,
+    pub states: Vec<IngestSeriesState>,
+    pub pending_events: Vec<str>,
+    pub accepted_total: u64,
+    pub rejected_total: u64,
+    pub anomalies_total: u64,
+}
+
+/// Creates a new `IngestEngine` capped at `max_series` distinct series.
+pub fn IngestEngine.new(max_series: u64) -> IngestEngine {
+    let cap = if max_series == 0u64 { 1u64 } else { max_series }
+    IngestEngine {
+        max_series: cap,
+        warmup: INGEST_WARMUP_SAMPLES,
+        z_threshold: INGEST_Z_THRESHOLD,
+        cooldown: INGEST_COOLDOWN_SAMPLES,
+        series_index: Map.new<str, u64>(),
+        states: [],
+        pending_events: [],
+        accepted_total: 0u64,
+        rejected_total: 0u64,
+        anomalies_total: 0u64,
+    }
+}
+
+/// Creates an `IngestEngine` with default limits.
+pub fn IngestEngine.with_defaults() -> IngestEngine {
+    IngestEngine.new(INGEST_MAX_SERIES)
+}
+
+/// Number of distinct external series currently tracked.
+pub fn IngestEngine.series_count(eng: IngestEngine) -> u64 {
+    eng.states.len()
+}
+
+fn reject(mut eng: IngestEngine, status: u16, reason: str) -> IngestResult {
+    eng.rejected_total += 1u64
+    IngestResult { accepted: false, status: status, error: reason.clone(), anomaly: .None }
+}
+
+fn push_mad_window(mut st: IngestSeriesState, value: f64) {
+    if st.window.len() < INGEST_MAD_WINDOW {
+        st.window.push(value)
+        st.window_idx = st.window.len() % INGEST_MAD_WINDOW
+    } else {
+        st.window[st.window_idx] = value
+        st.window_idx = (st.window_idx + 1u64) % INGEST_MAD_WINDOW
+    }
+}
+
+fn format_anomaly_event(a: IngestAnomaly) -> str {
+    let wz = match a.welford_z {
+        .Some(z) => "${z}",
+        .None => "null",
+    }
+    let mz = match a.mad_z {
+        .Some(z) => "${z}",
+        .None => "null",
+    }
+    "{\"type\":\"ingest_anomaly\",\"name\":${std.json.encode(a.name)},\"ts\":${a.ts_ns},\"value\":${a.value},\"welford_z\":${wz},\"ewma_mean\":${a.ewma_mean},\"mad_z\":${mz}}"
+}
+
+fn update_series_stats(mut eng: IngestEngine, slot: u64, value: f64, ts_ns: u64) -> Option<IngestAnomaly> {
+    let st = eng.states[slot].clone()
+    let wz = st.welford.observe(value, eng.warmup, eng.z_threshold, eng.cooldown, true)
+    let mz: Option<f64> = .None
+    if st.window.len() >= eng.warmup && st.window.len() >= 3u64 {
+        let win = st.window.view_of()
+        if median(win) is .Some(med) {
+            if mad(win) is .Some(d) {
+                let floor_d = if d < 0.25 { 0.25 } else { d }
+                mz = .Some(0.6745 * (value - med) / floor_d)
+            }
+        }
+    }
+    st.ewma.update(value)
+    push_mad_window(mut st, value)
+    st.last_value = value
+    st.last_ts = ts_ns
+
+    let mad_hit = match mz {
+        .Some(z) => abs_f64(z) >= eng.z_threshold,
+        .None => false,
+    }
+    let anom: Option<IngestAnomaly> = .None
+    if wz is .Some(_) || mad_hit {
+        let a = IngestAnomaly {
+            name: st.name.clone(),
+            labels: st.labels.clone(),
+            ts_ns: ts_ns,
+            value: value,
+            welford_z: wz,
+            ewma_mean: st.ewma.mean,
+            mad_z: mz,
+        }
+        eng.anomalies_total += 1u64
+        if eng.pending_events.len() < INGEST_MAX_EVENTS {
+            eng.pending_events.push(format_anomaly_event(a.clone()))
+        }
+        anom = .Some(a)
+    }
+    eng.states[slot] = st
+    anom
+}
+
+/// Validates and ingests one external metric sample into `reg` and `eng`.
+/// Strictly non-blocking; rejects invalid names/labels, non-finite values, negative counters,
+/// type mismatches, and series beyond bounded cardinality.
+pub fn IngestEngine.ingest(
+    mut eng: IngestEngine,
+    mut reg: MetricRegistry,
+    sample: IngestSample,
+) -> IngestResult {
+    if !is_finite_f64(sample.value) {
+        return reject(mut eng, 400u16, "non-finite value")
+    }
+    if sample.kind == .Counter && sample.value < 0.0 {
+        return reject(mut eng, 400u16, "counter value must be non-negative")
+    }
+    let sorted = validate_series(sample.name, sample.labels.view_of()) catch {
+        e => {
+            let msg = match e {
+                .InvalidName { reason } => reason,
+                .InvalidLabel { reason } => reason,
+                .SeriesLimit { limit } => "series limit ${limit}",
+            }
+            return reject(mut eng, 400u16, msg)
+        }
+    }
+    let key = format_series_key(sample.name, sorted.view_of())
+    let existing = eng.series_index.lookup(key.clone())
+    match existing {
+        .Some(slot) => {
+            if eng.states[slot].kind != sample.kind {
+                return reject(mut eng, 400u16, "metric type mismatch")
+            }
+        }
+        .None => {
+            if eng.states.len() >= eng.max_series {
+                return reject(mut eng, 429u16, "series limit reached")
+            }
+        }
+    }
+    reg.record(sample.name, sorted.view_of(), sample.ts_ns, sample.value) catch {
+        e => {
+            return match e {
+                .SeriesLimit { limit } => reject(mut eng, 429u16, "registry series limit ${limit}"),
+                .InvalidName { reason } => reject(mut eng, 400u16, reason),
+                .InvalidLabel { reason } => reject(mut eng, 400u16, reason),
+            }
+        }
+    }
+    let slot = match existing {
+        .Some(idx) => idx,
+        .None => {
+            let idx = eng.states.len()
+            eng.states.push(IngestSeriesState {
+                name: sample.name.clone(),
+                labels: sorted,
+                kind: sample.kind,
+                last_value: sample.value,
+                last_ts: sample.ts_ns,
+                welford: OnlineSeries.new(),
+                ewma: Ewma.new(INGEST_EWMA_ALPHA),
+                window: [],
+                window_idx: 0u64,
+            })
+            eng.series_index.insert(key, idx)
+            idx
+        }
+    }
+    let anom = update_series_stats(mut eng, slot, sample.value, sample.ts_ns)
+    eng.accepted_total += 1u64
+    IngestResult { accepted: true, status: 200u16, error: "", anomaly: anom }
+}
+
+/// Drains and clears queued ingest anomaly SSE event payloads.
+pub fn IngestEngine.drain_events(mut eng: IngestEngine) -> Vec<str> {
+    let out = eng.pending_events.clone()
+    eng.pending_events = []
+    out
+}
+
+/// Renders all ingested external gauges/counters plus ingest self-metrics in
+/// Prometheus text exposition format 0.0.4.
+pub fn IngestEngine.render_prometheus(eng: IngestEngine) -> str {
+    let out = ""
+    let emitted_headers = Map.new<str, bool>()
+    for i in 0..eng.states.len() {
+        let st = eng.states[i]
+        if emitted_headers.lookup(st.name.clone()) is .None {
+            emitted_headers.insert(st.name.clone(), true)
+            let kind = st.kind.as_str()
+            out.push("# HELP ${st.name} External pushed ${kind}.\n# TYPE ${st.name} ${kind}\n")
+        }
+        out.push(format_series_key(st.name, st.labels.view_of()))
+        out.push(" ${st.last_value}\n")
+    }
+    out.push("# HELP pacemaker_ingest_accepted_total Total accepted external metric samples.\n# TYPE pacemaker_ingest_accepted_total counter\npacemaker_ingest_accepted_total ${eng.accepted_total}\n")
+    out.push("# HELP pacemaker_ingest_rejected_total Total rejected external metric samples.\n# TYPE pacemaker_ingest_rejected_total counter\npacemaker_ingest_rejected_total ${eng.rejected_total}\n")
+    out.push("# HELP pacemaker_ingest_anomalies_total Total anomalies detected on external metrics.\n# TYPE pacemaker_ingest_anomalies_total counter\npacemaker_ingest_anomalies_total ${eng.anomalies_total}\n")
+    out.push("# HELP pacemaker_ingest_series Number of active external metric series.\n# TYPE pacemaker_ingest_series gauge\npacemaker_ingest_series ${eng.states.len()}\n")
+    out
+}

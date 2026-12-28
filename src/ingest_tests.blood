@@ -1,0 +1,113 @@
+/// Deterministic tests for external metric push ingestion (zero wall-clock sleeps).
+namespace pacemaker
+
+test "ingest validates names, labels, values, types, and mismatches" {
+    let eng = IngestEngine.with_defaults()
+    let reg = MetricRegistry.with_defaults()
+    let bad_names = ["", "1bad", "bad name", "a{b}", "x=y"]
+    for i in 0..bad_names.len() {
+        let r = eng.ingest(mut reg, IngestSample { name: bad_names[i].clone(), labels: [], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
+        assert(!r.accepted && r.status == 400u16)
+    }
+    let dup: Vec<MetricLabel> = [MetricLabel { key: "k", value: "a" }, MetricLabel { key: "k", value: "b" }]
+    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: dup, kind: .Gauge, value: 1.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: [], kind: .Gauge, value: 0.0 / 0.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: [], kind: .Gauge, value: 1.0 / 0.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: [], kind: .Counter, value: -1.0, ts_ns: 1u64 }).status == 400u16)
+
+    let ok = eng.ingest(mut reg, IngestSample { name: "app_qps", labels: [], kind: .Gauge, value: 42.0, ts_ns: 10u64 })
+    assert(ok.accepted && ok.status == 200u16)
+    let mismatch = eng.ingest(mut reg, IngestSample { name: "app_qps", labels: [], kind: .Counter, value: 43.0, ts_ns: 11u64 })
+    assert(!mismatch.accepted && mismatch.status == 400u16)
+    assert(eng.accepted_total == 1u64)
+    assert(eng.rejected_total == 10u64)
+}
+
+test "ingest enforces bounded cardinality and still updates existing series" {
+    let eng = IngestEngine.new(2u64)
+    let reg = MetricRegistry.with_defaults()
+    let l1: Vec<MetricLabel> = [MetricLabel { key: "svc", value: "a" }]
+    let l2: Vec<MetricLabel> = [MetricLabel { key: "svc", value: "b" }]
+    let l3: Vec<MetricLabel> = [MetricLabel { key: "svc", value: "c" }]
+    assert(eng.ingest(mut reg, IngestSample { name: "req_ms", labels: l1.clone(), kind: .Gauge, value: 1.0, ts_ns: 1u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "req_ms", labels: l2, kind: .Gauge, value: 2.0, ts_ns: 2u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "req_ms", labels: l1, kind: .Gauge, value: 3.0, ts_ns: 3u64 }).accepted)
+    let over = eng.ingest(mut reg, IngestSample { name: "req_ms", labels: l3, kind: .Gauge, value: 4.0, ts_ns: 4u64 })
+    assert(!over.accepted && over.status == 429u16)
+    assert(eng.series_count() == 2u64)
+    assert(reg.series_count() == 2u64)
+    assert(eng.rejected_total == 1u64)
+}
+
+test "ingest triggers online Welford/EWMA/MAD anomaly and emits SSE event" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let l: Vec<MetricLabel> = [MetricLabel { key: "app", value: "worker" }]
+    for i in 0..12u64 {
+        let v = 10.0 + (i % 2u64).to_f64() * 0.2
+        let r = handle_request(mut st, "POST", "/v1/ingest", "name=job_latency_ms&type=gauge&value=${v}&ts=${i + 1u64}&l.app=worker")
+        assert(r.status == 200u16 && r.body.contains("\"anomaly\":false"))
+    }
+    let spike = handle_request(mut st, "POST", "/v1/ingest", "name=job_latency_ms&type=gauge&value=500.0&ts=99&l.app=worker")
+    assert(spike.status == 200u16 && spike.body.contains("\"anomaly\":true"))
+    assert(st.ingest.anomalies_total == 1u64)
+
+    let evs = collect_events(mut st)
+    assert(evs.len() == 1u64 && evs[0].contains("\"type\":\"ingest_anomaly\"") && evs[0].contains("ewma_mean"))
+    assert(collect_events(mut st).len() == 0u64)
+
+    // Verify pushed data landed directly in MetricRegistry ring buffer.
+    let q = handle_request(mut st, "GET", "/v1/query?name=job_latency_ms&l.app=worker&n=2", "")
+    let pts = parse_points(q.body)
+    assert(q.status == 200u16 && pts.len() == 2u64 && pts[1].0 == 99u64 && pts[1].1 == 500.0)
+}
+
+test "ingest router validation and Prometheus /metrics exposition" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    assert(handle_request(mut st, "POST", "/v1/ingest", "value=1").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=x").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=x&value=nan").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=x&value=1&type=hist").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=x&value=1&ts=nope").status == 400u16)
+
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=app_reqs&type=counter&value=7&ts=1&l.env=dev").status == 200u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=app_reqs&type=counter&value=12&ts=2&l.env=dev").status == 200u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=app_temp&value=36.5&ts=3").status == 200u16)
+
+    let prom = handle_request(mut st, "GET", "/metrics", "")
+    assert(prom.status == 200u16)
+    assert(prom.body.contains("# TYPE app_reqs counter"))
+    assert(prom.body.contains("app_reqs{env=\"dev\"} 12"))
+    assert(prom.body.contains("# TYPE app_temp gauge"))
+    assert(prom.body.contains("app_temp 36.5"))
+    assert(prom.body.contains("pacemaker_ingest_accepted_total 3"))
+    assert(prom.body.contains("pacemaker_ingest_rejected_total 1"))
+    assert(prom.body.contains("pacemaker_ingest_series 2"))
+}
+
+test "POST /v1/ingest works non-blocking over 0700 UDS" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-ingest-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
+            _ => {
+                assert(false)
+                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+            }
+        }
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        let req = client_push_gauge("custom_depth", [MetricLabel { key: "q", value: "main" }], 19.0, 55u64) ?? client_metrics()
+        std.sys.Fs.write_all(cl, std.bytes.of_str(ClientRequest.to_http(req)).view_of()) catch { _ => assert(false) }
+        srv.pump(mut st, current_uid())
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Fs.read_some(cl, mut buf) catch { _ => 0u64 }
+        assert(n > 0u64)
+        let resp = parse_response(std.text.from_utf8_lossy(buf.view_of())) ?? ClientResponse { status: 0u16, body: "" }
+        assert(resp.status == 200u16 && resp.body.contains("\"accepted\":true"))
+        let pts = st.registry.recent("custom_depth", [MetricLabel { key: "q", value: "main" }], 1u64)
+        assert(pts.len() == 1u64 && pts[0].ts_ns == 55u64 && pts[0].value == 19.0)
+        let _ = std.sys.Fs.close(move cl) catch { _ => () }
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}

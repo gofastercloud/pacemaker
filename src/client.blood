@@ -85,6 +85,30 @@ pub fn client_alarm(name: str, labels: Vec<MetricLabel>, gt: bool, threshold: f6
     .Some(ClientRequest { method: "POST", target: "/v1/alarms", body: "name=${name}&op=${op}&threshold=${threshold}${ls}" })
 }
 
+/// POST /v1/ingest pushes one custom gauge or counter sample into the local daemon.
+/// Returns `.None` on invalid metric name/labels, non-finite value, or negative counter.
+pub fn client_ingest(name: str, labels: Vec<MetricLabel>, value: f64, is_counter: bool, ts_ns: u64) -> Option<ClientRequest> {
+    if !validate_metric_name(name) || (value - value) != 0.0 {
+        return .None
+    }
+    if is_counter && value < 0.0 {
+        return .None
+    }
+    let .Some(ls) = label_params(labels) else { return .None }
+    let kind = if is_counter { "counter" } else { "gauge" }
+    .Some(ClientRequest { method: "POST", target: "/v1/ingest", body: "name=${name}&type=${kind}&value=${value}&ts=${ts_ns}${ls}" })
+}
+
+/// POST /v1/ingest convenience helper for a gauge metric.
+pub fn client_push_gauge(name: str, labels: Vec<MetricLabel>, value: f64, ts_ns: u64) -> Option<ClientRequest> {
+    client_ingest(name, labels, value, false, ts_ns)
+}
+
+/// POST /v1/ingest convenience helper for a counter metric.
+pub fn client_push_counter(name: str, labels: Vec<MetricLabel>, value: f64, ts_ns: u64) -> Option<ClientRequest> {
+    client_ingest(name, labels, value, true, ts_ns)
+}
+
 /// DELETE /v1/alarms/<id>
 pub fn client_delete_alarm(id: u64) -> ClientRequest {
     ClientRequest { method: "DELETE", target: "/v1/alarms/${id}", body: "" }
