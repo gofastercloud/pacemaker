@@ -104,17 +104,6 @@ pub fn AlarmEngine.add_rule(
     .Some(id)
 }
 
-/// Removes a rule by id; true when it existed.
-pub fn AlarmEngine.remove_rule(mut e: AlarmEngine, id: u64) -> bool {
-    let kept: Vec<AlarmRule> = []
-    let found = false
-    for i in 0..e.rules.len() {
-        if e.rules[i].id == id { found = true } else { kept.push(e.rules[i].clone()) }
-    }
-    e.rules = kept
-    found
-}
-
 fn crossed_fire(r: AlarmRule, v: f64) -> bool {
     if r.gt { v >= r.fire_at } else { v <= r.fire_at }
 }

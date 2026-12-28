@@ -90,11 +90,6 @@ pub fn client_delete_alarm(id: u64) -> ClientRequest {
     ClientRequest { method: "DELETE", target: "/v1/alarms/${id}", body: "" }
 }
 
-/// GET /v1/events (SSE stream; read frames with `parse_sse_events`).
-pub fn client_events() -> ClientRequest {
-    ClientRequest { method: "GET", target: "/v1/events", body: "" }
-}
-
 /// Parses a full HTTP response; `.None` when malformed.
 pub fn parse_response(raw: str) -> Option<ClientResponse> {
     let parts = raw.split("\r\n\r\n")

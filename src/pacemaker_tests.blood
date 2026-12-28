@@ -139,3 +139,60 @@ test "CLI parser validates flags, watch-dir budgets, and rejects bad input" {
     assert(parsed.cfg.dir_budgets.len() == 1u64 && parsed.cfg.dir_budgets[0].max_mib == 2048u64)
     assert(parsed.cfg.notify_uds == .Some("/tmp/p.sock"))
 }
+
+test "record_snapshot populates API registry with host metrics" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let snap = sample_snap(1000u64, 2.5, 65.0, 200u64)
+    record_snapshot(mut st, snap)
+    let q_load = handle_request(mut st, "GET", "/v1/query?name=host_load_1m&n=5", "")
+    assert(q_load.status == 200u16 && q_load.body.contains("[1000,2.5]"))
+    let q_mem = handle_request(mut st, "GET", "/v1/query?name=host_mem_free_pct&n=5", "")
+    assert(q_mem.status == 200u16 && q_mem.body.contains("[1000,65.0]"))
+    let q_cpu = handle_request(mut st, "GET", "/v1/query?name=host_cpu_busy_pct&n=5", "")
+    assert(q_cpu.status == 200u16 && q_cpu.body.contains("[1000,25.0]"))
+    let q_swap = handle_request(mut st, "GET", "/v1/query?name=host_swap_used_pct&n=5", "")
+    assert(q_swap.status == 200u16 && q_swap.body.contains("[1000,5.0]"))
+}
+
+test "api_setup returns disabled server when env vars are unset" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } {
+            let srv = api_setup()?
+            assert(srv.uds == -1 && srv.http == -1)
+        }
+    }
+}
+
+test "api_setup validates PACEMAKER_API_HTTP_PORT and fails on invalid or out-of-range values" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("PACEMAKER_API_HTTP_PORT", "not-a-port")
+            let bad_parse = try { api_setup()? }
+            assert(bad_parse is .Err(.InvalidConfig { .. }))
+
+            std.sys.Env.TestControl.set("PACEMAKER_API_HTTP_PORT", "0")
+            let bad_zero = try { api_setup()? }
+            assert(bad_zero is .Err(.InvalidConfig { .. }))
+
+            std.sys.Env.TestControl.set("PACEMAKER_API_HTTP_PORT", "70000")
+            let bad_high = try { api_setup()? }
+            assert(bad_high is .Err(.InvalidConfig { .. }))
+        }
+    }
+}
+
+test "api_setup starts UDS listener when PACEMAKER_API_UDS is set" {
+    let sock_path = "/tmp/pacemaker-api-setup-test.sock"
+    provide { std.sys.Host } {
+        let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("PACEMAKER_API_UDS", sock_path)
+            let srv = api_setup()?
+            assert(srv.uds >= 0 && srv.http == -1)
+            assert(srv.uds_path == sock_path)
+            let fd = std.os.from_raw(srv.uds)
+            let _ = std.sys.Fs.close(move fd) catch { _ => () }
+        }
+        let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+    }
+}

@@ -103,11 +103,3 @@ pub fn Notifier.drain(mut n: Notifier) -> Vec<Delivery> {
     out
 }
 
-/// Writes `payload` to a connected stream fd (UDS, SSE client or webhook socket); false on write failure.
-/// The fd is borrowed: ownership is returned to the caller's raw handle afterwards.
-pub fn deliver_to_fd(raw: i32, payload: str) -> bool needs { std.sys.Fs } {
-    let fd = std.os.from_raw(raw)
-    let w = try { std.sys.Fs.write_all(fd, std.bytes.of_str(payload).view_of())? }
-    let _ = std.os.into_raw(move fd)
-    w is .Ok(_)
-}

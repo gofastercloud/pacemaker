@@ -169,6 +169,45 @@ priv fn apply_harness_flag(flag: str, val: str, mut cfg: HarnessConfig) fails { 
     }
 }
 
+priv fn parse_u64_flag(flag: str, val: str, min_val: u64) -> u64 fails { PacemakerError } {
+    let v = std.num.parse_u64(val) catch {
+        _ => fail .InvalidConfig { reason: "invalid ${flag} '${val}'" }
+    }
+    if v < min_val {
+        fail .InvalidConfig { reason: "${flag} must be >= ${min_val}" }
+    }
+    v
+}
+
+priv fn is_value_flag(a: str) -> bool {
+    a == "--interval-ms"
+        || a == "--history"
+        || a == "--z-threshold"
+        || a == "--watch-dir"
+        || a == "--watch-proc"
+        || a == "--notify-uds"
+        || a == "--harness"
+        || a == "--claude-dir"
+        || a == "--harness-interval-ms"
+        || a == "--opencode-days"
+}
+
+priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { PacemakerError } {
+    match flag {
+        "--interval-ms" => cfg.interval_ms = parse_u64_flag(flag, val, 100u64)?,
+        "--history" => cfg.history_capacity = parse_u64_flag(flag, val, 1u64)?,
+        "--z-threshold" => {
+            cfg.z_threshold = std.num.parse_f64(val) catch {
+                _ => fail .InvalidConfig { reason: "invalid --z-threshold '${val}'" }
+            }
+        }
+        "--watch-dir" => cfg.dir_budgets.push(parse_dir_budget(val)?),
+        "--watch-proc" => cfg.proc_prefixes.push(val.clone()),
+        "--notify-uds" => cfg.notify_uds = .Some(val.clone()),
+        _ => apply_harness_flag(flag, val, mut cfg.harness)?,
+    }
+}
+
 /// Parses `pacemaker` CLI arguments into `CliArgs`.
 pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
     let mode = CliMode.Once
@@ -176,58 +215,21 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "--help" || a == "-h" {
-            return CliArgs { mode: .Help, cfg: cfg }
-        } else if a == "--version" || a == "-V" {
-            return CliArgs { mode: .Version, cfg: cfg }
-        } else if a == "--once" {
-            mode = .Once
-        } else if a == "--watch" {
-            mode = .Watch
-        } else if a == "--json" {
-            cfg.format = .Json
-        } else if a == "--ndjson" {
-            cfg.format = .Ndjson
-        } else if a == "--anomalies-only" {
-            cfg.anomalies_only = true
-        } else if a == "--interval-ms" && (i + 1u64) < args.len() {
-            i += 1u64
-            let v = std.num.parse_u64(args[i]) catch {
-                _ => fail .InvalidConfig { reason: "invalid --interval-ms '${args[i]}'" }
+        match a {
+            "--help" | "-h" => return CliArgs { mode: .Help, cfg: cfg },
+            "--version" | "-V" => return CliArgs { mode: .Version, cfg: cfg },
+            "--once" => mode = .Once,
+            "--watch" => mode = .Watch,
+            "--json" => cfg.format = .Json,
+            "--ndjson" => cfg.format = .Ndjson,
+            "--anomalies-only" => cfg.anomalies_only = true,
+            _ => {
+                if !is_value_flag(a) || (i + 1u64) >= args.len() {
+                    fail .InvalidConfig { reason: "unknown flag '${a}'" }
+                }
+                i += 1u64
+                apply_value_flag(a, args[i], mut cfg)?
             }
-            if v < 100u64 {
-                fail .InvalidConfig { reason: "--interval-ms must be >= 100" }
-            }
-            cfg.interval_ms = v
-        } else if a == "--history" && (i + 1u64) < args.len() {
-            i += 1u64
-            let v = std.num.parse_u64(args[i]) catch {
-                _ => fail .InvalidConfig { reason: "invalid --history '${args[i]}'" }
-            }
-            if v == 0u64 {
-                fail .InvalidConfig { reason: "--history must be >= 1" }
-            }
-            cfg.history_capacity = v
-        } else if a == "--z-threshold" && (i + 1u64) < args.len() {
-            i += 1u64
-            let v = std.num.parse_f64(args[i]) catch {
-                _ => fail .InvalidConfig { reason: "invalid --z-threshold '${args[i]}'" }
-            }
-            cfg.z_threshold = v
-        } else if a == "--watch-dir" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.dir_budgets.push(parse_dir_budget(args[i])?)
-        } else if a == "--watch-proc" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.proc_prefixes.push(args[i].clone())
-        } else if a == "--notify-uds" && (i + 1u64) < args.len() {
-            i += 1u64
-            cfg.notify_uds = .Some(args[i].clone())
-        } else if (a == "--harness" || a == "--claude-dir" || a == "--harness-interval-ms" || a == "--opencode-days") && (i + 1u64) < args.len() {
-            i += 1u64
-            apply_harness_flag(a, args[i], mut cfg.harness)?
-        } else {
-            fail .InvalidConfig { reason: "unknown flag '${a}'" }
         }
         i += 1u64
     }
