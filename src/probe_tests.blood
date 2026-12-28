@@ -1,0 +1,119 @@
+/// Security and error-propagation tests for `probe.blood` (zero wall-clock sleeps).
+namespace pacemaker
+
+test "run_cmd_stdout propagates spawn and non-zero exit errors instead of swallowing them" {
+    provide { std.sys.Host } {
+        let ok = try { run_cmd_stdout("echo", ["pacemaker-ok"])? }
+        assert(ok is .Ok(out) && out.trim() == "pacemaker-ok")
+
+        let missing = try { run_cmd_stdout("/nonexistent/pacemaker-missing-bin-999", [])? }
+        assert(missing is .Err(.ProbeFailed { .. }))
+
+        let nonzero = try { run_cmd_stdout("false", [])? }
+        assert(nonzero is .Err(.ProbeFailed { .. }))
+    }
+}
+
+test "collect_mounts and collect_dirs use -- separator so leading-dash paths are not parsed as flags" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let dash_dir = "-pacemaker-dash-${pid}"
+        let _ = std.sys.Fs.remove(dash_dir) catch { _ => () }
+        std.sys.Fs.create_dir(dash_dir) catch { _ => assert(false) }
+
+        // Without `--`, `df -k -pacemaker-dash-...` fails with illegal option; with `--`, it succeeds.
+        let dash_mount = try { collect_mounts([dash_dir.clone()])? }
+        let dash_du = try { collect_dirs([DirBudget { path: dash_dir.clone(), max_mib: 100u64 }])? }
+
+        let _ = std.sys.Fs.remove(dash_dir) catch { _ => () }
+
+        assert(dash_mount is .Ok(ms) && ms.len() == 1u64 && ms[0].mount_point == dash_dir && ms[0].total_kib > 0u64)
+        assert(dash_du is .Ok(ds) && ds.len() == 1u64 && ds[0].path == dash_dir)
+    }
+}
+
+test "notify_uds_line sends over native Unix socket with same-UID peer check and rejects symlinks/regular files" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let sock_path = "/tmp/pacemaker-test-${pid}.sock"
+        let link_path = "/tmp/pacemaker-test-${pid}.link"
+        let file_path = "/tmp/pacemaker-test-${pid}.file"
+
+        let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+        let _ = std.sys.Fs.remove(link_path) catch { _ => () }
+        let _ = std.sys.Fs.remove(file_path) catch { _ => () }
+
+        // Missing socket is a best-effort no-op
+        let missing_res = try { notify_uds_line(sock_path, "{\"ping\":1}\n")? }
+        assert(missing_res is .Ok(_))
+
+        // Regular file at UDS path is rejected
+        std.sys.Fs.write(file_path, std.bytes.of_str("not-a-socket")) catch { _ => assert(false) }
+        let file_res = try { notify_uds_line(file_path, "{\"ping\":2}\n")? }
+        assert(file_res is .Err(.SinkFailed { .. }))
+
+        // Symlink at UDS path is rejected
+        std.sys.Fs.symlink(file_path, link_path) catch { _ => assert(false) }
+        let link_res = try { notify_uds_line(link_path, "{\"ping\":3}\n")? }
+        assert(link_res is .Err(.SinkFailed { .. }))
+
+        // Real UDS listener owned by current UID receives payload natively
+        let listener = std.sys.Unix.listen(sock_path, 4) catch {
+            _ => {
+                assert(false)
+                std.os.from_raw(-1)
+            }
+        }
+        let send_res = try { notify_uds_line(sock_path, "{\"ping\":4}\n")? }
+        assert(send_res is .Ok(_))
+
+        let conn = std.sys.Unix.accept(listener) catch {
+            _ => {
+                assert(false)
+                std.os.from_raw(-1)
+            }
+        }
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let n = std.sys.Fs.read_some(conn, mut buf) catch { _ => 0u64 }
+        assert(n > 0u64)
+        let received = std.text.from_utf8_lossy(buf.view_of())
+        assert(received == "{\"ping\":4}\n")
+
+        let _ = std.sys.Fs.close(move conn) catch { _ => () }
+
+        // Peer UID mismatch is rejected before writing any payload
+        let (pa, pb) = std.sys.Unix.pair() catch {
+            _ => {
+                assert(false)
+                (std.os.from_raw(-1), std.os.from_raw(-1))
+            }
+        }
+        let peer_res = try { std.sys.Unix.peer(pa)? }
+        let _ = std.sys.Fs.close(move pa) catch { _ => () }
+        let _ = std.sys.Fs.close(move pb) catch { _ => () }
+        let .Ok(self_peer) = peer_res else {
+            assert(false)
+            return
+        }
+        let wrong_uid = self_peer.uid() + 1u32
+
+        let mismatch_res = try { notify_uds_line_with_uid(sock_path, "{\"ping\":5}\n", wrong_uid)? }
+        assert(mismatch_res is .Err(.SinkFailed { .. }))
+
+        let conn2 = std.sys.Unix.accept(listener) catch {
+            _ => {
+                assert(false)
+                std.os.from_raw(-1)
+            }
+        }
+        let buf2 = std.bytes.Bytes.with_capacity(64u64)
+        let n2 = std.sys.Fs.read_some(conn2, mut buf2) catch { _ => 0u64 }
+        assert(n2 == 0u64)
+
+        let _ = std.sys.Fs.close(move conn2) catch { _ => () }
+        let _ = std.sys.Fs.close(move listener) catch { _ => () }
+        let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+        let _ = std.sys.Fs.remove(link_path) catch { _ => () }
+        let _ = std.sys.Fs.remove(file_path) catch { _ => () }
+    }
+}

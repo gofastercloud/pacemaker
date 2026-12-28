@@ -11,20 +11,29 @@ pub service EventSink default SystemEventSink {
     fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError };
 }
 
-priv fn run_cmd_stdout(program: str, args: [str]) -> str needs { std.sys.Process } {
+pub fn run_cmd_stdout(program: str, args: [str]) -> str needs { std.sys.Process } fails { PacemakerError } {
     let cmd = std.sys.command(program)
     for i in 0..args.len() {
         cmd.args.push(args[i].clone())
     }
-    let out = std.sys.Process.run(cmd) catch { _ => return "" }
-    out.stdout
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail .ProbeFailed { reason: "failed running '${program}': ${e}" }
+    }
+    if out.status is .Code { code: 0u8 } {
+        return out.stdout
+    }
+    let err_msg = out.stderr.trim()
+    if err_msg.is_empty() {
+        fail .ProbeFailed { reason: "command '${program}' failed with ${out.status}" }
+    }
+    fail .ProbeFailed { reason: "command '${program}' failed with ${out.status}: ${err_msg}" }
 }
 
-priv fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process } {
+pub fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process } fails { PacemakerError } {
     let out = Vec.new<MountStat>()
     for i in 0..watch_mounts.len() {
         let mp = watch_mounts[i]
-        let raw = run_cmd_stdout("df", ["-k", mp.clone()])
+        let raw = run_cmd_stdout("df", ["-k", "--", mp.clone()])?
         if parse_df_k(raw, mp) is .Some(ms) {
             out.push(ms)
         }
@@ -32,7 +41,7 @@ priv fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Pr
     out
 }
 
-priv fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs } {
+pub fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs } fails { PacemakerError } {
     let out = Vec.new<DirStat>()
     for i in 0..budgets.len() {
         let b = budgets[i]
@@ -40,18 +49,18 @@ priv fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Proce
         if !exists {
             continue
         }
-        let raw = run_cmd_stdout("du", ["-sk", b.path.clone()])
+        let raw = run_cmd_stdout("du", ["-sk", "--", b.path.clone()])?
         let used_mib = parse_du_sk_mib(raw)
         out.push(DirStat { path: b.path.clone(), used_mib: used_mib, max_mib: b.max_mib })
     }
     out
 }
 
-priv fn collect_procs(prefixes: [str]) -> Vec<ProcStat> needs { std.sys.Process } {
+priv fn collect_procs(prefixes: [str]) -> Vec<ProcStat> needs { std.sys.Process } fails { PacemakerError } {
     if prefixes.len() == 0u64 {
         return []
     }
-    let raw = run_cmd_stdout("ps", ["-eo", "pid,pcpu,rss,comm"])
+    let raw = run_cmd_stdout("ps", ["-eo", "pid,pcpu,rss,comm"])?
     parse_ps_filtered(raw, prefixes)
 }
 
@@ -59,9 +68,9 @@ priv fn collect_procs(prefixes: [str]) -> Vec<ProcStat> needs { std.sys.Process 
 pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process } {
     fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
         let target = std.os.target()
-        let mounts = collect_mounts(cfg.watch_mounts.view_of())
-        let dirs = collect_dirs(cfg.dir_budgets.view_of())
-        let procs = collect_procs(cfg.proc_prefixes.view_of())
+        let mounts = collect_mounts(cfg.watch_mounts.view_of())?
+        let dirs = collect_dirs(cfg.dir_budgets.view_of())?
+        let procs = collect_procs(cfg.proc_prefixes.view_of())?
 
         if target == .Linux {
             let load_raw = std.sys.Fs.read_text("/proc/loadavg") catch { _ => "" }
@@ -98,14 +107,14 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process } {
         }
 
         // macOS native lightweight probes
-        let load_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg"])
+        let load_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg"])?
         let (l1, l5, l15) = parse_macos_loadavg(load_raw)
-        let ncpu_raw = run_cmd_stdout("sysctl", ["-n", "hw.ncpu"]).trim()
+        let ncpu_raw = run_cmd_stdout("sysctl", ["-n", "hw.ncpu"])?.trim()
         let cores = std.num.parse_u64(ncpu_raw) catch { _ => 1u64 }
-        let mem_raw = run_cmd_stdout("sysctl", ["-n", "hw.memsize"]).trim()
+        let mem_raw = run_cmd_stdout("sysctl", ["-n", "hw.memsize"])?.trim()
         let mem_bytes = std.num.parse_u64(mem_raw) catch { _ => 0u64 }
-        let vm_raw = run_cmd_stdout("vm_stat", [])
-        let swap_raw = run_cmd_stdout("sysctl", ["-n", "vm.swapusage"])
+        let vm_raw = run_cmd_stdout("vm_stat", [])?
+        let swap_raw = run_cmd_stdout("sysctl", ["-n", "vm.swapusage"])?
         let mem = parse_macos_vm_stat(vm_raw, mem_bytes, swap_raw)
         let cpu_pct = if cores > 0u64 {
             let raw_pct = (l1 * 100.0) / cores.to_f64()
@@ -133,22 +142,73 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-/// Production `EventSink` writing lines to stdout (and optionally notifying a decoupled UDS path via `nc -U`).
-pub layer SystemEventSink: EventSink needs { std.sys.Stdio, std.sys.Process } {
+/// Sends a best-effort wake-up line over a local UDS socket after verifying it is not a symlink
+/// and that the connected peer shares `expected_uid`.
+pub fn notify_uds_line_with_uid(sock: str, payload: str, expected_uid: u32) needs { std.sys.Unix, std.sys.Fs } fails { PacemakerError } {
+    let st = std.sys.Fs.lstat(sock) catch {
+        e => {
+            if e.kind == .NotFound {
+                return
+            }
+            fail .SinkFailed { reason: "failed inspecting notify_uds path '${sock}': ${e}" }
+        }
+    }
+    if st.kind == .Symlink {
+        fail .SinkFailed { reason: "refusing symlink at notify_uds path '${sock}'" }
+    }
+    if st.kind != .Other {
+        fail .SinkFailed { reason: "notify_uds path '${sock}' is not a socket" }
+    }
+
+    let fd = std.sys.Unix.connect(sock) catch {
+        // Best-effort wake-up ping: listener may have exited or not be ready yet.
+        _ => return
+    }
+    let peer = std.sys.Unix.peer(fd) catch {
+        e => {
+            let _ = std.sys.Fs.close(move fd) catch { _ => () }
+            fail .SinkFailed { reason: "failed verifying notify_uds peer '${sock}': ${e}" }
+        }
+    }
+    if peer.uid() != expected_uid {
+        let _ = std.sys.Fs.close(move fd) catch { _ => () }
+        fail .SinkFailed { reason: "notify_uds peer uid mismatch for '${sock}'" }
+    }
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str(payload).view_of()) catch { _ => () }
+    let _ = std.sys.Fs.close(move fd) catch { _ => () }
+}
+
+/// Sends a best-effort wake-up line over a local UDS socket after verifying it is not a symlink
+/// and that the connected peer shares the current effective UID.
+pub fn notify_uds_line(sock: str, payload: str) needs { std.sys.Unix, std.sys.Fs } fails { PacemakerError } {
+    let (pair_a, pair_b) = std.sys.Unix.pair() catch {
+        e => fail .SinkFailed { reason: "failed verifying current uid for notify_uds '${sock}': ${e}" }
+    }
+    let self_peer = std.sys.Unix.peer(pair_a) catch {
+        e => {
+            let _ = std.sys.Fs.close(move pair_a) catch { _ => () }
+            let _ = std.sys.Fs.close(move pair_b) catch { _ => () }
+            fail .SinkFailed { reason: "failed reading current uid for notify_uds '${sock}': ${e}" }
+        }
+    }
+    let my_uid = self_peer.uid()
+    let _ = std.sys.Fs.close(move pair_a) catch { _ => () }
+    let _ = std.sys.Fs.close(move pair_b) catch { _ => () }
+    notify_uds_line_with_uid(sock, payload, my_uid)?
+}
+
+/// Production `EventSink` writing lines to stdout (and optionally notifying a decoupled UDS path via native `std.sys.Unix`).
+pub layer SystemEventSink: EventSink needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
     fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError } {
         let payload = "${line}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(payload).view_of()) catch {
             _ => fail .SinkFailed { reason: "failed writing pacemaker output to stdout" }
         }
-        if notify_uds is .Some(sock) && !sock.trim().is_empty() {
-            // Best-effort decoupled wake-up ping over UDS (zero coupling to any specific consumer)
-            let cmd = std.sys.command("sh")
-            cmd.args.push("-c")
-            cmd.args.push("printf '%s\\n' \"$1\" | nc -U -w 1 \"$2\" >/dev/null 2>&1 || true")
-            cmd.args.push("_")
-            cmd.args.push(line.clone())
-            cmd.args.push(sock.clone())
-            let _ = std.sys.Process.run(cmd) catch { _ => return }
+        if notify_uds is .Some(raw_sock) {
+            let sock = raw_sock.trim()
+            if !sock.is_empty() {
+                notify_uds_line(sock, payload)?
+            }
         }
     }
 }
