@@ -55,6 +55,37 @@
         }
       } } }
     },
+    "rules": {
+      "type": "object", "required": ["rules"],
+      "properties": { "rules": { "type": "array", "maxItems": 64, "items": {
+        "type": "object", "required": ["id", "name", "combine", "for_s", "conditions", "fingerprint", "firing", "snoozed"],
+        "properties": {
+          "id": { "type": "integer" }, "name": { "type": "string" }, "combine": { "enum": ["and", "or"] },
+          "for_s": { "type": "integer", "minimum": 0 }, "fingerprint": { "type": "string" },
+          "firing": { "type": "boolean" }, "snoozed": { "type": "boolean" },
+          "conditions": { "type": "array", "minItems": 1, "maxItems": 8, "items": {
+            "type": "object", "required": ["name", "labels", "op", "threshold", "horizon_s"],
+            "properties": {
+              "name": { "type": "string" }, "labels": { "$ref": "#/$defs/labels" },
+              "op": { "enum": ["gt", "lt", "runway", "runway_lt"] }, "threshold": { "type": "number" },
+              "horizon_s": { "type": "integer", "minimum": 0 }
+            }
+          } }
+        }
+      } } }
+    },
+    "snooze": {
+      "type": "object", "required": ["fingerprint", "until"],
+      "properties": { "fingerprint": { "type": "string" }, "until": { "type": "integer", "description": "mute-until ns" } }
+    },
+    "snoozes": {
+      "type": "object", "required": ["snoozes"],
+      "properties": { "snoozes": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/snooze" } } }
+    },
+    "rule_event": {
+      "type": "object", "required": ["type", "rule", "name", "fingerprint", "ts"],
+      "properties": { "type": { "enum": ["rule_fired", "rule_cleared"] }, "rule": { "type": "integer" }, "name": { "type": "string" }, "fingerprint": { "type": "string" }, "ts": { "type": "integer" } }
+    },
     "ingest_result": {
       "type": "object", "required": ["accepted", "name", "type", "value", "ts", "anomaly"], "additionalProperties": false,
       "properties": {
@@ -75,6 +106,7 @@
           "properties": { "type": { "enum": ["alarm_fired", "alarm_cleared"] }, "alarm": { "type": "integer" }, "name": { "type": "string" }, "value": { "type": "number" }, "threshold": { "type": "number" } } },
         { "type": "object", "required": ["type", "name", "ts", "value", "welford_z", "ewma_mean", "mad_z"],
           "properties": { "type": { "const": "ingest_anomaly" }, "name": { "type": "string" }, "ts": { "type": "integer" }, "value": { "type": "number" }, "welford_z": { "type": ["number", "null"] }, "ewma_mean": { "type": "number" }, "mad_z": { "type": ["number", "null"] } } }
+        , { "$ref": "#/$defs/rule_event" }
       ]
     }
   },
@@ -89,6 +121,12 @@
     "GET /v1/alarms": { "200": "#/$defs/alarms" },
     "POST /v1/alarms": { "params": "name, op=gt|lt, threshold, l.<key>", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
     "DELETE /v1/alarms/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
+    "GET /v1/alarms/rules": { "200": "#/$defs/rules" },
+    "POST /v1/alarms/rules": { "params": "name, c0..c7 = 'metric,op,threshold[,horizon_s]' (op gt|lt|runway|runway_lt; runway = linear fit predicts reaching threshold within horizon_s, horizon_s > 0), combine=and|or (default and), for_s (sustained seconds before firing, 0..2592000, default 0), l.<key> (applied to every condition)", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
+    "DELETE /v1/alarms/rules/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
+    "GET /v1/snooze": { "200": "#/$defs/snoozes" },
+    "POST /v1/snooze": { "params": "fingerprint or id (rule id), ttl_s (1..2592000), now (optional ns override, <= 2^63-1)", "201": "#/$defs/snooze", "400": "#/$defs/error", "404": "#/$defs/error" },
+    "DELETE /v1/snooze/{fingerprint}": { "200": "#/$defs/deleted", "404": "#/$defs/error" },
     "GET /v1/events": { "200": "text/event-stream of #/$defs/event" }
   }
 }

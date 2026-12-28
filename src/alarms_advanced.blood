@@ -1,0 +1,266 @@
+/// Advanced alarm rules: predictive runway (linear time-to-exhaustion), sustained `for_s` anti-flap,
+/// composite AND/OR over several conditions, and fingerprint snooze/mute TTL windows.
+/// Time is always injected (`now_ns`), so behaviour is deterministic and testable without sleeps.
+namespace pacemaker
+
+/// Points used for the linear fit of a runway condition.
+pub const RUNWAY_FIT_POINTS: u64 = 64u64
+
+/// Max conditions per rule / max concurrent snoozes.
+pub const ADV_MAX_CONDS: u64 = 8u64
+pub const ADV_MAX_SNOOZES: u64 = 256u64
+
+/// Longest snooze accepted (30 days, seconds).
+pub const ADV_MAX_SNOOZE_S: u64 = 2592000u64
+
+/// Largest `for_s` accepted (30 days, seconds); keeps `for_s * NS_PER_S` far from overflow.
+pub const ADV_MAX_FOR_S: u64 = 2592000u64
+
+/// Largest timestamp (ns) accepted by snooze; keeps `now + ttl` from overflowing.
+pub const ADV_MAX_NOW_NS: u64 = 9223372036854775807u64
+
+const NS_PER_S: u64 = 1000000000u64
+
+/// One condition. `op`: `gt`, `lt`, `runway` (rising value predicted to reach `threshold` within `horizon_s`)
+/// or `runway_lt` (falling value predicted to reach `threshold` within `horizon_s`).
+@derive(Eq, Show)
+pub struct AdvCond {
+    pub name: str,
+    pub labels: Vec<MetricLabel>,
+    pub op: str,
+    pub threshold: f64,
+    pub horizon_s: u64,
+}
+
+/// Composite rule: conditions joined by AND (`combine_and`) or OR, held true for `for_s` before firing.
+@derive(Eq, Show)
+pub struct AdvRule {
+    pub id: u64,
+    pub name: str,
+    pub conds: Vec<AdvCond>,
+    pub combine_and: bool,
+    pub for_s: u64,
+    pub firing: bool,
+    pub pending: bool,
+    pub pending_since_ns: u64,
+    pub fingerprint: str,
+}
+
+/// Rule set plus snooze windows (fingerprint -> mute-until ns).
+pub struct AdvEngine {
+    pub rules: Vec<AdvRule>,
+    pub snoozes: Map<str, u64>,
+    pub now_ns: u64,
+}
+
+pub fn AdvEngine.new() -> AdvEngine {
+    AdvEngine { rules: [], snoozes: Map.new<str, u64>(), now_ns: 0u64 }
+}
+
+pub fn valid_adv_op(op: str) -> bool {
+    op == "gt" || op == "lt" || op == "runway" || op == "runway_lt"
+}
+
+/// Least-squares fit over `pts`: returns (slope per second, fitted value at the newest point).
+pub fn linear_fit(pts: Vec<SeriesPoint>) -> Option<(f64, f64)> {
+    let n = pts.len()
+    if n < 2u64 {
+        return .None
+    }
+    let t0 = pts[0].ts_ns
+    let st = 0.0
+    let sv = 0.0
+    let stt = 0.0
+    let stv = 0.0
+    for i in 0..n {
+        let t = (pts[i].ts_ns - t0).to_f64() / 1000000000.0
+        let v = pts[i].value
+        st += t
+        sv += v
+        stt += t * t
+        stv += t * v
+    }
+    let nf = n.to_f64()
+    let den = nf * stt - st * st
+    if den <= 0.0 {
+        return .None
+    }
+    let slope = (nf * stv - st * sv) / den
+    let t_last = (pts[n - 1u64].ts_ns - t0).to_f64() / 1000000000.0
+    .Some((slope, sv / nf + slope * (t_last - st / nf)))
+}
+
+/// Seconds until the fitted trend reaches `limit` (0 when already there); `.None` when not trending toward it.
+pub fn predict_time_to_limit(pts: Vec<SeriesPoint>, limit: f64, rising: bool) -> Option<f64> {
+    let .Some(fit) = linear_fit(pts) else { return .None }
+    let slope = fit.0
+    let cur = fit.1
+    if rising {
+        if cur >= limit { return .Some(0.0) }
+        if slope <= 0.0 { return .None }
+        return .Some((limit - cur) / slope)
+    }
+    if cur <= limit { return .Some(0.0) }
+    if slope >= 0.0 { return .None }
+    .Some((cur - limit) / (0.0 - slope))
+}
+
+/// Evaluates one condition against the registry; missing data is false.
+pub fn eval_cond(reg: MetricRegistry, c: AdvCond) -> bool {
+    let pts = reg.recent(c.name, c.labels, if c.op == "gt" || c.op == "lt" { 1u64 } else { RUNWAY_FIT_POINTS })
+    if pts.len() == 0u64 {
+        return false
+    }
+    let last = pts[pts.len() - 1u64].value
+    if c.op == "gt" { return last > c.threshold }
+    if c.op == "lt" { return last < c.threshold }
+    match predict_time_to_limit(pts, c.threshold, c.op == "runway") {
+        .Some(eta) => eta <= c.horizon_s.to_f64(),
+        .None => false,
+    }
+}
+
+fn rule_hit(reg: MetricRegistry, r: AdvRule) -> bool {
+    if r.conds.len() == 0u64 {
+        return false
+    }
+    for i in 0..r.conds.len() {
+        let h = eval_cond(reg, r.conds[i].clone())
+        if r.combine_and && !h { return false }
+        if !r.combine_and && h { return true }
+    }
+    r.combine_and
+}
+
+/// Stable fingerprint of a rule (name + sorted-by-order series names); used as the snooze key.
+pub fn rule_fingerprint(name: str, conds: Vec<AdvCond>) -> str {
+    let series = ""
+    for i in 0..conds.len() {
+        series.push("${conds[i].name},")
+    }
+    alarm_fingerprint(name, series, "fired")
+}
+
+/// Newest point timestamp across all rule series (0 when no data).
+pub fn AdvEngine.latest_ts(e: AdvEngine, reg: MetricRegistry) -> u64 {
+    let best = e.now_ns
+    for i in 0..e.rules.len() {
+        for j in 0..e.rules[i].conds.len() {
+            let c = e.rules[i].conds[j].clone()
+            let pts = reg.recent(c.name, c.labels, 1u64)
+            if pts.len() > 0u64 && pts[0].ts_ns > best {
+                best = pts[0].ts_ns
+            }
+        }
+    }
+    best
+}
+
+/// Adds a rule; `.None` when limits are hit or the definition is invalid.
+pub fn AdvEngine.add_rule(mut e: AdvEngine, id: u64, name: str, conds: Vec<AdvCond>, combine_and: bool, for_s: u64) -> Option<u64> {
+    if e.rules.len() >= API_MAX_ENTRIES || conds.len() == 0u64 || conds.len() > ADV_MAX_CONDS || for_s > ADV_MAX_FOR_S {
+        return .None
+    }
+    for i in 0..conds.len() {
+        let c = conds[i].clone()
+        let runway = c.op == "runway" || c.op == "runway_lt"
+        if !valid_adv_op(c.op) || (runway && c.horizon_s == 0u64) {
+            return .None
+        }
+    }
+    let fp = rule_fingerprint(name, conds)
+    e.rules.push(AdvRule {
+        id: id, name: name.clone(), conds: conds.clone(), combine_and: combine_and, for_s: for_s,
+        firing: false, pending: false, pending_since_ns: 0u64, fingerprint: fp,
+    })
+    .Some(id)
+}
+
+pub fn AdvEngine.remove_rule(mut e: AdvEngine, id: u64) -> bool {
+    let kept: Vec<AdvRule> = []
+    let found = false
+    for i in 0..e.rules.len() {
+        if e.rules[i].id == id { found = true } else { kept.push(e.rules[i].clone()) }
+    }
+    e.rules = kept
+    found
+}
+
+/// Mutes `fingerprint` until `now_ns + ttl_s`; `.None` for a zero/over-long TTL or full table.
+pub fn AdvEngine.snooze(mut e: AdvEngine, fingerprint: str, ttl_s: u64, now_ns: u64) -> Option<u64> {
+    if ttl_s == 0u64 || ttl_s > ADV_MAX_SNOOZE_S || now_ns > ADV_MAX_NOW_NS {
+        return .None
+    }
+    if e.snoozes.len() >= ADV_MAX_SNOOZES {
+        let keys = e.snoozes.keys()
+        for i in 0..keys.len() {
+            let until0 = e.snoozes.lookup(keys[i].clone()) ?? 0u64
+            if until0 <= now_ns { e.snoozes.remove(keys[i].clone()) }
+        }
+    }
+    if e.snoozes.len() >= ADV_MAX_SNOOZES && e.snoozes.lookup(fingerprint.clone()) is .None {
+        return .None
+    }
+    let until = now_ns + ttl_s * NS_PER_S
+    e.snoozes.insert(fingerprint.clone(), until)
+    .Some(until)
+}
+
+pub fn AdvEngine.unsnooze(mut e: AdvEngine, fingerprint: str) -> bool {
+    match e.snoozes.lookup(fingerprint.clone()) {
+        .Some(_) => { e.snoozes.remove(fingerprint); true },
+        .None => false,
+    }
+}
+
+/// True while `fingerprint` is muted at `now_ns`.
+pub fn AdvEngine.is_snoozed(e: AdvEngine, fingerprint: str, now_ns: u64) -> bool {
+    match e.snoozes.lookup(fingerprint) {
+        .Some(until) => now_ns < until,
+        .None => false,
+    }
+}
+
+/// Resolves a rule id to its fingerprint.
+pub fn AdvEngine.fingerprint_of_id(e: AdvEngine, id: u64) -> Option<str> {
+    for i in 0..e.rules.len() {
+        if e.rules[i].id == id {
+            return .Some(e.rules[i].fingerprint.clone())
+        }
+    }
+    .None
+}
+
+fn adv_event(kind: str, r: AdvRule, now_ns: u64) -> str {
+    "{\"type\":\"rule_${kind}\",\"rule\":${r.id},\"name\":${std.json.encode(r.name)},\"fingerprint\":\"${r.fingerprint}\",\"ts\":${now_ns}}"
+}
+
+/// Advances all rules to `now_ns`, returning JSON event lines. A rule must stay true for `for_s` before it
+/// fires; a snoozed rule stays armed (fires after the TTL if still true); clears are always reported.
+pub fn AdvEngine.evaluate(mut e: AdvEngine, reg: MetricRegistry, now_ns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if now_ns > e.now_ns {
+        e.now_ns = now_ns
+    }
+    for i in 0..e.rules.len() {
+        let r = e.rules[i].clone()
+        let hit = rule_hit(reg, r.clone())
+        if !hit {
+            e.rules[i].pending = false
+            if r.firing {
+                e.rules[i].firing = false
+                out.push(adv_event("cleared", r, now_ns))
+            }
+            continue
+        }
+        let since = if r.pending { r.pending_since_ns } else { now_ns }
+        e.rules[i].pending = true
+        e.rules[i].pending_since_ns = since
+        let sustained = now_ns - since >= r.for_s * NS_PER_S
+        if !r.firing && sustained && !e.is_snoozed(r.fingerprint, now_ns) {
+            e.rules[i].firing = true
+            out.push(adv_event("fired", r, now_ns))
+        }
+    }
+    out
+}

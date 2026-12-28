@@ -33,6 +33,7 @@ pub struct ApiState {
     pub ingest: IngestEngine,
     pub subs: Vec<Subscription>,
     pub alarms: Vec<Alarm>,
+    pub adv: AdvEngine,
     pub next_id: u64,
 }
 
@@ -44,7 +45,7 @@ pub struct ApiResponse {
 }
 
 pub fn ApiState.new(move registry: MetricRegistry) -> ApiState {
-    ApiState { registry: registry, ingest: IngestEngine.with_defaults(), subs: [], alarms: [], next_id: 1u64 }
+    ApiState { registry: registry, ingest: IngestEngine.with_defaults(), subs: [], alarms: [], adv: AdvEngine.new(), next_id: 1u64 }
 }
 
 fn reply(status: u16, move body: str) -> ApiResponse {
@@ -286,6 +287,138 @@ fn ingest_request(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
     reply(res.status, "{\"accepted\":true,\"name\":${std.json.encode(name)},\"type\":\"${kind.as_str()}\",\"value\":${val},\"ts\":${ts_ns},\"anomaly\":${has_anomaly}}")
 }
 
+fn parse_cond(raw: str) -> Option<AdvCond> {
+    let f = raw.split(",")
+    if f.len() < 3u64 || f.len() > 4u64 || !validate_metric_name(f[0].trim()) || !valid_adv_op(f[1].trim()) {
+        return .None
+    }
+    let th = std.num.parse_f64(f[2].trim()) catch { _ => return .None }
+    let h = 0u64
+    if f.len() == 4u64 {
+        h = std.num.parse_u64(f[3].trim()) catch { _ => return .None }
+    }
+    .Some(AdvCond { name: f[0].trim().clone(), labels: [], op: f[1].trim().clone(), threshold: th, horizon_s: h })
+}
+
+fn rule_json(r: AdvRule, snoozed: bool) -> str {
+    let cs = "["
+    for i in 0..r.conds.len() {
+        if i > 0u64 { cs.push(",") }
+        let c = r.conds[i]
+        cs.push("{\"name\":${std.json.encode(c.name)},\"labels\":${labels_json(c.labels)},\"op\":\"${c.op}\",\"threshold\":${c.threshold},\"horizon_s\":${c.horizon_s}}")
+    }
+    cs.push("]")
+    let comb = if r.combine_and { "and" } else { "or" }
+    "{\"id\":${r.id},\"name\":${std.json.encode(r.name)},\"combine\":\"${comb}\",\"for_s\":${r.for_s},\"conditions\":${cs},\"fingerprint\":${std.json.encode(r.fingerprint)},\"firing\":${r.firing},\"snoozed\":${snoozed}}"
+}
+
+fn rules_json(st: ApiState) -> str {
+    let now = st.adv.latest_ts(st.registry)
+    let s = "{\"rules\":["
+    for i in 0..st.adv.rules.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(rule_json(st.adv.rules[i], st.adv.is_snoozed(st.adv.rules[i].fingerprint, now)))
+    }
+    s.push("]}")
+    s
+}
+
+fn create_rule(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
+    let combine = param(ps, "combine") ?? "and"
+    if combine != "and" && combine != "or" {
+        return err_reply(400u16, "combine must be and or or")
+    }
+    let for_s = 0u64
+    if param(ps, "for_s") is .Some(raw) {
+        for_s = std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid for_s") }
+        if for_s > ADV_MAX_FOR_S { return err_reply(400u16, "for_s must be 0..2592000") }
+    }
+    let labels = labels_of(ps)
+    let conds: Vec<AdvCond> = []
+    for i in 0..ADV_MAX_CONDS {
+        if param(ps, "c${i}") is .Some(raw) {
+            let .Some(c) = parse_cond(raw) else { return err_reply(400u16, "invalid condition c${i} (name,op,threshold[,horizon_s])") }
+            c.labels = labels.clone()
+            conds.push(c)
+        }
+    }
+    if conds.len() == 0u64 {
+        return err_reply(400u16, "missing condition c0")
+    }
+    if st.adv.rules.len() >= API_MAX_ENTRIES {
+        return err_reply(429u16, "rule limit reached")
+    }
+    let id = st.next_id
+    if st.adv.add_rule(id, name, conds, combine == "and", for_s) is .None {
+        return err_reply(400u16, "invalid rule (runway needs horizon_s > 0)")
+    }
+    st.next_id += 1u64
+    reply(201u16, "{\"id\":${id}}")
+}
+
+fn snoozes_json(st: ApiState) -> str {
+    let now = st.adv.latest_ts(st.registry)
+    let s = "{\"snoozes\":["
+    let first = true
+    let keys = st.adv.snoozes.keys()
+    for i in 0..keys.len() {
+        let fp = keys[i].clone()
+        let until = st.adv.snoozes.lookup(fp.clone()) ?? 0u64
+        if until <= now { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("{\"fingerprint\":${std.json.encode(fp)},\"until\":${until}}")
+    }
+    s.push("]}")
+    s
+}
+
+fn create_snooze(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let .Some(ttl_raw) = param(ps, "ttl_s") else { return err_reply(400u16, "missing ttl_s") }
+    let ttl = std.num.parse_u64(ttl_raw) catch { _ => return err_reply(400u16, "invalid ttl_s") }
+    let fp = ""
+    if param(ps, "fingerprint") is .Some(f) {
+        fp = f
+    } else if param(ps, "id") is .Some(raw) {
+        let .Some(id) = parse_id(raw) else { return err_reply(400u16, "invalid id") }
+        let .Some(f) = st.adv.fingerprint_of_id(id) else { return err_reply(404u16, "no such rule") }
+        fp = f
+    } else {
+        return err_reply(400u16, "missing fingerprint or id")
+    }
+    if fp.len() == 0u64 || fp.len() > 256u64 { return err_reply(400u16, "fingerprint must be 1..256 bytes") }
+    let now = st.adv.latest_ts(st.registry)
+    if param(ps, "now") is .Some(raw) {
+        now = std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid now") }
+    }
+    match st.adv.snooze(fp, ttl, now) {
+        .Some(until) => reply(201u16, "{\"fingerprint\":${std.json.encode(fp)},\"until\":${until}}"),
+        .None => err_reply(400u16, "ttl_s must be 1..2592000, now <= 2^63-1, and snooze table not full"),
+    }
+}
+
+fn adv_route(mut st: ApiState, method: str, path: str, ps: Vec<(str, str)>) -> Option<ApiResponse> {
+    if path == "/v1/alarms/rules" {
+        if method == "GET" { return .Some(reply(200u16, rules_json(st))) }
+        if method == "POST" { return .Some(create_rule(mut st, ps)) }
+    }
+    if path == "/v1/snooze" {
+        if method == "GET" { return .Some(reply(200u16, snoozes_json(st))) }
+        if method == "POST" { return .Some(create_snooze(mut st, ps)) }
+    }
+    if method == "DELETE" && path.starts_with("/v1/alarms/rules/") {
+        let .Some(id) = parse_id(path[17u64..path.len()].clone()) else { return .Some(err_reply(400u16, "invalid id")) }
+        if st.adv.remove_rule(id) { return .Some(reply(200u16, "{\"deleted\":${id}}")) }
+        return .Some(err_reply(404u16, "no such id"))
+    }
+    if method == "DELETE" && path.starts_with("/v1/snooze/") {
+        if st.adv.unsnooze(path[11u64..path.len()].clone()) { return .Some(reply(200u16, "{\"deleted\":1}")) }
+        return .Some(err_reply(404u16, "no such snooze"))
+    }
+    .None
+}
+
 fn delete_request(mut st: ApiState, path: str, is_sub: bool) -> ApiResponse {
     let prefix_len = if is_sub { "/v1/subscriptions/".len() } else { "/v1/alarms/".len() }
     let raw = path[prefix_len..path.len()].clone()
@@ -320,6 +453,9 @@ pub fn handle_request(mut st: ApiState, method: str, target: str, body: str) -> 
     if path == "/v1/subscriptions" {
         if method == "GET" { return reply(200u16, subs_json(st)) }
         if method == "POST" { return create_sub(mut st, ps) }
+    }
+    if adv_route(mut st, method, path, ps) is .Some(r) {
+        return r
     }
     if path == "/v1/alarms" {
         if method == "GET" { return reply(200u16, alarms_json(st)) }
@@ -363,6 +499,10 @@ pub fn collect_events(mut st: ApiState) -> Vec<str> {
             let kind = if hit { "alarm_fired" } else { "alarm_cleared" }
             out.push("{\"type\":\"${kind}\",\"alarm\":${a.id},\"name\":${std.json.encode(a.name)},\"value\":${v},\"threshold\":${a.threshold}}")
         }
+    }
+    let adv_evs = st.adv.evaluate(st.registry, st.adv.latest_ts(st.registry))
+    for i in 0..adv_evs.len() {
+        out.push(adv_evs[i].clone())
     }
     let ingest_evs = st.ingest.drain_events()
     for i in 0..ingest_evs.len() {

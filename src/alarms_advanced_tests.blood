@@ -1,0 +1,127 @@
+/// Deterministic advanced-alarm tests: time is injected via point timestamps; no sleeps.
+namespace pacemaker
+
+const S: u64 = 1000000000u64
+
+fn rec(mut reg: MetricRegistry, name: str, t_s: u64, v: f64) {
+    reg.record(name, [], t_s * S, v) catch { _ => assert(false) }
+}
+
+fn rising(mut reg: MetricRegistry, from_s: u64, n: u64, start: f64, per_s: f64) {
+    for i in 0..n {
+        rec(mut reg, "disk", from_s + i, start + per_s * i.to_f64())
+    }
+}
+
+fn cond(name: str, op: str, th: f64, h: u64) -> AdvCond {
+    AdvCond { name: name.clone(), labels: [], op: op.clone(), threshold: th, horizon_s: h }
+}
+
+test "linear fit and time to exhaustion" {
+    let reg = MetricRegistry.with_defaults()
+    rising(mut reg, 1u64, 10u64, 50.0, 1.0)
+    let pts = reg.recent("disk", [], 64u64)
+    let eta = predict_time_to_limit(pts, 100.0, true) ?? -1.0
+    assert(eta > 40.0 && eta < 42.0)
+    assert(predict_time_to_limit(pts, 10.0, false) is .Some(_) == false && predict_time_to_limit(pts, 100.0, false) is .Some(_))
+    let flat = MetricRegistry.with_defaults()
+    for i in 0..5u64 { rec(mut flat, "disk", i + 1u64, 50.0) }
+    assert(predict_time_to_limit(flat.recent("disk", [], 64u64), 100.0, true) is .None)
+}
+
+test "runway rule fires within horizon only" {
+    let reg = MetricRegistry.with_defaults()
+    rising(mut reg, 1u64, 10u64, 50.0, 1.0)
+    let e = AdvEngine.new()
+    assert(e.add_rule(1u64, "disk_full", [cond("disk", "runway", 100.0, 60u64)], true, 0u64) is .Some(1u64))
+    assert(e.add_rule(2u64, "bad", [cond("disk", "runway", 100.0, 0u64)], true, 0u64) is .None)
+    let ev = e.evaluate(reg, 10u64 * S)
+    assert(ev.len() == 1u64 && ev[0].contains("rule_fired"))
+    assert(e.evaluate(reg, 11u64 * S).len() == 0u64)
+    let short = AdvEngine.new()
+    short.add_rule(1u64, "soon", [cond("disk", "runway", 100.0, 10u64)], true, 0u64)
+    assert(short.evaluate(reg, 10u64 * S).len() == 0u64)
+}
+
+test "for_s requires sustained condition and resets on dip" {
+    let reg = MetricRegistry.with_defaults()
+    let e = AdvEngine.new()
+    e.add_rule(1u64, "hot", [cond("cpu", "gt", 0.9, 0u64)], true, 30u64)
+    rec(mut reg, "cpu", 1u64, 0.95)
+    assert(e.evaluate(reg, 1u64 * S).len() == 0u64)
+    assert(e.evaluate(reg, 20u64 * S).len() == 0u64)
+    rec(mut reg, "cpu", 21u64, 0.1)
+    assert(e.evaluate(reg, 21u64 * S).len() == 0u64)
+    rec(mut reg, "cpu", 22u64, 0.95)
+    assert(e.evaluate(reg, 22u64 * S).len() == 0u64)
+    assert(e.evaluate(reg, 51u64 * S).len() == 0u64)
+    let ev = e.evaluate(reg, 52u64 * S)
+    assert(ev.len() == 1u64 && ev[0].contains("rule_fired"))
+    rec(mut reg, "cpu", 53u64, 0.1)
+    assert(e.evaluate(reg, 53u64 * S)[0].contains("rule_cleared"))
+}
+
+test "composite and or semantics" {
+    let reg = MetricRegistry.with_defaults()
+    rec(mut reg, "cpu", 1u64, 0.95)
+    rec(mut reg, "mem", 1u64, 0.1)
+    let both = AdvEngine.new()
+    both.add_rule(1u64, "and", [cond("cpu", "gt", 0.9, 0u64), cond("mem", "gt", 0.9, 0u64)], true, 0u64)
+    assert(both.evaluate(reg, 1u64 * S).len() == 0u64)
+    let any = AdvEngine.new()
+    any.add_rule(1u64, "or", [cond("cpu", "gt", 0.9, 0u64), cond("mem", "gt", 0.9, 0u64)], false, 0u64)
+    assert(any.evaluate(reg, 1u64 * S).len() == 1u64)
+    let missing = AdvEngine.new()
+    missing.add_rule(1u64, "nodata", [cond("nope", "gt", 0.0, 0u64)], false, 0u64)
+    assert(missing.evaluate(reg, 1u64 * S).len() == 0u64)
+}
+
+test "snooze suppresses fire until ttl expires" {
+    let reg = MetricRegistry.with_defaults()
+    rec(mut reg, "cpu", 1u64, 0.95)
+    let e = AdvEngine.new()
+    e.add_rule(1u64, "hot", [cond("cpu", "gt", 0.9, 0u64)], true, 0u64)
+    let fp = e.fingerprint_of_id(1u64) ?? ""
+    assert(e.snooze(fp, 0u64, 0u64) is .None)
+    assert(e.snooze(fp, 100u64, 18446744073709551615u64) is .None)
+    assert(e.add_rule(9u64, "x", [cond("cpu", "gt", 0.9, 0u64)], true, 18446744073709551615u64) is .None)
+    assert(e.snooze(fp, 100u64, 0u64) is .Some(100000000000u64))
+    assert(e.evaluate(reg, 50u64 * S).len() == 0u64)
+    assert(e.is_snoozed(fp, 99u64 * S) && !e.is_snoozed(fp, 100u64 * S))
+    assert(e.evaluate(reg, 100u64 * S).len() == 1u64)
+    assert(e.unsnooze(fp) && !e.unsnooze(fp))
+}
+
+test "api routes for rules and snooze" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    rec(mut st.registry, "cpu", 1u64, 0.95)
+    assert(handle_request(mut st, "POST", "/v1/alarms/rules", "name=r").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms/rules", "name=r&c0=cpu,bogus,1").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms/rules", "name=r&c0=cpu,runway,1").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms/rules", "name=r&combine=xor&c0=cpu,gt,1").status == 400u16)
+    let r = handle_request(mut st, "POST", "/v1/alarms/rules", "name=r&combine=or&for_s=0&c0=cpu,gt,0.9&c1=disk,runway,100,60")
+    assert(r.status == 201u16 && r.body == "{\"id\":1}")
+    let g = handle_request(mut st, "GET", "/v1/alarms/rules", "")
+    assert(g.body.contains("\"combine\":\"or\"") && g.body.contains("\"horizon_s\":60"))
+    let sn = handle_request(mut st, "POST", "/v1/snooze", "id=1&ttl_s=60&now=0")
+    assert(sn.status == 201u16 && sn.body.contains("60000000000"))
+    assert(handle_request(mut st, "POST", "/v1/snooze", "id=9&ttl_s=60").status == 404u16)
+    assert(handle_request(mut st, "POST", "/v1/snooze", "id=1&ttl_s=0").status == 400u16)
+    assert(collect_events(mut st).len() == 0u64)
+    assert(handle_request(mut st, "GET", "/v1/snooze", "").status == 200u16)
+    let fp = st.adv.fingerprint_of_id(1u64) ?? ""
+    assert(handle_request(mut st, "DELETE", "/v1/snooze/${fp}", "").status == 200u16)
+    assert(handle_request(mut st, "DELETE", "/v1/snooze/${fp}", "").status == 404u16)
+    assert(collect_events(mut st)[0].contains("rule_fired"))
+    assert(handle_request(mut st, "DELETE", "/v1/alarms/rules/1", "").status == 200u16)
+    assert(handle_request(mut st, "DELETE", "/v1/alarms/rules/1", "").status == 404u16)
+}
+
+test "full snooze table prunes expired entries" {
+    let e = AdvEngine.new()
+    for i in 0..ADV_MAX_SNOOZES {
+        assert(e.snooze("fp${i}", 1u64, 0u64) is .Some(_))
+    }
+    assert(e.snooze("extra", 10u64, 5u64 * 1000000000u64) is .Some(_))
+    assert(e.snoozes.len() == 1u64)
+}
