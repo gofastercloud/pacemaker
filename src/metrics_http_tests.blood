@@ -1,0 +1,282 @@
+/// Deterministic unit tests for native Prometheus `/metrics` endpoint and daemon integration.
+/// Zero wall-clock sleeps.
+namespace pacemaker
+
+fn make_metrics_snap(
+    ts_ns: u64,
+    mounts: Vec<MountStat>,
+    dirs: Vec<DirStat>,
+    procs: Vec<ProcStat>,
+) -> SystemSnapshot {
+    SystemSnapshot {
+        ts_ns: ts_ns,
+        os_name: "linux",
+        cpu_cores: 4u64,
+        load_1m: 1.5,
+        load_5m: 1.25,
+        load_15m: 1.0,
+        cpu_busy_pct: 33.0,
+        mem_total_mib: 16384u64,
+        mem_avail_mib: 8192u64,
+        mem_free_pct: 50.0,
+        swap_used_pct: 10.0,
+        psi_mem_some_avg10: 0.25,
+        mounts: mounts.clone(),
+        dirs: dirs.clone(),
+        procs: procs.clone(),
+    }
+}
+
+test "MetricsExporter resets stale labels for removed mounts, dirs, and procs" {
+    let exp = MetricsExporter.new(4u64)
+    let snap1 = make_metrics_snap(
+        1u64,
+        [
+            MountStat { mount_point: "/", total_kib: 1000u64, avail_kib: 500u64, free_pct: 50.0 },
+            MountStat { mount_point: "/mnt/tmp", total_kib: 1000u64, avail_kib: 250u64, free_pct: 25.0 },
+        ],
+        [
+            DirStat { path: "/var/log", used_mib: 100u64, max_mib: 1024u64 },
+            DirStat { path: "/tmp/scratch", used_mib: 200u64, max_mib: 512u64 },
+        ],
+        [
+            ProcStat { pid: 10u64, name: "alpha", cpu_pct: 1.0, rss_kib: 4096u64 },
+            ProcStat { pid: 20u64, name: "beta", cpu_pct: 2.0, rss_kib: 8192u64 },
+        ],
+    )
+    let r1 = exp.update(snap1)
+    assert(r1.dropped == 0u64 && r1.stale_reset == 0u64)
+    assert(r1.body.contains("pacemaker_disk_free_pct{mount=\"/mnt/tmp\"} 25"))
+    assert(r1.body.contains("pacemaker_dir_used_mib{path=\"/tmp/scratch\"} 200"))
+    assert(r1.body.contains("pacemaker_proc_rss_kib{pid=\"20\",name=\"beta\"} 8192"))
+
+    let snap2 = make_metrics_snap(
+        2u64,
+        [MountStat { mount_point: "/", total_kib: 1000u64, avail_kib: 450u64, free_pct: 45.0 }],
+        [DirStat { path: "/var/log", used_mib: 120u64, max_mib: 1024u64 }],
+        [ProcStat { pid: 10u64, name: "alpha", cpu_pct: 1.5, rss_kib: 4200u64 }],
+    )
+    let r2 = exp.update(snap2)
+    assert(r2.stale_reset == 3u64)
+    assert(r2.body.contains("pacemaker_disk_free_pct{mount=\"/mnt/tmp\"} 0"))
+    assert(r2.body.contains("pacemaker_dir_used_mib{path=\"/tmp/scratch\"} 0"))
+    assert(r2.body.contains("pacemaker_proc_rss_kib{pid=\"20\",name=\"beta\"} 0"))
+
+    // Next tick evicts previously-reset labels so cardinality stays bounded.
+    let r3 = exp.update(snap2)
+    assert(r3.stale_reset == 0u64)
+    assert(!r3.body.contains("/mnt/tmp"))
+    assert(!r3.body.contains("/tmp/scratch"))
+    assert(!r3.body.contains("beta"))
+}
+
+test "MetricsExporter counts dropped pacemaker_proc_rss_kib series under cardinality cap" {
+    let exp = MetricsExporter.new(2u64)
+    let procs: Vec<ProcStat> = [
+        ProcStat { pid: 1u64, name: "p1", cpu_pct: 1.0, rss_kib: 100u64 },
+        ProcStat { pid: 2u64, name: "p2", cpu_pct: 1.0, rss_kib: 200u64 },
+        ProcStat { pid: 3u64, name: "p3", cpu_pct: 1.0, rss_kib: 300u64 },
+        ProcStat { pid: 4u64, name: "p4", cpu_pct: 1.0, rss_kib: 400u64 },
+        ProcStat { pid: 5u64, name: "p5", cpu_pct: 1.0, rss_kib: 500u64 },
+    ]
+    let r = exp.update(make_metrics_snap(1u64, [], [], procs))
+    assert(r.dropped == 3u64)
+    assert(exp.last_dropped == 3u64)
+    assert(r.body.contains("pacemaker_proc_rss_kib{pid=\"1\",name=\"p1\"} 100"))
+    assert(r.body.contains("pacemaker_proc_rss_kib{pid=\"2\",name=\"p2\"} 200"))
+    assert(!r.body.contains("pid=\"3\""))
+    assert(r.body.contains("pacemaker_metrics_dropped_total 3"))
+}
+
+test "WriteLoopState handles partial writes, WouldBlock retries, and fails closed on errors" {
+    // Partial writes + transient WouldBlock succeed cleanly.
+    let st = WriteLoopState.new(20u64, 3u64)
+    assert(st.step(.Sent { n: 5u64 }, 10u64, 1000u64) is .None)
+    assert(st.step(.WouldBlock, 20u64, 1000u64) is .None)
+    assert(st.step(.WouldBlock, 30u64, 1000u64) is .None)
+    assert(st.step(.Sent { n: 7u64 }, 40u64, 1000u64) is .None)
+    assert(st.retries == 0u64 && st.offset == 12u64)
+    let done = st.step(.Sent { n: 8u64 }, 50u64, 1000u64)
+    assert(done == .Some(.Complete { written: 20u64 }))
+
+    // Exceeding WouldBlock retry cap fails closed.
+    let st2 = WriteLoopState.new(10u64, 2u64)
+    assert(st2.step(.WouldBlock, 1u64, 1000u64) is .None)
+    assert(st2.step(.WouldBlock, 2u64, 1000u64) is .None)
+    let exhausted = st2.step(.WouldBlock, 3u64, 1000u64)
+    assert(exhausted is .Some(.Failed { reason: _, written: 0u64 }))
+
+    // Hard send error fails closed immediately (never swallowed as 0).
+    let st3 = WriteLoopState.new(10u64, 5u64)
+    assert(st3.step(.Sent { n: 4u64 }, 1u64, 1000u64) is .None)
+    let broken = st3.step(.Failed { reason: "broken pipe" }, 2u64, 1000u64)
+    assert(broken == .Some(.Failed { reason: "broken pipe", written: 4u64 }))
+
+    // Deadline exceeded fails closed.
+    let st4 = WriteLoopState.new(10u64, 5u64)
+    let timed = st4.step(.Sent { n: 1u64 }, 1000u64, 1000u64)
+    assert(timed is .Some(.Failed { reason: _, written: 0u64 }))
+}
+
+test "HeadReaderState handles partial reads, silent client timeout, and oversized headers" {
+    // Partial header chunks across WouldBlock assemble cleanly.
+    let st = HeadReaderState.new(128u64, 4u64)
+    assert(st.step(.Bytes { data: "GET /met" }, 10u64, 1000u64) is .None)
+    assert(st.step(.WouldBlock, 20u64, 1000u64) is .None)
+    assert(st.step(.Bytes { data: "rics HTTP/1.1\r\n" }, 30u64, 1000u64) is .None)
+    let ok = st.step(.Bytes { data: "Host: localhost\r\n\r\n" }, 40u64, 1000u64)
+    assert(ok is .Some(.Complete { head: _ }))
+
+    // Silent client hitting max polls returns Timeout.
+    let silent = HeadReaderState.new(128u64, 2u64)
+    assert(silent.step(.WouldBlock, 10u64, 1000u64) is .None)
+    assert(silent.step(.WouldBlock, 20u64, 1000u64) == .Some(.Timeout))
+
+    // Silent client hitting deadline returns Timeout.
+    let slow = HeadReaderState.new(128u64, 100u64)
+    assert(slow.step(.WouldBlock, 1000u64, 1000u64) == .Some(.Timeout))
+
+    // Oversized header returns TooLarge.
+    let big = HeadReaderState.new(16u64, 4u64)
+    assert(big.step(.Bytes { data: "GET /very-long-path HTTP/1.1\r\n" }, 10u64, 1000u64) == .Some(.TooLarge))
+
+    // Premature EOF returns Closed.
+    let eof = HeadReaderState.new(128u64, 4u64)
+    assert(eof.step(.Eof, 10u64, 1000u64) == .Some(.Closed))
+}
+
+test "scrapes_total increments ONLY on successful 200 OK GET /metrics" {
+    provide { std.sys.Host } {
+        let exp = MetricsExporter.new(4u64)
+        let _ = exp.update(make_metrics_snap(1u64, [], [], []))
+        let srv = MetricsServer.bind("127.0.0.1:0") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let addr = std.sys.SocketAddr.localhost(srv.port)
+
+        // /healthz -> 200 OK, scrapes_total unchanged
+        let c1 = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c1, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        assert(srv.poll_once(exp) == 1u64)
+        let b1 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Net.recv_upto(c1, mut b1, 1024u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c1)
+        assert(std.text.from_utf8_lossy(b1.view_of()).starts_with("HTTP/1.1 200 OK"))
+        assert(srv.scrapes_total == 0u64)
+
+        // /nope -> 404, scrapes_total unchanged
+        let c2 = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c2, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        assert(srv.poll_once(exp) == 1u64)
+        let b2 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Net.recv_upto(c2, mut b2, 1024u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c2)
+        assert(std.text.from_utf8_lossy(b2.view_of()).starts_with("HTTP/1.1 404 Not Found"))
+        assert(srv.scrapes_total == 0u64)
+
+        // POST /metrics -> 405, scrapes_total unchanged
+        let c3 = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c3, "POST /metrics HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        assert(srv.poll_once(exp) == 1u64)
+        let b3 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Net.recv_upto(c3, mut b3, 1024u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c3)
+        assert(std.text.from_utf8_lossy(b3.view_of()).starts_with("HTTP/1.1 405 Method Not Allowed"))
+        assert(srv.scrapes_total == 0u64)
+
+        // Malformed request -> 400, scrapes_total unchanged
+        let c4 = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c4, "BADREQ\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        assert(srv.poll_once(exp) == 1u64)
+        let b4 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Net.recv_upto(c4, mut b4, 1024u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c4)
+        assert(std.text.from_utf8_lossy(b4.view_of()).starts_with("HTTP/1.1 400 Bad Request"))
+        assert(srv.scrapes_total == 0u64)
+
+        // GET /metrics -> 200 OK, scrapes_total increments to 1
+        let c5 = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c5, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        assert(srv.poll_once(exp) == 1u64)
+        let b5 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Net.recv_upto(c5, mut b5, 4096u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c5)
+        let txt5 = std.text.from_utf8_lossy(b5.view_of())
+        assert(txt5.starts_with("HTTP/1.1 200 OK"))
+        assert(txt5.contains("pacemaker_load_1m 1.5"))
+        assert(txt5.contains("pacemaker_scrapes_total 1"))
+        assert(srv.scrapes_total == 1u64)
+
+        srv.close()
+    }
+}
+
+layer SilentProbe: ProbeBackend {
+    fn collect(_cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+        make_metrics_snap(now_ns, [], [], [])
+    }
+}
+
+layer NoopEventSink: EventSink {
+    fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
+        ()
+    }
+}
+
+test "PacemakerEngine.step fails before mutating state on invalid metrics addr and does not mark metrics_init" {
+    provide { std.sys.Host, SilentProbe, NoopEventSink } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "not-an-ip-addr")
+            let cfg = PacemakerConfig.defaults()
+            cfg.anomalies_only = true
+            let engine = PacemakerEngine.new(cfg)
+            let res = try { engine.step(100u64)? }
+            assert(res is .Err(_))
+            assert(!engine.metrics_init)
+            assert(engine.ring.len() == 0u64)
+            assert(engine.metrics_exporter.updates == 0u64)
+        }
+    }
+}
+
+test "PacemakerEngine.step initializes metrics server from env and serves /metrics" {
+    provide { std.sys.Host, SilentProbe, NoopEventSink } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "127.0.0.1:0")
+            let cfg = PacemakerConfig.defaults()
+            cfg.anomalies_only = true
+            let engine = PacemakerEngine.new(cfg)
+            assert(!engine.metrics_init)
+            let _ = engine.step(100u64) catch { _ => { assert(false); return } }
+            assert(engine.metrics_init)
+            assert(engine.ring.len() == 1u64)
+            assert(engine.metrics_exporter.updates == 1u64)
+            let port: u16 = match engine.metrics_server {
+                .Some(ms) => ms.port,
+                .None => { assert(false); return }
+            }
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+                _ => { assert(false); return }
+            }
+            let _ = send_all_fd(c, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+            let _ = engine.step(200u64) catch { _ => { assert(false); return } }
+            let buf = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = std.sys.Net.recv_upto(c, mut buf, 4096u64) catch { _ => 0u64 }
+            std.sys.Net.close_quiet(move c)
+            let text = std.text.from_utf8_lossy(buf.view_of())
+            assert(text.starts_with("HTTP/1.1 200 OK"))
+            assert(text.contains("pacemaker_load_1m 1.5"))
+            match engine.metrics_server {
+                .Some(ms2) => {
+                    assert(ms2.scrapes_total == 1u64)
+                    let ms_close = ms2.clone()
+                    ms_close.close()
+                }
+                .None => assert(false)
+            }
+        }
+    }
+}

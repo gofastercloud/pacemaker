@@ -9,13 +9,16 @@ pub struct StepResult {
     pub harness: Option<HarnessEvent>,
 }
 
-/// Continuous monitoring engine holding bounded history ring and online statistical detectors.
+/// Continuous monitoring engine holding bounded history ring, detectors, and optional Prometheus exporter.
 @derive(Eq, Show)
 pub struct PacemakerEngine {
     pub cfg: PacemakerConfig,
     pub ring: HistoryRing,
     pub detector: AnomalyDetector,
     pub harness_tracker: HarnessTracker,
+    pub metrics_init: bool,
+    pub metrics_server: Option<MetricsServer>,
+    pub metrics_exporter: MetricsExporter,
 }
 
 /// Creates a new `PacemakerEngine` for `cfg`.
@@ -25,7 +28,23 @@ pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
         ring: HistoryRing.new(cfg.history_capacity),
         detector: AnomalyDetector.new(),
         harness_tracker: HarnessTracker.new(),
+        metrics_init: false,
+        metrics_server: .None,
+        metrics_exporter: MetricsExporter.new(METRICS_DEFAULT_MAX_PROCS),
     }
+}
+
+/// Lazily initializes the Prometheus `MetricsServer` from env vars.
+/// Marks `engine.metrics_init = true` ONLY after `MetricsServer.from_env()?` succeeds.
+pub fn PacemakerEngine.init_metrics(
+    mut engine: PacemakerEngine,
+) needs { std.sys.Env, std.sys.Net } fails { PacemakerError } {
+    if engine.metrics_init {
+        return
+    }
+    let srv_opt = MetricsServer.from_env()?
+    engine.metrics_server = srv_opt
+    engine.metrics_init = true
 }
 
 /// Formats a `SystemSnapshot` as a crisp single-line human summary.
@@ -39,13 +58,26 @@ pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
     "pacemaker[${s.os_name}] load=${s.load_1m}/${s.load_5m}/${s.load_15m} (${s.cpu_cores}c) mem=${s.mem_avail_mib}/${s.mem_total_mib}MiB (${s.mem_free_pct}% free) swap=${s.swap_used_pct}% ${disk_str}"
 }
 
-/// Executes one collection, history-buffer update, statistical anomaly evaluation, and sink emission.
+/// Executes one collection, history-buffer update, statistical anomaly evaluation, metrics poll, and sink emission.
 pub fn PacemakerEngine.step(
     mut engine: PacemakerEngine,
     now_ns: u64,
-) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env } fails { PacemakerError } {
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
+    // Initialize metrics server BEFORE mutating ring/exporter; sets metrics_init only on success.
+    if !engine.metrics_init {
+        engine.init_metrics()?
+    }
     let snap = ProbeBackend.collect(engine.cfg, now_ns)?
     engine.ring.push(snap.clone())
+    let _ = engine.metrics_exporter.update(snap.clone())
+    match engine.metrics_server {
+        .Some(ms_val) => {
+            let ms = ms_val.clone()
+            let _ = ms.poll_once(engine.metrics_exporter)
+            engine.metrics_server = .Some(ms)
+        }
+        .None => ()
+    }
     let anomalies = engine.detector.evaluate(engine.cfg, engine.ring, snap.clone())
     let harness_ev = engine.harness_tracker.poll_if_due(engine.cfg.harness, now_ns)
 
