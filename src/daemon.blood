@@ -6,6 +6,7 @@ namespace pacemaker
 pub struct StepResult {
     pub snapshot: SystemSnapshot,
     pub anomalies: Vec<AnomalyEvent>,
+    pub harness: Option<HarnessEvent>,
 }
 
 /// Continuous monitoring engine holding bounded history ring and online statistical detectors.
@@ -14,6 +15,7 @@ pub struct PacemakerEngine {
     pub cfg: PacemakerConfig,
     pub ring: HistoryRing,
     pub detector: AnomalyDetector,
+    pub harness_tracker: HarnessTracker,
 }
 
 /// Creates a new `PacemakerEngine` for `cfg`.
@@ -22,6 +24,7 @@ pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
         cfg: cfg.clone(),
         ring: HistoryRing.new(cfg.history_capacity),
         detector: AnomalyDetector.new(),
+        harness_tracker: HarnessTracker.new(),
     }
 }
 
@@ -40,10 +43,11 @@ pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
 pub fn PacemakerEngine.step(
     mut engine: PacemakerEngine,
     now_ns: u64,
-) -> StepResult needs { ProbeBackend, EventSink } fails { PacemakerError } {
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env } fails { PacemakerError } {
     let snap = ProbeBackend.collect(engine.cfg, now_ns)?
     engine.ring.push(snap.clone())
     let anomalies = engine.detector.evaluate(engine.cfg, engine.ring, snap.clone())
+    let harness_ev = engine.harness_tracker.poll_if_due(engine.cfg.harness, now_ns)
 
     if !engine.cfg.anomalies_only {
         let line = match engine.cfg.format {
@@ -52,6 +56,14 @@ pub fn PacemakerEngine.step(
             .Ndjson => std.json.encode(snap),
         }
         EventSink.emit_line(line, .None)?
+        if harness_ev is .Some(hev) {
+            let hline = match engine.cfg.format {
+                .Compact => format_compact_harness_event(hev),
+                .Json => std.json.encode(hev),
+                .Ndjson => std.json.encode(hev),
+            }
+            EventSink.emit_line(hline, .None)?
+        }
     }
 
     for i in 0..anomalies.len() {
@@ -59,7 +71,7 @@ pub fn PacemakerEngine.step(
         EventSink.emit_line(ev_json, engine.cfg.notify_uds)?
     }
 
-    StepResult { snapshot: snap, anomalies: anomalies }
+    StepResult { snapshot: snap, anomalies: anomalies, harness: harness_ev }
 }
 
 /// Parsed CLI mode for `pacemaker`.
@@ -88,6 +100,41 @@ pub fn parse_dir_budget(raw: str) -> DirBudget fails { PacemakerError } {
         _ => fail .InvalidConfig { reason: "invalid MAX_MIB in '${raw}'" }
     }
     DirBudget { path: parts[0].trim().clone(), max_mib: max_mib }
+}
+
+priv fn apply_harness_flag(flag: str, val: str, mut cfg: HarnessConfig) fails { PacemakerError } {
+    if flag == "--harness" {
+        let h = val.trim()
+        if h == "agy" {
+            cfg.agy_enabled = true
+        } else if h == "opencode" {
+            cfg.opencode_enabled = true
+        } else if h == "claude" {
+            cfg.claude_jsonl_enabled = true
+        } else if h == "all" {
+            cfg.agy_enabled = true
+            cfg.opencode_enabled = true
+            cfg.claude_jsonl_enabled = true
+        } else {
+            fail .InvalidConfig { reason: "unknown --harness '${h}' (expected agy|opencode|claude|all)" }
+        }
+    } else if flag == "--claude-dir" {
+        cfg.claude_jsonl_dir = .Some(val.clone())
+        cfg.claude_jsonl_enabled = true
+    } else if flag == "--harness-interval-ms" {
+        let v = std.num.parse_u64(val) catch {
+            _ => fail .InvalidConfig { reason: "invalid --harness-interval-ms '${val}'" }
+        }
+        if v < 100u64 {
+            fail .InvalidConfig { reason: "--harness-interval-ms must be >= 100" }
+        }
+        cfg.poll_interval_ms = v
+    } else if flag == "--opencode-days" {
+        let v = std.num.parse_u64(val) catch {
+            _ => fail .InvalidConfig { reason: "invalid --opencode-days '${val}'" }
+        }
+        cfg.opencode_days = v
+    }
 }
 
 /// Parses `pacemaker` CLI arguments into `CliArgs`.
@@ -144,6 +191,9 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
         } else if a == "--notify-uds" && (i + 1u64) < args.len() {
             i += 1u64
             cfg.notify_uds = .Some(args[i].clone())
+        } else if (a == "--harness" || a == "--claude-dir" || a == "--harness-interval-ms" || a == "--opencode-days") && (i + 1u64) < args.len() {
+            i += 1u64
+            apply_harness_flag(a, args[i], mut cfg.harness)?
         } else {
             fail .InvalidConfig { reason: "unknown flag '${a}'" }
         }
@@ -154,5 +204,5 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
 
 /// Returns concise CLI usage text.
 pub fn usage_text() -> str {
-    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n  pacemaker --version | --help\n"
+    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n  pacemaker --version | --help\n"
 }

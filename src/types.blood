@@ -77,6 +77,7 @@ pub struct PacemakerConfig {
     pub anomalies_only: bool,
     pub format: OutputFormat,
     pub backstops: HardBackstops,
+    pub harness: HarnessConfig,
 }
 
 /// Default `pacemaker` configuration (1 Hz sampling, 3600s history ring, statistical detection).
@@ -95,6 +96,7 @@ pub fn PacemakerConfig.defaults() -> PacemakerConfig {
         anomalies_only: false,
         format: .Compact,
         backstops: HardBackstops.defaults(),
+        harness: HarnessConfig.defaults(),
     }
 }
 
@@ -165,4 +167,80 @@ pub enum PacemakerError {
     InvalidConfig { reason: str },
     ProbeFailed { reason: str },
     SinkFailed { reason: str },
+}
+
+/// Supported opt-in AI harness usage collectors (zero OAuth access).
+@derive(Eq, Show, Copy, std.Json)
+pub enum HarnessKind {
+    Agy,
+    Opencode,
+    ClaudeJsonl,
+}
+
+/// Opt-in configuration for AI harness usage and burn-rate collectors.
+@derive(Eq, Show, std.Json)
+pub struct HarnessConfig {
+    pub agy_enabled: bool,
+    pub opencode_enabled: bool,
+    pub opencode_days: u64,
+    pub claude_jsonl_enabled: bool,
+    pub claude_jsonl_dir: Option<str>,
+    pub poll_interval_ms: u64,
+}
+
+/// Default opt-out `HarnessConfig` (no harness collectors run unless explicitly enabled).
+pub fn HarnessConfig.defaults() -> HarnessConfig {
+    HarnessConfig {
+        agy_enabled: false,
+        opencode_enabled: false,
+        opencode_days: 1u64,
+        claude_jsonl_enabled: false,
+        claude_jsonl_dir: .None,
+        poll_interval_ms: 60000u64,
+    }
+}
+
+/// Returns `true` when at least one AI harness collector is opted in.
+pub fn HarnessConfig.any_enabled(cfg: HarnessConfig) -> bool {
+    cfg.agy_enabled || cfg.opencode_enabled || cfg.claude_jsonl_enabled
+}
+
+/// Quota bucket reported by quota-windowed harnesses (such as `agy usage`).
+@derive(Eq, Show, std.Json)
+pub struct HarnessQuotaBucket {
+    pub id: str,
+    pub group: str,
+    pub window: str,
+    pub remaining_pct: f64,
+    pub used_pct: f64,
+    pub burn_pct_per_hr: f64,
+    pub reset_time: str,
+}
+
+/// Per-harness usage and burn-rate snapshot.
+@derive(Eq, Show, std.Json)
+pub struct HarnessUsageReport {
+    pub harness: HarnessKind,
+    pub ts_ns: u64,
+    pub ok: bool,
+    pub error: Option<str>,
+    pub sessions: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub token_burn_per_min: f64,
+    pub cost_burn_usd_per_hr: f64,
+    pub buckets: Vec<HarnessQuotaBucket>,
+}
+
+/// Structured NDJSON event emitted when opt-in harness usage is collected.
+@derive(Eq, Show, std.Json)
+pub struct HarnessEvent {
+    pub event_type: str,
+    pub ts_ns: u64,
+    pub reports: Vec<HarnessUsageReport>,
 }

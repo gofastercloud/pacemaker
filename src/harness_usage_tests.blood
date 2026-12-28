@@ -1,0 +1,166 @@
+/// Deterministic fixture tests for opt-in AI harness usage & burn-rate collectors.
+/// Zero wall-clock sleeps and zero OAuth/credential access.
+namespace pacemaker
+
+test "parse_agy_usage_json extracts quota buckets and handles errors" {
+    let fixture = "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.25,\"reset_time\":\"2026-12-31T11:34:31Z\"},{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9,\"reset_time\":\"2026-12-28T05:36:10Z\"}]},{\"name\":\"Claude and GPT models\",\"buckets\":[{\"id\":\"3p-5h\",\"window\":\"5h\",\"remaining_fraction\":1}]}]}}}"
+    let rpt = parse_agy_usage_json(fixture, 1000u64)
+    assert(rpt.ok)
+    assert(rpt.harness == .Agy)
+    assert(rpt.buckets.len() == 3u64)
+    assert(rpt.buckets[0].id == "gemini-weekly")
+    assert(rpt.buckets[0].group == "Gemini Models")
+    assert(rpt.buckets[0].window == "weekly")
+    assert(rpt.buckets[0].remaining_pct == 25.0)
+    assert(rpt.buckets[0].used_pct == 75.0)
+    assert(rpt.buckets[0].reset_time == "2026-12-31T11:34:31Z")
+    assert(rpt.buckets[2].id == "3p-5h" && rpt.buckets[2].remaining_pct == 100.0 && rpt.buckets[2].used_pct == 0.0)
+
+    let bad_status = parse_agy_usage_json("{\"status\":\"ERROR\"}", 2000u64)
+    assert(!bad_status.ok)
+    let empty_res = parse_agy_usage_json("   ", 2000u64)
+    assert(!empty_res.ok)
+}
+
+test "parse_opencode_stats_json aggregates token buckets and cost" {
+    let fixture = "{\"sessions\":12,\"prompts\":40,\"steps\":120,\"tokens\":{\"input\":1000,\"output\":250,\"reasoning\":150,\"cache\":{\"read\":5000,\"write\":600}},\"cost\":1.75}"
+    let rpt = parse_opencode_stats_json(fixture, 5000u64)
+    assert(rpt.ok)
+    assert(rpt.harness == .Opencode)
+    assert(rpt.sessions == 12u64)
+    assert(rpt.input_tokens == 1000u64)
+    assert(rpt.output_tokens == 250u64)
+    assert(rpt.reasoning_tokens == 150u64)
+    assert(rpt.cache_read_tokens == 5000u64)
+    assert(rpt.cache_write_tokens == 600u64)
+    assert(rpt.total_tokens == 7000u64)
+    assert(rpt.cost_usd == 1.75)
+
+    let empty_res = parse_opencode_stats_json("", 5000u64)
+    assert(!empty_res.ok)
+}
+
+test "parse_claude_jsonl_text aggregates usage lines and skips malformed trailing lines" {
+    let line1 = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}"
+    let line2 = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":200,\"cache_read_input_tokens\":300,\"output_tokens\":50,\"output_tokens_details\":{\"thinking_tokens\":25}}}}"
+    let line3 = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":50,\"output_tokens\":25}}}"
+    let bad_tail = "{\"type\":\"assistant\",\"truncated\":"
+    let raw = "${line1}\n${line2}\n${line3}\n${bad_tail}\n"
+
+    let rpt = parse_claude_jsonl_text(raw, 9000u64)
+    assert(rpt.ok)
+    assert(rpt.harness == .ClaudeJsonl)
+    assert(rpt.sessions == 1u64)
+    assert(rpt.input_tokens == 150u64)
+    assert(rpt.output_tokens == 75u64)
+    assert(rpt.reasoning_tokens == 25u64)
+    assert(rpt.cache_read_tokens == 300u64)
+    assert(rpt.cache_write_tokens == 200u64)
+    assert(rpt.total_tokens == 750u64)
+}
+
+test "HarnessTracker computes token, cost, and quota burn rates deterministically" {
+    let tracker = HarnessTracker.new()
+    let t0 = 1_000_000_000u64
+    let t1 = 61_000_000_000u64 // +60s
+
+    let oc0 = parse_opencode_stats_json(
+        "{\"sessions\":1,\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":1.0}",
+        t0,
+    )
+    let agy0 = parse_agy_usage_json(
+        "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"G\",\"buckets\":[{\"id\":\"b1\",\"window\":\"5h\",\"remaining_fraction\":0.9}]}]}}}",
+        t0,
+    )
+    let r0 = tracker.record_reports([oc0, agy0])
+    assert(r0[0].token_burn_per_min == 0.0)
+    assert(r0[1].buckets[0].burn_pct_per_hr == 0.0)
+
+    let oc1 = parse_opencode_stats_json(
+        "{\"sessions\":2,\"tokens\":{\"input\":2500,\"output\":500,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":1.5}",
+        t1,
+    )
+    let agy1 = parse_agy_usage_json(
+        "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"G\",\"buckets\":[{\"id\":\"b1\",\"window\":\"5h\",\"remaining_fraction\":0.8}]}]}}}",
+        t1,
+    )
+    let r1 = tracker.record_reports([oc1, agy1])
+    // +2000 tokens over 60s => 2000 tok/min; +$0.50 over 60s => $30/hr
+    assert(r1[0].token_burn_per_min == 2000.0)
+    assert(r1[0].cost_burn_usd_per_hr == 30.0)
+    // used_pct went 10% -> 20% over 60s => 600%/hr
+    assert(r1[1].buckets[0].burn_pct_per_hr > 599.9 && r1[1].buckets[0].burn_pct_per_hr < 600.1)
+
+    // Quota reset (used_pct drops back to 0%) yields 0.0 burn rate
+    let t2 = 121_000_000_000u64
+    let agy2 = parse_agy_usage_json(
+        "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"G\",\"buckets\":[{\"id\":\"b1\",\"window\":\"5h\",\"remaining_fraction\":1.0}]}]}}}",
+        t2,
+    )
+    let r2 = tracker.record_reports([agy2])
+    assert(r2[0].buckets[0].burn_pct_per_hr == 0.0)
+}
+
+test "HarnessTracker.is_due respects opt-out default and poll interval gating" {
+    let cfg = PacemakerConfig.defaults()
+    assert(!cfg.harness.any_enabled())
+    let tracker = HarnessTracker.new()
+    assert(!tracker.is_due(cfg.harness, 1_000_000_000u64))
+
+    cfg.harness.opencode_enabled = true
+    cfg.harness.poll_interval_ms = 5000u64
+    assert(tracker.is_due(cfg.harness, 1_000_000_000u64))
+    tracker.last_poll_ns = .Some(1_000_000_000u64)
+    assert(!tracker.is_due(cfg.harness, 4_000_000_000u64))
+    assert(tracker.is_due(cfg.harness, 6_000_000_000u64))
+}
+
+test "CLI parser handles opt-in harness flags and rejects unknown harness" {
+    let parsed = parse_cli_args(["--once", "--harness", "agy", "--harness", "opencode", "--claude-dir", "/tmp/c", "--harness-interval-ms", "30000", "--opencode-days", "7"])?
+    assert(parsed.cfg.harness.agy_enabled)
+    assert(parsed.cfg.harness.opencode_enabled)
+    assert(parsed.cfg.harness.claude_jsonl_enabled)
+    assert(parsed.cfg.harness.claude_jsonl_dir == .Some("/tmp/c"))
+    assert(parsed.cfg.harness.poll_interval_ms == 30000u64)
+    assert(parsed.cfg.harness.opencode_days == 7u64)
+
+    let bad = try { parse_cli_args(["--harness", "unknown"])? }
+    assert(bad is .Err(_))
+}
+
+test "collect_claude_jsonl walks local JSONL files under SimHost without touching credentials" {
+    provide { std.sys.SimFs, std.sim.SimDisk(), std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/claude-logs/proj-a")?
+        std.sys.Fs.write(
+            "/claude-logs/.credentials.json",
+            std.bytes.of_str("{\"oauth\":\"must-not-be-read\"}"),
+        )?
+        std.sys.Fs.write(
+            "/claude-logs/proj-a/sess1.jsonl",
+            std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}}\n"),
+        )?
+        std.sys.Fs.write(
+            "/claude-logs/proj-a/sess2.jsonl",
+            std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":60,\"output_tokens\":20}}}\n"),
+        )?
+        let rpt = collect_claude_jsonl(.Some("/claude-logs"), 42_000u64)
+        assert(rpt.ok)
+        assert(rpt.sessions == 2u64)
+        assert(rpt.input_tokens == 100u64)
+        assert(rpt.output_tokens == 30u64)
+        assert(rpt.total_tokens == 130u64)
+    }
+}
+
+test "format_compact_harness_event and usage_text render expected summaries" {
+    let ev = HarnessEvent {
+        event_type: "harness_usage",
+        ts_ns: 100u64,
+        reports: [
+            parse_opencode_stats_json("{\"sessions\":1,\"tokens\":{\"input\":10,\"output\":5,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0.25}", 100u64),
+        ],
+    }
+    let line = format_compact_harness_event(ev)
+    assert(line.contains("opencode(tok=15"))
+    assert(usage_text().contains("--harness"))
+}

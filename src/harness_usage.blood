@@ -1,0 +1,411 @@
+/// Opt-in AI harness usage & burn-rate collectors (`agy usage`, `opencode stats`, local Claude JSONL).
+/// Strictly zero OAuth / credential access: invokes only public CLI stats commands or reads local JSONL logs.
+namespace pacemaker
+
+/// Constructs a baseline `HarnessUsageReport` with zeroed counters.
+pub fn empty_harness_report(
+    harness: HarnessKind,
+    ts_ns: u64,
+    ok: bool,
+    err: Option<str>,
+) -> HarnessUsageReport {
+    HarnessUsageReport {
+        harness: harness,
+        ts_ns: ts_ns,
+        ok: ok,
+        error: err.clone(),
+        sessions: 0u64,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        reasoning_tokens: 0u64,
+        cache_read_tokens: 0u64,
+        cache_write_tokens: 0u64,
+        total_tokens: 0u64,
+        cost_usd: 0.0,
+        token_burn_per_min: 0.0,
+        cost_burn_usd_per_hr: 0.0,
+        buckets: [],
+    }
+}
+
+priv fn clamp_unit(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn parse_agy_bucket(b: std.json.Cursor, group_name: str) -> Option<HarnessQuotaBucket> {
+    let id = b.str_or("id", "") catch { _ => return .None }
+    if id.is_empty() {
+        return .None
+    }
+    let window = b.str_or("window", "") catch { _ => "" }
+    let rem_raw = b.f64_or("remaining_fraction", 1.0) catch { _ => 1.0 }
+    let rem = clamp_unit(rem_raw)
+    let remaining_pct = rem * 100.0
+    let used_pct = (1.0 - rem) * 100.0
+    let reset_time = b.str_or("reset_time", "") catch { _ => "" }
+    .Some(HarnessQuotaBucket {
+        id: id,
+        group: group_name.clone(),
+        window: window,
+        remaining_pct: remaining_pct,
+        used_pct: used_pct,
+        burn_pct_per_hr: 0.0,
+        reset_time: reset_time,
+    })
+}
+
+/// Parses `agy usage --json` output into a `HarnessUsageReport`.
+pub fn parse_agy_usage_json(raw: str, ts_ns: u64) -> HarnessUsageReport {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return empty_harness_report(.Agy, ts_ns, false, .Some("empty agy usage output"))
+    }
+    let buf = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(buf.view_of())
+    let status = root.str_or("status", "") catch {
+        _ => return empty_harness_report(.Agy, ts_ns, false, .Some("invalid agy usage JSON"))
+    }
+    if !status.is_empty() && status != "SUCCESS" {
+        return empty_harness_report(.Agy, ts_ns, false, .Some("agy usage status=${status}"))
+    }
+    let cmd = root.field("command") catch {
+        _ => return empty_harness_report(.Agy, ts_ns, false, .Some("missing command field"))
+    }
+    let data = cmd.field("data") catch {
+        _ => return empty_harness_report(.Agy, ts_ns, false, .Some("missing command.data field"))
+    }
+    let groups = data.field("groups") catch {
+        _ => return empty_harness_report(.Agy, ts_ns, false, .Some("missing command.data.groups"))
+    }
+
+    let rpt = empty_harness_report(.Agy, ts_ns, true, .None)
+    while true {
+        let next_g = groups.next_elem() catch { _ => break }
+        let .Some(g) = next_g else { break }
+        let gname = g.str_or("name", "unknown") catch { _ => "unknown" }
+        let opt_buckets = g.opt_field("buckets") catch { _ => .None }
+        if opt_buckets is .Some(bs0) {
+            let bs = bs0
+            while true {
+                let next_b = bs.next_elem() catch { _ => break }
+                let .Some(b) = next_b else { break }
+                if parse_agy_bucket(b, gname) is .Some(parsed_b) {
+                    rpt.buckets.push(parsed_b)
+                }
+            }
+        }
+    }
+    rpt
+}
+
+/// Parses `opencode stats --json` output into a `HarnessUsageReport`.
+pub fn parse_opencode_stats_json(raw: str, ts_ns: u64) -> HarnessUsageReport {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return empty_harness_report(.Opencode, ts_ns, false, .Some("empty opencode stats output"))
+    }
+    let buf = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(buf.view_of())
+    let sessions = root.u64_or("sessions", 0u64) catch {
+        _ => return empty_harness_report(.Opencode, ts_ns, false, .Some("invalid opencode stats JSON"))
+    }
+    let cost = root.f64_or("cost", 0.0) catch { _ => 0.0 }
+
+    let rpt = empty_harness_report(.Opencode, ts_ns, true, .None)
+    rpt.sessions = sessions
+    rpt.cost_usd = cost
+
+    let opt_tok = root.opt_field("tokens") catch { _ => .None }
+    if opt_tok is .Some(tok) {
+        rpt.input_tokens = tok.u64_or("input", 0u64) catch { _ => 0u64 }
+        rpt.output_tokens = tok.u64_or("output", 0u64) catch { _ => 0u64 }
+        rpt.reasoning_tokens = tok.u64_or("reasoning", 0u64) catch { _ => 0u64 }
+        let opt_cache = tok.opt_field("cache") catch { _ => .None }
+        if opt_cache is .Some(cache) {
+            rpt.cache_read_tokens = cache.u64_or("read", 0u64) catch { _ => 0u64 }
+            rpt.cache_write_tokens = cache.u64_or("write", 0u64) catch { _ => 0u64 }
+        }
+    }
+    rpt.total_tokens = rpt.input_tokens + rpt.output_tokens + rpt.reasoning_tokens + rpt.cache_read_tokens + rpt.cache_write_tokens
+    rpt
+}
+
+priv fn accumulate_claude_usage_line(line: str, mut rpt: HarnessUsageReport) -> bool {
+    let buf = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(buf.view_of())
+    let opt_msg = root.opt_field("message") catch { _ => return false }
+    let .Some(msg) = opt_msg else { return false }
+    let opt_usage = msg.opt_field("usage") catch { _ => return false }
+    let .Some(u) = opt_usage else { return false }
+
+    let inp = u.u64_or("input_tokens", 0u64) catch { _ => 0u64 }
+    let out = u.u64_or("output_tokens", 0u64) catch { _ => 0u64 }
+    let c_write = u.u64_or("cache_creation_input_tokens", 0u64) catch { _ => 0u64 }
+    let c_read = u.u64_or("cache_read_input_tokens", 0u64) catch { _ => 0u64 }
+    let think = 0u64
+    let opt_det = u.opt_field("output_tokens_details") catch { _ => .None }
+    if opt_det is .Some(det) {
+        think = det.u64_or("thinking_tokens", 0u64) catch { _ => 0u64 }
+    }
+
+    rpt.input_tokens += inp
+    rpt.output_tokens += out
+    rpt.reasoning_tokens += think
+    rpt.cache_read_tokens += c_read
+    rpt.cache_write_tokens += c_write
+    rpt.total_tokens += inp + out + think + c_read + c_write
+    true
+}
+
+/// Parses local Claude JSONL session log text into an aggregated `HarnessUsageReport`.
+/// Malformed or partially-written lines are skipped without failing the whole log.
+pub fn parse_claude_jsonl_text(raw: str, ts_ns: u64) -> HarnessUsageReport {
+    let rpt = empty_harness_report(.ClaudeJsonl, ts_ns, true, .None)
+    let lines = raw.split("\n")
+    let matched_any = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if accumulate_claude_usage_line(line, mut rpt) {
+            matched_any = true
+        }
+    }
+    if matched_any {
+        rpt.sessions = 1u64
+    }
+    rpt
+}
+
+priv fn find_bucket_used_pct(buckets: [HarnessQuotaBucket], id: str) -> Option<f64> {
+    for i in 0..buckets.len() {
+        if buckets[i].id == id {
+            return .Some(buckets[i].used_pct)
+        }
+    }
+    .None
+}
+
+/// Computes live token, cost, and quota-bucket burn rates from `prev` -> `cur` in place.
+pub fn apply_burn_rate(prev: HarnessUsageReport, mut cur: HarnessUsageReport) {
+    if !prev.ok || !cur.ok || cur.ts_ns <= prev.ts_ns {
+        return
+    }
+    let dt_sec = (cur.ts_ns - prev.ts_ns).to_f64() / 1_000_000_000.0
+    if dt_sec <= 0.0 {
+        return
+    }
+    if cur.total_tokens >= prev.total_tokens {
+        let d_tok = (cur.total_tokens - prev.total_tokens).to_f64()
+        cur.token_burn_per_min = (d_tok * 60.0) / dt_sec
+    }
+    if cur.cost_usd >= prev.cost_usd {
+        let d_cost = cur.cost_usd - prev.cost_usd
+        cur.cost_burn_usd_per_hr = (d_cost * 3600.0) / dt_sec
+    }
+    for i in 0..cur.buckets.len() {
+        let id = cur.buckets[i].id
+        if find_bucket_used_pct(prev.buckets.view_of(), id) is .Some(prev_used) {
+            if cur.buckets[i].used_pct >= prev_used {
+                let d_pct = cur.buckets[i].used_pct - prev_used
+                cur.buckets[i].burn_pct_per_hr = (d_pct * 3600.0) / dt_sec
+            }
+        }
+    }
+}
+
+/// Stateful burn-rate tracker and poll-interval gate for opt-in harness collectors.
+@derive(Eq, Show)
+pub struct HarnessTracker {
+    pub last_poll_ns: Option<u64>,
+    pub prev_agy: Option<HarnessUsageReport>,
+    pub prev_opencode: Option<HarnessUsageReport>,
+    pub prev_claude: Option<HarnessUsageReport>,
+}
+
+/// Creates a fresh `HarnessTracker`.
+pub fn HarnessTracker.new() -> HarnessTracker {
+    HarnessTracker {
+        last_poll_ns: .None,
+        prev_agy: .None,
+        prev_opencode: .None,
+        prev_claude: .None,
+    }
+}
+
+/// Returns `true` when `cfg` has at least one harness enabled and `poll_interval_ms` has elapsed.
+pub fn HarnessTracker.is_due(tracker: HarnessTracker, cfg: HarnessConfig, now_ns: u64) -> bool {
+    if !cfg.any_enabled() {
+        return false
+    }
+    match tracker.last_poll_ns {
+        .None => true,
+        .Some(prev_ns) => {
+            if now_ns <= prev_ns {
+                false
+            } else {
+                let interval_ns = cfg.poll_interval_ms * 1_000_000u64
+                (now_ns - prev_ns) >= interval_ns
+            }
+        }
+    }
+}
+
+/// Applies burn-rate deltas against previous samples and updates `tracker` state.
+pub fn HarnessTracker.record_reports(
+    mut tracker: HarnessTracker,
+    reports: Vec<HarnessUsageReport>,
+) -> Vec<HarnessUsageReport> {
+    let out = Vec.with_capacity<HarnessUsageReport>(reports.len())
+    for i in 0..reports.len() {
+        let r = reports[i].clone()
+        match r.harness {
+            .Agy => {
+                if tracker.prev_agy is .Some(p) { apply_burn_rate(p, mut r) }
+                if r.ok { tracker.prev_agy = .Some(r.clone()) }
+            }
+            .Opencode => {
+                if tracker.prev_opencode is .Some(p) { apply_burn_rate(p, mut r) }
+                if r.ok { tracker.prev_opencode = .Some(r.clone()) }
+            }
+            .ClaudeJsonl => {
+                if tracker.prev_claude is .Some(p) { apply_burn_rate(p, mut r) }
+                if r.ok { tracker.prev_claude = .Some(r.clone()) }
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn run_harness_cmd(program: str, args: [str]) -> str needs { std.sys.Process } fails { PacemakerError } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail .ProbeFailed { reason: "failed spawning ${program}" }
+    }
+    if out.status is .Code { code: 0u8 } {
+        return out.stdout
+    }
+    fail .ProbeFailed { reason: "${program} exited with ${out.status}" }
+}
+
+/// Runs `agy usage --json` (zero OAuth access).
+pub fn collect_agy_usage(ts_ns: u64) -> HarnessUsageReport needs { std.sys.Process } {
+    let raw = run_harness_cmd("agy", ["usage", "--json"]) catch {
+        e => return empty_harness_report(.Agy, ts_ns, false, .Some("${e}"))
+    }
+    parse_agy_usage_json(raw, ts_ns)
+}
+
+/// Runs `opencode stats --days N --json` (zero OAuth access).
+pub fn collect_opencode_stats(days: u64, ts_ns: u64) -> HarnessUsageReport needs { std.sys.Process } {
+    let days_arg = "${days}"
+    let raw = run_harness_cmd("opencode", ["stats", "--days", days_arg, "--json"]) catch {
+        e => return empty_harness_report(.Opencode, ts_ns, false, .Some("${e}"))
+    }
+    parse_opencode_stats_json(raw, ts_ns)
+}
+
+/// Resolves the local Claude JSONL directory (`dir_opt` or `$HOME/.claude/projects`).
+pub fn resolve_claude_dir(dir_opt: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if dir_opt is .Some(d) && !d.trim().is_empty() {
+        return .Some(d.trim().clone())
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some("${home}/.claude/projects")
+    }
+    .None
+}
+
+/// Walks local Claude `.jsonl` session files without touching any OAuth or credential files.
+pub fn collect_claude_jsonl(dir_opt: Option<str>, ts_ns: u64) -> HarnessUsageReport needs { std.sys.Fs, std.sys.Env } {
+    let .Some(root) = resolve_claude_dir(dir_opt) else {
+        return empty_harness_report(.ClaudeJsonl, ts_ns, false, .Some("HOME unset and no --claude-dir"))
+    }
+    let exists = std.sys.Fs.exists(root) catch { _ => false }
+    if !exists {
+        return empty_harness_report(.ClaudeJsonl, ts_ns, false, .Some("claude dir not found: ${root}"))
+    }
+    let entries = std.fs_ops.walk_dir(root) catch {
+        _ => return empty_harness_report(.ClaudeJsonl, ts_ns, false, .Some("failed walking ${root}"))
+    }
+
+    let agg = empty_harness_report(.ClaudeJsonl, ts_ns, true, .None)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_dir || !e.path.ends_with(".jsonl") {
+            continue
+        }
+        let text = std.sys.Fs.read_text(e.path) catch { _ => continue }
+        let file_rpt = parse_claude_jsonl_text(text, ts_ns)
+        if file_rpt.sessions > 0u64 {
+            agg.sessions += 1u64
+            agg.input_tokens += file_rpt.input_tokens
+            agg.output_tokens += file_rpt.output_tokens
+            agg.reasoning_tokens += file_rpt.reasoning_tokens
+            agg.cache_read_tokens += file_rpt.cache_read_tokens
+            agg.cache_write_tokens += file_rpt.cache_write_tokens
+            agg.total_tokens += file_rpt.total_tokens
+        }
+    }
+    agg
+}
+
+/// Polls all opted-in harness collectors if `poll_interval_ms` has elapsed.
+pub fn HarnessTracker.poll_if_due(
+    mut tracker: HarnessTracker,
+    cfg: HarnessConfig,
+    now_ns: u64,
+) -> Option<HarnessEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !tracker.is_due(cfg, now_ns) {
+        return .None
+    }
+    tracker.last_poll_ns = .Some(now_ns)
+    let raw_reports = Vec.new<HarnessUsageReport>()
+    if cfg.agy_enabled {
+        raw_reports.push(collect_agy_usage(now_ns))
+    }
+    if cfg.opencode_enabled {
+        raw_reports.push(collect_opencode_stats(cfg.opencode_days, now_ns))
+    }
+    if cfg.claude_jsonl_enabled {
+        raw_reports.push(collect_claude_jsonl(cfg.claude_jsonl_dir.clone(), now_ns))
+    }
+    let reports = tracker.record_reports(raw_reports)
+    .Some(HarnessEvent {
+        event_type: "harness_usage",
+        ts_ns: now_ns,
+        reports: reports,
+    })
+}
+
+/// Formats a `HarnessEvent` as a concise single-line human summary.
+pub fn format_compact_harness_event(ev: HarnessEvent) -> str {
+    let out = "harness_usage"
+    for i in 0..ev.reports.len() {
+        let r = ev.reports[i]
+        let tag = match r.harness {
+            .Agy => "agy",
+            .Opencode => "opencode",
+            .ClaudeJsonl => "claude",
+        }
+        if !r.ok {
+            out = "${out} ${tag}=err"
+        } else if r.harness == .Agy {
+            out = "${out} ${tag}(buckets=${r.buckets.len()})"
+        } else {
+            out = "${out} ${tag}(tok=${r.total_tokens},burn=${r.token_burn_per_min}/m,cost=$${r.cost_usd})"
+        }
+    }
+    out
+}
