@@ -244,3 +244,46 @@ pub struct HarnessEvent {
     pub ts_ns: u64,
     pub reports: Vec<HarnessUsageReport>,
 }
+
+/// Typed error returned by the pluggable `MetricRegistry`.
+@derive(Eq, Show)
+pub enum MetricError {
+    InvalidName { reason: str },
+    InvalidLabel { reason: str },
+    SeriesLimit { limit: u64 },
+}
+
+/// Single `key=value` label attached to a metric series.
+@derive(Eq, Show)
+pub struct MetricLabel {
+    pub key: str,
+    pub value: str,
+}
+
+/// Registry retention and cardinality configuration.
+@derive(Eq, Show)
+pub struct RegistryConfig {
+    pub retention_secs: u64,
+    pub sample_interval_ms: u64,
+    pub max_series: u64,
+}
+
+/// Default registry config (3600s retention at 1 Hz, 10k series cap).
+pub fn RegistryConfig.defaults() -> RegistryConfig {
+    RegistryConfig { retention_secs: 3600u64, sample_interval_ms: 1000u64, max_series: 10000u64 }
+}
+
+/// One timestamped sample stored in a per-series ring.
+@derive(Eq, Show)
+pub struct SeriesPoint {
+    pub ts_ns: u64,
+    pub value: f64,
+}
+
+/// Discovered schema for one metric name: label keys seen and number of series.
+@derive(Eq, Show)
+pub struct MetricSchema {
+    pub name: str,
+    pub label_keys: Vec<str>,
+    pub series_count: u64,
+}

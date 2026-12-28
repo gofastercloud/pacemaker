@@ -1,0 +1,84 @@
+/// Bounded per-series ring buffer for the pluggable `MetricRegistry`.
+namespace pacemaker
+
+/// Fixed-capacity circular buffer of `SeriesPoint`s (O(1) push, no unbounded growth).
+@derive(Eq, Show)
+pub struct SeriesRing {
+    pub capacity: u64,
+    pub items: Vec<SeriesPoint>,
+    pub write_idx: u64,
+    pub total_pushed: u64,
+}
+
+/// Computes ring capacity from retention and sample interval (min 1, 0 inputs use defaults).
+pub fn ring_capacity_for(retention_secs: u64, sample_interval_ms: u64) -> u64 {
+    let ret = if retention_secs == 0u64 { 3600u64 } else { retention_secs }
+    let iv = if sample_interval_ms == 0u64 { 1000u64 } else { sample_interval_ms }
+    let cap = (ret * 1000u64) / iv
+    if cap == 0u64 { 1u64 } else { cap }
+}
+
+/// Creates an empty ring with `capacity` slots (min 1); storage grows lazily.
+pub fn SeriesRing.new(capacity: u64) -> SeriesRing {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    SeriesRing {
+        capacity: cap,
+        items: Vec.with_capacity<SeriesPoint>(if cap > 64u64 { 64u64 } else { cap }),
+        write_idx: 0u64,
+        total_pushed: 0u64,
+    }
+}
+
+/// Appends a point, overwriting the oldest once full.
+pub fn SeriesRing.push(mut ring: SeriesRing, ts_ns: u64, value: f64) {
+    let p = SeriesPoint { ts_ns: ts_ns, value: value }
+    if ring.items.len() < ring.capacity {
+        ring.items.push(p)
+        ring.write_idx = ring.items.len() % ring.capacity
+    } else {
+        ring.items[ring.write_idx] = p
+        ring.write_idx = (ring.write_idx + 1u64) % ring.capacity
+    }
+    ring.total_pushed += 1u64
+}
+
+/// Number of retained points.
+pub fn SeriesRing.len(ring: SeriesRing) -> u64 {
+    ring.items.len()
+}
+
+/// Newest point, or `.None` when empty.
+pub fn SeriesRing.latest(ring: SeriesRing) -> Option<SeriesPoint> {
+    let n = ring.items.len()
+    if n == 0u64 {
+        return .None
+    }
+    let idx = if n < ring.capacity { n - 1u64 } else if ring.write_idx == 0u64 { ring.capacity - 1u64 } else { ring.write_idx - 1u64 }
+    .Some(ring.items[idx].clone())
+}
+
+/// Oldest retained point, or `.None` when empty.
+pub fn SeriesRing.oldest(ring: SeriesRing) -> Option<SeriesPoint> {
+    let n = ring.items.len()
+    if n == 0u64 {
+        return .None
+    }
+    let idx = if n < ring.capacity { 0u64 } else { ring.write_idx }
+    .Some(ring.items[idx].clone())
+}
+
+/// Up to `max_n` most recent points, chronological (oldest -> newest).
+pub fn SeriesRing.recent(ring: SeriesRing, max_n: u64) -> Vec<SeriesPoint> {
+    let total = ring.items.len()
+    if total == 0u64 || max_n == 0u64 {
+        return []
+    }
+    let take = if max_n < total { max_n } else { total }
+    let out = Vec.with_capacity<SeriesPoint>(take)
+    let oldest_idx = if total < ring.capacity { 0u64 } else { ring.write_idx }
+    let start = total - take
+    for i in 0..take {
+        out.push(ring.items[(oldest_idx + start + i) % total].clone())
+    }
+    out
+}

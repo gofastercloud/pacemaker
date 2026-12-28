@@ -1,0 +1,90 @@
+/// Deterministic tests for `MetricRegistry` (no wall-clock sleeps).
+namespace pacemaker
+
+fn lbl(k: str, v: str) -> MetricLabel {
+    MetricLabel { key: k.clone(), value: v.clone() }
+}
+
+test "metric name validation is strict" {
+    assert(validate_metric_name("cpu:load_1"))
+    assert(validate_metric_name("_x"))
+    assert(!validate_metric_name(""))
+    assert(!validate_metric_name("1abc"))
+    assert(!validate_metric_name("a b"))
+    assert(!validate_metric_name("a{b}"))
+    assert(!validate_metric_name("a,b"))
+    assert(!validate_metric_name("a=b"))
+    assert(!validate_metric_name("a\"b"))
+    assert(!validate_metric_name("a\tb"))
+    assert(!validate_metric_name("m{a=\"b\"}"))
+}
+
+test "label value escaping prevents series key collisions" {
+    let reg = MetricRegistry.with_defaults()
+    // name containing braces is rejected outright
+    let bad = rec_ok(mut reg, "m{a=\"b\"}", [], 1u64, 1.0)
+    assert(bad == false)
+    assert(reg.series_count() == 0u64)
+
+    let k1 = format_series_key("m", [lbl("a", "b")])
+    assert(k1 == "m{a=\"b\"}")
+    // value that tries to inject a second label
+    let k2 = format_series_key("m", [lbl("a", "b\",c=\"d")])
+    let k3 = format_series_key("m", [lbl("a", "b"), lbl("c", "d")])
+    assert(k2 != k3)
+    assert(k2 != k1)
+    // backslash/quote ambiguity
+    assert(format_series_key("m", [lbl("a", "x\\")]) != format_series_key("m", [lbl("a", "x\"")]))
+    assert(escape_label_value("a\nb") == "a\\nb")
+
+    reg.record("m", [lbl("a", "b")], 1u64, 1.0) catch { _ => assert(false) }
+    reg.record("m", [lbl("a", "b\",c=\"d")], 2u64, 2.0) catch { _ => assert(false) }
+    reg.record("m", [lbl("a", "b"), lbl("c", "d")], 3u64, 3.0) catch { _ => assert(false) }
+    reg.record("m", [], 4u64, 4.0) catch { _ => assert(false) }
+    assert(reg.series_count() == 4u64)
+}
+
+test "label order is canonical; invalid labels rejected" {
+    let reg = MetricRegistry.with_defaults()
+    reg.record("m", [lbl("b", "1"), lbl("a", "2")], 1u64, 1.0) catch { _ => assert(false) }
+    reg.record("m", [lbl("a", "2"), lbl("b", "1")], 2u64, 2.0) catch { _ => assert(false) }
+    assert(reg.series_count() == 1u64)
+    let r1 = rec_ok(mut reg, "m", [lbl("a b", "1")], 3u64, 1.0)
+    assert(r1 == false)
+    let r2 = rec_ok(mut reg, "m", [lbl("a", "1"), lbl("a", "2")], 3u64, 1.0)
+    assert(r2 == false)
+    assert(reg.series_count() == 1u64)
+}
+
+test "discovery runs only for new series keys" {
+    let reg = MetricRegistry.with_defaults()
+    for i in 0..50u64 {
+        reg.record("cpu", [lbl("core", "0")], i, 1.0) catch { _ => assert(false) }
+    }
+    assert(reg.schema.discoveries == 1u64)
+    reg.record("cpu", [lbl("core", "1")], 60u64, 1.0) catch { _ => assert(false) }
+    assert(reg.schema.discoveries == 2u64)
+    let .Some(sc) = reg.schema_of("cpu") else { assert(false) }
+    assert(sc.series_count == 2u64)
+    assert(sc.label_keys.len() == 1u64 && sc.label_keys[0] == "core")
+}
+
+test "ring is bounded by retention and series cap enforced" {
+    let cfg = RegistryConfig { retention_secs: 3u64, sample_interval_ms: 1000u64, max_series: 2u64 }
+    let reg = MetricRegistry.new(cfg)
+    for i in 0..10u64 {
+        reg.record("x", [], i, i.to_f64()) catch { _ => assert(false) }
+    }
+    let pts = reg.recent("x", [], 100u64)
+    assert(pts.len() == 3u64 && pts[0].ts_ns == 7u64 && pts[2].ts_ns == 9u64)
+    assert(ring_capacity_for(0u64, 0u64) == 3600u64)
+    reg.record("y", [], 1u64, 1.0) catch { _ => assert(false) }
+    let over = rec_ok(mut reg, "z", [], 1u64, 1.0)
+    assert(over == false)
+    assert(reg.series_count() == 2u64)
+}
+
+fn rec_ok(mut reg: MetricRegistry, name: str, labels: [MetricLabel], ts_ns: u64, value: f64) -> bool {
+    reg.record(name, labels, ts_ns, value) catch { _ => return false }
+    true
+}

@@ -1,0 +1,82 @@
+/// Pluggable `MetricRegistry`: dynamic per-series bounded rings with schema discovery.
+namespace pacemaker
+
+/// Registry of named, labelled series. `series_index` maps canonical key -> slot in `rings`.
+pub struct MetricRegistry {
+    pub cfg: RegistryConfig,
+    pub ring_cap: u64,
+    pub series_index: Map<str, u64>,
+    pub keys: Vec<str>,
+    pub rings: Vec<SeriesRing>,
+    pub schema: SchemaTable,
+}
+
+/// Creates a registry from `cfg`.
+pub fn MetricRegistry.new(move cfg: RegistryConfig) -> MetricRegistry {
+    MetricRegistry {
+        ring_cap: ring_capacity_for(cfg.retention_secs, cfg.sample_interval_ms),
+        cfg: cfg,
+        series_index: Map.new<str, u64>(),
+        keys: [],
+        rings: [],
+        schema: SchemaTable.new(),
+    }
+}
+
+/// Creates a registry with default config (3600s retention).
+pub fn MetricRegistry.with_defaults() -> MetricRegistry {
+    MetricRegistry.new(RegistryConfig.defaults())
+}
+
+/// Number of distinct series.
+pub fn MetricRegistry.series_count(reg: MetricRegistry) -> u64 {
+    reg.keys.len()
+}
+
+/// Records one sample. Existing series take an O(1) map-lookup fast path; only a NEW key
+/// is inserted and passed to `record_series_discovery`.
+pub fn MetricRegistry.record(mut reg: MetricRegistry, name: str, labels: [MetricLabel], ts_ns: u64, value: f64) fails { MetricError } {
+    let sorted = validate_series(name, labels)?
+    let key = format_series_key(name, sorted)
+    match reg.series_index.lookup(key.clone()) {
+        .Some(slot) => {
+            reg.rings[slot].push(ts_ns, value)
+        }
+        .None => {
+            if reg.keys.len() >= reg.cfg.max_series {
+                fail .SeriesLimit { limit: reg.cfg.max_series }
+            }
+            let slot = reg.keys.len()
+            let ring = SeriesRing.new(reg.ring_cap)
+            ring.push(ts_ns, value)
+            reg.rings.push(ring)
+            reg.keys.push(key.clone())
+            reg.series_index.insert(key, slot)
+            record_series_discovery(mut reg.schema, name, sorted)
+        }
+    }
+}
+
+/// Looks up the ring slot for a series; `.None` if unknown or invalid.
+pub fn MetricRegistry.slot_of(reg: MetricRegistry, name: str, labels: [MetricLabel]) -> Option<u64> {
+    let sorted = validate_series(name, labels) catch { _ => return .None }
+    reg.series_index.lookup(format_series_key(name, sorted))
+}
+
+/// Most recent `max_n` points of a series, chronological.
+pub fn MetricRegistry.recent(reg: MetricRegistry, name: str, labels: [MetricLabel], max_n: u64) -> Vec<SeriesPoint> {
+    match reg.slot_of(name, labels) {
+        .Some(slot) => reg.rings[slot].recent(max_n)
+        .None => []
+    }
+}
+
+/// Discovered schema for a metric name.
+pub fn MetricRegistry.schema_of(reg: MetricRegistry, name: str) -> Option<MetricSchema> {
+    reg.schema.metrics.lookup(name)
+}
+
+/// All discovered metric names.
+pub fn MetricRegistry.metric_names(reg: MetricRegistry) -> Vec<str> {
+    reg.schema.metrics.keys()
+}
