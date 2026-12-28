@@ -1,6 +1,7 @@
 /pacemaker
 /.blood/
 /.blood-db/
+/.jugular/
 /target/
 *.db
 *.db-wal
