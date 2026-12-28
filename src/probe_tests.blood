@@ -117,3 +117,70 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let _ = std.sys.Fs.remove(file_path) catch { _ => () }
     }
 }
+
+test "run_cmd_stdout_bounded enforces single end-to-end deadline when child closes stdout early then sleeps" {
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        let res = try {
+            run_cmd_stdout_bounded("sh", ["-c", "echo early; exec >&-; sleep 5"], 50u64, 1024u64)?
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert(res is .Err(.ProbeFailed { .. }))
+        assert(elapsed_ns < 2000000000u64)
+    }
+}
+
+test "run_cmd_stdout_bounded enforces finite timeout and bounded output cap" {
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        let slow = try {
+            run_cmd_stdout_bounded("sh", ["-c", "sleep 5"], 50u64, 1024u64)?
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert(slow is .Err(.ProbeFailed { .. }))
+        assert(elapsed_ns < 2000000000u64)
+
+        let over_cap = try {
+            run_cmd_stdout_bounded("sh", ["-c", "printf '0123456789abcdef'"], 2000u64, 8u64)?
+        }
+        assert(over_cap is .Err(.ProbeFailed { .. }))
+
+        let exact_cap = try {
+            run_cmd_stdout_bounded("sh", ["-c", "printf '0123456789abcdef'"], 2000u64, 16u64)?
+        }
+        assert(exact_cap is .Ok(out) && out == "0123456789abcdef")
+    }
+}
+
+test "read_text_bounded caps file reads and reports missing files" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-bounded-${pid}.txt"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        std.sys.Fs.write(path, std.bytes.of_str("0123456789abcdef")) catch { _ => assert(false) }
+
+        let capped = try { read_text_bounded(path, 8u64)? }
+        assert(capped is .Ok(txt) && txt == "01234567")
+
+        let zero = try { read_text_bounded(path, 0u64)? }
+        assert(zero is .Ok(z) && z == "")
+
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+
+        let missing = try { read_text_bounded(path, 64u64)? }
+        assert(missing is .Err(.ProbeFailed { .. }))
+    }
+}
+
+test "probe_static_host_facts and SystemProbe return valid host facts" {
+    provide { std.sys.Host, SystemProbe } {
+        let facts = probe_static_host_facts()
+        if std.os.target() != .Linux {
+            assert(facts.cpu_cores >= 1u64)
+            assert(facts.mem_bytes > 0u64)
+        }
+        let cfg = PacemakerConfig.defaults()
+        let snap = try { ProbeBackend.collect(cfg, 12345u64)? }
+        assert(snap is .Ok(s) && s.cpu_cores >= 1u64 && s.ts_ns == 12345u64)
+    }
+}

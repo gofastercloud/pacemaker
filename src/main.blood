@@ -2,24 +2,30 @@
 namespace pacemaker
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, SystemProbe, SystemEventSink } {
+    let parsed = provide { std.sys.Host } {
         let raw_args = std.os.args()
-        let parsed = parse_cli_args(raw_args.view_of()) catch {
+        parse_cli_args(raw_args.view_of()) catch {
             e => {
                 std.sys.Stdio.eprintln("pacemaker error: ${e}")
                 return 2u8
             }
         }
-        match parsed.mode {
-            .Help => {
+    }
+    match parsed.mode {
+        .Help => {
+            provide { std.sys.Host } {
                 let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(usage_text()).view_of())? }
-                return 0u8
             }
-            .Version => {
+            return 0u8
+        }
+        .Version => {
+            provide { std.sys.Host } {
                 let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("pacemaker 0.1.0\n").view_of())? }
-                return 0u8
             }
-            .Once => {
+            return 0u8
+        }
+        .Once => {
+            provide { std.sys.Host, SystemProbe, SystemEventSink } {
                 let engine = PacemakerEngine.new(parsed.cfg)
                 let _ = engine.step(std.sys.Clock.now()) catch {
                     e => {
@@ -27,9 +33,11 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
-                return 0u8
             }
-            .Watch => {
+            return 0u8
+        }
+        .Watch => {
+            provide { std.sys.Host, SystemProbe, SystemEventSink } {
                 let engine = PacemakerEngine.new(parsed.cfg)
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
                 while true {
@@ -39,8 +47,8 @@ pub fn main() -> u8 {
                     }
                     std.sys.Clock.sleep(dur)
                 }
-                return 0u8
             }
+            return 0u8
         }
     }
 }
