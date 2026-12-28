@@ -2,9 +2,18 @@
 namespace pacemaker
 
 pub fn main() -> u8 {
+    let fcfg = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [] }
     let parsed = provide { std.sys.Host } {
         let raw_args = std.os.args()
-        parse_cli_args(raw_args.view_of()) catch {
+        if find_config_path(raw_args.view_of()) is .Some(path) {
+            fcfg = load_file_config(path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("pacemaker config error: ${e}")
+                    return 2u8
+                }
+            }
+        }
+        parse_cli_args_with(raw_args.view_of(), fcfg.cfg.clone()) catch {
             e => {
                 std.sys.Stdio.eprintln("pacemaker error: ${e}")
                 return 2u8
@@ -39,6 +48,7 @@ pub fn main() -> u8 {
         .Watch => {
             provide { std.sys.Host, SystemProbe, SystemEventSink } {
                 let engine = PacemakerEngine.new(parsed.cfg)
+                engine.metrics_bind = fcfg.metrics_bind.clone()
                 let api = api_setup() catch {
                     e => {
                         std.sys.Stdio.eprintln("pacemaker api error: ${e}")
@@ -46,6 +56,11 @@ pub fn main() -> u8 {
                     }
                 }
                 let state = ApiState.new(MetricRegistry.with_defaults())
+                let rr = try { restore_runtime(mut state, fcfg, parsed.cfg.state_dir.clone())? }
+                if rr is .Err(e) {
+                    std.sys.Stdio.eprintln("pacemaker runtime state error: ${e}")
+                }
+                let saved = runtime_encode(state, fcfg)
                 let my_uid = current_uid()
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
                 let slice = std.time.millis(100i64)
@@ -53,6 +68,7 @@ pub fn main() -> u8 {
                     let res = try { engine.step(std.sys.Clock.now())? }
                     if res is .Ok(step) {
                         record_snapshot(mut state, step.snapshot)
+                        saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                     } else if res is .Err(e) {
                         std.sys.Stdio.eprintln("pacemaker step error: ${e}")
                     }
@@ -61,6 +77,7 @@ pub fn main() -> u8 {
                         let waited = 0u64
                         while waited < parsed.cfg.interval_ms {
                             api.pump(mut state, my_uid)
+                            saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                             std.sys.Clock.sleep(slice)
                             waited += 100u64
                         }
@@ -97,4 +114,28 @@ fn record_snapshot(mut st: ApiState, s: SystemSnapshot) {
     let _ = try { st.registry.record("host_cpu_busy_pct", [], t, s.cpu_busy_pct)? }
     let _ = try { st.registry.record("host_mem_free_pct", [], t, s.mem_free_pct)? }
     let _ = try { st.registry.record("host_swap_used_pct", [], t, s.swap_used_pct)? }
+}
+
+/// Loads persisted runtime alarms/subscriptions, then layers declarative ones from the config file.
+fn restore_runtime(mut st: ApiState, fc: FileConfig, dir: Option<str>) needs { std.sys.Fs } fails { PacemakerError } {
+    apply_declarative(mut st, fc)
+    if dir is .Some(d) {
+        runtime_load(mut st, d)?
+    }
+}
+
+/// Saves runtime alarms/subscriptions when they changed since `prev`; returns the latest saved text.
+fn persist_runtime(st: ApiState, fc: FileConfig, dir: Option<str>, prev: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let cur = runtime_encode(st, fc)
+    if cur != prev && dir is .Some(d) {
+        let r = try { runtime_save(d, cur)? }
+        if r is .Ok(_) {
+            return cur
+        }
+        if r is .Err(e) {
+            std.sys.Stdio.eprintln("pacemaker runtime state save failed: ${e}")
+        }
+        return prev.clone()
+    }
+    cur
 }

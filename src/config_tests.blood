@@ -1,0 +1,93 @@
+/// Deterministic `pacemaker.toml` and runtime-persistence tests (no sleeps).
+namespace pacemaker
+
+fn sample_toml() -> str {
+    "# demo\ninterval_ms = 2000\nretention = 500 # samples\nlearn = \"2h\"\nstate_dir = \"/tmp/x\"\nprometheus_bind = \"127.0.0.1:9109\"\nwatch_dirs = [\"/var/log:512\"]\nwatch_procs = [\"nginx\", \"postgres\"]\nharness = [\"agy\", \"claude\"]\nclaude_dir = \"/tmp/c\"\nz_threshold = 4.5\n\n[[alarm]]\nname = \"host_load_1m\"\nop = \"gt\"\nthreshold = 8.5\nlabels = [\"host=a\"]\n\n[[subscription]]\nname = \"host_cpu_busy_pct\"\n"
+}
+
+test "parses full pacemaker.toml" {
+    let fc = parse_file_config(sample_toml())?
+    assert(fc.cfg.interval_ms == 2000u64 && fc.cfg.history_capacity == 500u64)
+    assert(fc.cfg.learn_secs == 7200u64 && fc.cfg.z_threshold == 4.5)
+    assert(fc.cfg.state_dir is .Some("/tmp/x") && fc.metrics_bind is .Some("127.0.0.1:9109"))
+    assert(fc.cfg.dir_budgets.len() == 1u64 && fc.cfg.dir_budgets[0].max_mib == 512u64)
+    assert(fc.cfg.proc_prefixes.len() == 2u64 && fc.cfg.proc_prefixes[1] == "postgres")
+    assert(fc.cfg.harness.agy_enabled && fc.cfg.harness.claude_jsonl_enabled && !fc.cfg.harness.opencode_enabled)
+    assert(fc.alarms.len() == 1u64 && fc.alarms[0].gt && fc.alarms[0].threshold == 8.5)
+    assert(fc.alarms[0].labels[0].key == "host" && fc.subs.len() == 1u64)
+}
+
+test "rejects bad config" {
+    assert((try { parse_file_config("bogus = 1")? }) is .Err(_))
+    assert((try { parse_file_config("interval_ms = 5")? }) is .Err(_))
+    assert((try { parse_file_config("harness = [\"nope\"]")? }) is .Err(_))
+    assert((try { parse_file_config("[[alarm]]\nname = \"a\"\nop = \"eq\"\nthreshold = 1")? }) is .Err(_))
+    assert((try { parse_file_config("[[alarm]]\nname = \"a b\"\nop = \"gt\"\nthreshold = 1")? }) is .Err(_))
+    assert((try { parse_file_config("[[subscription]]\nname = \"a\"\nzzz = 1")? }) is .Err(_))
+    assert((try { parse_file_config("[other]")? }) is .Err(_))
+    assert((try { parse_file_config("learn = \"zz\"")? }) is .Err(_))
+}
+
+test "empty config yields defaults and CLI flags override file" {
+    let fc = parse_file_config("")?
+    assert(fc.cfg == PacemakerConfig.defaults())
+    let f2 = parse_file_config(sample_toml())?
+    let a = parse_cli_args_with(["--watch", "--interval-ms", "300", "--config", "x.toml"], f2.cfg)?
+    assert(a.cfg.interval_ms == 300u64 && a.cfg.history_capacity == 500u64)
+    assert(find_config_path(["--watch", "--config", "x.toml"]) is .Some("x.toml"))
+    assert(find_config_path(["--config"]) is .None)
+}
+
+test "declarative apply is idempotent; runtime entries round-trip and exclude declared" {
+    let fc = parse_file_config(sample_toml())?
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    apply_declarative(mut st, fc)
+    apply_declarative(mut st, fc)
+    assert(st.alarms.len() == 1u64 && st.subs.len() == 1u64)
+    let r = handle_request(mut st, "POST", "/v1/alarms", "name=host_load_5m&op=lt&threshold=0.5&l.k=v")
+    assert(r.status == 201u16)
+    let _ = handle_request(mut st, "POST", "/v1/subscriptions", "name=host_load_15m")
+    let text = runtime_encode(st, fc)
+    assert(!text.contains("host_load_1m") && text.contains("host_load_5m") && text.contains("host_load_15m"))
+    let st2 = ApiState.new(MetricRegistry.with_defaults())
+    runtime_decode_into(mut st2, text)?
+    apply_declarative(mut st2, fc)
+    assert(st2.alarms.len() == 2u64 && st2.subs.len() == 2u64)
+    assert(runtime_encode(st2, fc) == text)
+    assert((try { runtime_decode_into(mut st2, "junk")? }) is .Err(_))
+    let st4 = ApiState.new(MetricRegistry.with_defaults())
+    let h = "pacemaker-runtime-v1\n"
+    let bads = ["${h}S\thost_load_1m\t\nS\n", "${h}S\thost_load_1m\t\nA\thost_load_1m\tgt\n", "${h}S\thost_load_1m\t\nX\ty\tz\n", "${h}S\thost_load_1m\t\nS\tbad name!\t\n", "${h}S\thost_load_1m\t\nA\thost_load_1m\tzz\t1\t\n"]
+    for i in 0..bads.len() {
+        assert((try { runtime_decode_into(mut st4, bads[i])? }) is .Err(_))
+    }
+    assert(st4.subs.is_empty() && st4.alarms.is_empty())
+    let st5 = ApiState.new(MetricRegistry.with_defaults())
+    st5.subs.push(Subscription { id: 0u64, name: "host_load_1m", labels: [MetricLabel { key: "a=b;c", value: "x%y=z\tq" }], last_ts: 0u64 })
+    let t5 = runtime_encode(st5, fc)
+    let st6 = ApiState.new(MetricRegistry.with_defaults())
+    runtime_decode_into(mut st6, t5)?
+    assert(st6.subs.len() == 1u64 && st6.subs[0u64].labels[0u64].key == "a=b;c" && st6.subs[0u64].labels[0u64].value == "x%y=z\tq")
+}
+
+test "runtime state persists atomically in 0700 dir across restart" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/pacemaker-rt-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+        let fc = parse_file_config("")?
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let _ = handle_request(mut st, "POST", "/v1/alarms", "name=host_load_1m&op=gt&threshold=3")
+        runtime_save(dir, runtime_encode(st, fc))?
+        let files = std.sys.Fs.list(dir) catch { _ => Vec.new<std.sys.DirEntry>() }
+        assert(files.len() == 1u64)
+        let stat = std.sys.Fs.stat(dir) catch { _ => { assert(false); return } }
+        assert(stat.mode & 511u16 == 448u16)
+        let st2 = ApiState.new(MetricRegistry.with_defaults())
+        runtime_load(mut st2, dir)?
+        assert(st2.alarms.len() == 1u64 && st2.alarms[0].threshold == 3.0)
+        let st3 = ApiState.new(MetricRegistry.with_defaults())
+        runtime_load(mut st3, "/tmp/pacemaker-rt-missing-${std.sys.Process.pid()}")?
+        assert(st3.alarms.is_empty())
+        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+    }
+}

@@ -22,6 +22,7 @@ pub struct PacemakerEngine {
     pub learning: LearningState,
     pub learning_loaded: bool,
     pub learning_persisted: u64,
+    pub metrics_bind: Option<str>,
 }
 
 /// Creates a new `PacemakerEngine` for `cfg`.
@@ -37,6 +38,7 @@ pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
         learning: LearningState.new(cfg.learn_secs, cfg.warmup_samples, cfg.learn_mute_backstops),
         learning_loaded: false,
         learning_persisted: 0u64,
+        metrics_bind: .None,
     }
 }
 
@@ -79,6 +81,9 @@ pub fn PacemakerEngine.init_metrics(
         return
     }
     let srv_opt = MetricsServer.from_env()?
+    if srv_opt is .None && engine.metrics_bind is .Some(addr) {
+        srv_opt = .Some(MetricsServer.bind(addr)?)
+    }
     engine.metrics_server = srv_opt
     engine.metrics_init = true
 }
@@ -239,6 +244,7 @@ priv fn is_value_flag(a: str) -> bool {
         || a == "--opencode-days"
         || a == "--learn"
         || a == "--state-dir"
+        || a == "--config"
 }
 
 priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { PacemakerError } {
@@ -255,14 +261,20 @@ priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { 
         "--notify-uds" => cfg.notify_uds = .Some(val.clone()),
         "--learn" => cfg.learn_secs = parse_duration_secs(val)?,
         "--state-dir" => cfg.state_dir = .Some(val.clone()),
+        "--config" => (),
         _ => apply_harness_flag(flag, val, mut cfg.harness)?,
     }
 }
 
 /// Parses `pacemaker` CLI arguments into `CliArgs`.
 pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
+    parse_cli_args_with(args, PacemakerConfig.defaults())?
+}
+
+/// Parses CLI arguments over `base` (e.g. a loaded `pacemaker.toml`); flags override the file.
+pub fn parse_cli_args_with(args: [str], base: PacemakerConfig) -> CliArgs fails { PacemakerError } {
     let mode = CliMode.Once
-    let cfg = PacemakerConfig.defaults()
+    let cfg = base.clone()
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -290,5 +302,5 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
 
 /// Returns concise CLI usage text.
 pub fn usage_text() -> str {
-    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n                    [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH]\n  pacemaker --version | --help\n"
+    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n                    [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH] [--config pacemaker.toml]\n  pacemaker --version | --help\n"
 }
