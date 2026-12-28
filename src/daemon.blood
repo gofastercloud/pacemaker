@@ -19,6 +19,9 @@ pub struct PacemakerEngine {
     pub metrics_init: bool,
     pub metrics_server: Option<MetricsServer>,
     pub metrics_exporter: MetricsExporter,
+    pub learning: LearningState,
+    pub learning_loaded: bool,
+    pub learning_persisted: u64,
 }
 
 /// Creates a new `PacemakerEngine` for `cfg`.
@@ -31,6 +34,39 @@ pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
         metrics_init: false,
         metrics_server: .None,
         metrics_exporter: MetricsExporter.new(METRICS_DEFAULT_MAX_PROCS),
+        learning: LearningState.new(cfg.learn_secs, cfg.warmup_samples, cfg.learn_mute_backstops),
+        learning_loaded: false,
+        learning_persisted: 0u64,
+    }
+}
+
+/// Restores persisted learning baselines (once) and seeds the detector from them.
+pub fn PacemakerEngine.init_learning(mut engine: PacemakerEngine) needs { std.sys.Fs } fails { PacemakerError } {
+    if engine.learning_loaded {
+        return
+    }
+    if engine.cfg.state_dir is .Some(dir) {
+        engine.learning.load(dir)?
+    }
+    if engine.learning.enabled && engine.learning.samples > 0u64 {
+        engine.learning.seed_detector(mut engine.detector)
+    }
+    engine.learning_loaded = true
+}
+
+/// Current Learning Mode status (`learning_ready`, `samples`, `remaining_s`).
+pub fn PacemakerEngine.learning_status(engine: PacemakerEngine, now_ns: u64) -> LearningStatus {
+    engine.learning.status(now_ns)
+}
+
+priv fn PacemakerEngine.persist_learning(mut engine: PacemakerEngine, matured: bool) needs { std.sys.Fs } {
+    if engine.cfg.state_dir is .Some(dir) {
+        if matured || engine.learning.samples >= engine.learning_persisted + LEARN_PERSIST_EVERY {
+            let r = try { engine.learning.save(dir)? }
+            if r is .Ok(_) {
+                engine.learning_persisted = engine.learning.samples
+            }
+        }
     }
 }
 
@@ -67,6 +103,7 @@ pub fn PacemakerEngine.step(
     if !engine.metrics_init {
         engine.init_metrics()?
     }
+    engine.init_learning()?
     let snap = ProbeBackend.collect(engine.cfg, now_ns)?
     engine.ring.push(snap.clone())
     let _ = engine.metrics_exporter.update(snap.clone())
@@ -78,7 +115,17 @@ pub fn PacemakerEngine.step(
         }
         .None => ()
     }
-    let anomalies = engine.detector.evaluate(engine.cfg, engine.ring, snap.clone())
+    let was_learning = engine.learning.learning_active()
+    let anomalies = engine.detector.evaluate_gated(
+        engine.cfg, engine.ring, snap.clone(), was_learning, engine.learning.mute_backstops,
+    )
+    let matured = engine.learning.observe(snap.clone())
+    if matured {
+        engine.learning.seed_detector(mut engine.detector)
+    }
+    if was_learning {
+        engine.persist_learning(matured)
+    }
     let harness_ev = engine.harness_tracker.poll_if_due(engine.cfg.harness, now_ns)
 
     if !engine.cfg.anomalies_only {
@@ -190,6 +237,8 @@ priv fn is_value_flag(a: str) -> bool {
         || a == "--claude-dir"
         || a == "--harness-interval-ms"
         || a == "--opencode-days"
+        || a == "--learn"
+        || a == "--state-dir"
 }
 
 priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { PacemakerError } {
@@ -204,6 +253,8 @@ priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { 
         "--watch-dir" => cfg.dir_budgets.push(parse_dir_budget(val)?),
         "--watch-proc" => cfg.proc_prefixes.push(val.clone()),
         "--notify-uds" => cfg.notify_uds = .Some(val.clone()),
+        "--learn" => cfg.learn_secs = parse_duration_secs(val)?,
+        "--state-dir" => cfg.state_dir = .Some(val.clone()),
         _ => apply_harness_flag(flag, val, mut cfg.harness)?,
     }
 }
@@ -223,6 +274,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
             "--json" => cfg.format = .Json,
             "--ndjson" => cfg.format = .Ndjson,
             "--anomalies-only" => cfg.anomalies_only = true,
+            "--learn-mute-backstops" => cfg.learn_mute_backstops = true,
             _ => {
                 if !is_value_flag(a) || (i + 1u64) >= args.len() {
                     fail .InvalidConfig { reason: "unknown flag '${a}'" }
@@ -238,5 +290,5 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
 
 /// Returns concise CLI usage text.
 pub fn usage_text() -> str {
-    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n  pacemaker --version | --help\n"
+    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n                    [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH]\n  pacemaker --version | --help\n"
 }

@@ -1,0 +1,170 @@
+/// Deterministic Learning Mode tests: time is injected via `ts_ns`, no sleeps.
+namespace pacemaker
+
+const SEC: u64 = 1_000_000_000u64
+
+fn lsnap(ts_s: u64, mem_free: f64, cpu: f64) -> SystemSnapshot {
+    SystemSnapshot {
+        ts_ns: ts_s * SEC, os_name: "test", cpu_cores: 4u64, load_1m: 1.0, load_5m: 1.0, load_15m: 1.0,
+        cpu_busy_pct: cpu, mem_total_mib: 1000u64, mem_avail_mib: 500u64, mem_free_pct: mem_free,
+        swap_used_pct: 0.0, psi_mem_some_avg10: 0.0, mounts: [], dirs: [], procs: [],
+    }
+}
+
+fn lcfg() -> PacemakerConfig {
+    let cfg = PacemakerConfig.defaults()
+    cfg.warmup_samples = 5u64
+    cfg
+}
+
+test "parse_duration_secs handles units and rejects junk" {
+    assert((try { parse_duration_secs("90s")? }) is .Ok(90u64))
+    assert((try { parse_duration_secs("30m")? }) is .Ok(1800u64))
+    assert((try { parse_duration_secs("2h")? }) is .Ok(7200u64))
+    assert((try { parse_duration_secs("24h")? }) is .Ok(86400u64))
+    assert((try { parse_duration_secs("1d")? }) is .Ok(86400u64))
+    assert((try { parse_duration_secs("0h")? }) is .Err(_))
+    assert((try { parse_duration_secs("abc")? }) is .Err(_))
+    assert((try { parse_duration_secs("")? }) is .Err(_))
+}
+
+test "CLI parses --learn, --learn-mute-backstops and --state-dir" {
+    let a = parse_cli_args(["--watch", "--learn", "2h", "--learn-mute-backstops", "--state-dir", "/tmp/x"])?
+    assert(a.cfg.learn_secs == 7200u64 && a.cfg.learn_mute_backstops)
+    assert(a.cfg.state_dir is .Some("/tmp/x"))
+    assert((try { parse_cli_args(["--learn", "zzz"])? }) is .Err(_))
+}
+
+test "learning matures only after duration AND min samples, status reports remaining" {
+    let st = LearningState.new(100u64, 5u64, false)
+    assert(st.learning_active())
+    assert(st.status(0u64).remaining_s == 100u64 && !st.status(0u64).learning_ready)
+    // 5 samples inside the window: samples met, time not.
+    for t in 1u64..6u64 {
+        assert(!st.observe(lsnap(t, 50.0, 10.0)))
+    }
+    assert(st.samples == 5u64)
+    assert(st.status(51u64 * SEC).remaining_s == 50u64)
+    assert(!st.status(51u64 * SEC).learning_ready)
+    // Time elapsed (started at t=1s -> mature at 101s).
+    assert(!st.observe(lsnap(100u64, 50.0, 10.0)))
+    assert(st.observe(lsnap(101u64, 50.0, 10.0)))
+    assert(st.ready && !st.learning_active())
+    assert(st.status(101u64 * SEC).remaining_s == 0u64)
+    assert(!st.observe(lsnap(102u64, 50.0, 10.0)))
+    assert(st.samples == 7u64)
+}
+
+test "learning suppresses statistical alerts but keeps backstops unless muted, then activates" {
+    let cfg = lcfg()
+    let ring = HistoryRing.new(10u64)
+    let det = AnomalyDetector.new()
+    for t in 1u64..21u64 {
+        let m = 60.0 + (t % 2u64).to_f64()
+        assert(det.evaluate_gated(cfg, ring, lsnap(t, m, 10.0 + (t % 2u64).to_f64()), true, false).is_empty())
+    }
+    // CPU spike while learning: suppressed.
+    let spike = det.evaluate_gated(cfg, ring, lsnap(21u64, 60.0, 95.0), true, false)
+    assert(spike.is_empty())
+    // Backstop (mem 5% free) still fires while learning...
+    let bs = det.evaluate_gated(cfg, ring, lsnap(22u64, 5.0, 10.0), true, false)
+    assert(bs.len() >= 1u64 && bs[0].kind == .EmergencyBackstop)
+    // ...unless muted.
+    let muted = det.evaluate_gated(cfg, ring, lsnap(23u64, 5.0, 10.0), true, true)
+    assert(muted.is_empty())
+    // Learning over: statistical detection active again using learned baseline.
+    let live = AnomalyDetector.new()
+    for t in 1u64..21u64 {
+        let _ = live.evaluate_gated(cfg, ring, lsnap(t, 60.0 + (t % 2u64).to_f64(), 10.0 + (t % 2u64).to_f64()), true, false)
+    }
+    let after = live.evaluate_gated(cfg, ring, lsnap(40u64, 60.0, 95.0), false, false)
+    assert(after.len() == 1u64 && after[0].kind == .StatisticalZScore)
+}
+
+test "state encodes/decodes round trip and baseline has EWMA + MAD" {
+    let st = LearningState.new(3600u64, 3u64, true)
+    for t in 1u64..11u64 {
+        let _ = st.observe(lsnap(t, 50.0 + t.to_f64(), 20.0))
+    }
+    assert(st.mem.mad_value() > 0.0 && st.mem.ewma.count == 10u64)
+    let st2 = LearningState.new(3600u64, 3u64, true)
+    st2.decode_into(st.encode())?
+    assert(st2.samples == 10u64 && st2.started_ns == st.started_ns)
+    assert(st2.mem.welford.count == 10u64 && st2.mem.window.len() == 10u64)
+    assert(st2.encode() == st.encode())
+    assert((try { st2.decode_into("garbage")? }) is .Err(_))
+}
+
+test "baseline persists atomically in 0700 dir and resumes across restart" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/pacemaker-learn-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+        let st = LearningState.new(100u64, 3u64, false)
+        for t in 1u64..8u64 {
+            let _ = st.observe(lsnap(t, 55.0, 12.0))
+        }
+        st.save(dir)?
+        let leftovers = std.sys.Fs.list(dir) catch { _ => Vec.new<std.sys.DirEntry>() }
+        assert(leftovers.len() == 1u64)
+        let stat = std.sys.Fs.stat(dir) catch { _ => { assert(false); return } }
+        assert(stat.mode & 511u16 == 448u16)
+        // "Restart": fresh state loads progress and keeps counting from the persisted start time.
+        let st2 = LearningState.new(100u64, 3u64, false)
+        st2.load(dir)?
+        assert(st2.samples == 7u64 && st2.started_ns == SEC)
+        assert(st2.observe(lsnap(101u64, 55.0, 12.0)) && st2.ready)
+        // Missing dir/file is a no-op; ready flag persists.
+        st2.save(dir)?
+        let st3 = LearningState.new(100u64, 3u64, false)
+        st3.load(dir)?
+        assert(st3.ready)
+        let st4 = LearningState.new(100u64, 3u64, false)
+        st4.load("/tmp/pacemaker-learn-missing-${std.sys.Process.pid()}")?
+        assert(st4.samples == 0u64)
+        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+    }
+}
+
+layer LearnProbe: ProbeBackend {
+    fn collect(_cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+        let spike = if now_ns >= 50u64 * SEC { 95.0 } else { 10.0 }
+        lsnap(now_ns / SEC, 60.0, spike)
+    }
+}
+
+layer LearnSink: EventSink {
+    fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
+        ()
+    }
+}
+
+test "engine step: silent during learning, auto-activates when mature, persists state" {
+    provide { std.sys.Host, LearnProbe, LearnSink } {
+        provide { std.sys.Env.Empty } {
+            let dir = "/tmp/pacemaker-learn-eng-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+            let cfg = lcfg()
+            cfg.anomalies_only = true
+            cfg.learn_secs = 40u64
+            cfg.state_dir = .Some(dir.clone())
+            let engine = PacemakerEngine.new(cfg)
+            for t in 1u64..31u64 {
+                let r = engine.step(t * SEC)?
+                assert(r.anomalies.is_empty())
+            }
+            assert(engine.learning_status(30u64 * SEC).remaining_s == 11u64)
+            // Spike at t=50s arrives after maturity at t>=41s.
+            let _ = engine.step(41u64 * SEC)?
+            assert(engine.learning_status(41u64 * SEC).learning_ready)
+            for t in 42u64..49u64 {
+                let _ = engine.step(t * SEC)?
+            }
+            let hot = engine.step(50u64 * SEC)?
+            assert(hot.anomalies.len() >= 1u64 && hot.anomalies[0].kind == .StatisticalZScore)
+            let fresh = PacemakerEngine.new(cfg)
+            fresh.init_learning()?
+            assert(fresh.learning.ready && fresh.learning.samples >= 30u64)
+            let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+        }
+    }
+}

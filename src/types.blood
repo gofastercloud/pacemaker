@@ -78,6 +78,9 @@ pub struct PacemakerConfig {
     pub format: OutputFormat,
     pub backstops: HardBackstops,
     pub harness: HarnessConfig,
+    pub learn_secs: u64,
+    pub learn_mute_backstops: bool,
+    pub state_dir: Option<str>,
 }
 
 /// Default `pacemaker` configuration (1 Hz sampling, 3600s history ring, statistical detection).
@@ -97,6 +100,9 @@ pub fn PacemakerConfig.defaults() -> PacemakerConfig {
         format: .Compact,
         backstops: HardBackstops.defaults(),
         harness: HarnessConfig.defaults(),
+        learn_secs: 0u64,
+        learn_mute_backstops: false,
+        state_dir: .None,
     }
 }
 

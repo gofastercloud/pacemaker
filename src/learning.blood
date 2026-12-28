@@ -1,0 +1,264 @@
+/// Silent Learning Mode: builds Welford/EWMA/MAD baselines while statistical alerts are suppressed, persisted atomically.
+namespace pacemaker
+
+/// Maximum recent samples retained per metric for the MAD estimate.
+pub const LEARN_WINDOW_CAP: u64 = 64u64
+
+/// Persist the baseline every this many samples (and always on maturity).
+pub const LEARN_PERSIST_EVERY: u64 = 30u64
+
+/// Per-metric baseline: Welford mean/variance, EWMA level, and a bounded window for MAD.
+@derive(Eq, Show)
+pub struct Baseline {
+    pub welford: OnlineSeries,
+    pub ewma: Ewma,
+    pub window: Vec<f64>,
+}
+
+/// Creates an empty `Baseline`.
+pub fn Baseline.new() -> Baseline {
+    Baseline { welford: OnlineSeries.new(), ewma: Ewma.new(0.1), window: Vec.new<f64>() }
+}
+
+/// Folds `value` into all three estimators.
+pub fn Baseline.update(mut b: Baseline, value: f64) {
+    b.welford.update(value)
+    b.ewma.update(value)
+    let next = Vec.new<f64>()
+    let start = if b.window.len() >= LEARN_WINDOW_CAP { b.window.len() - LEARN_WINDOW_CAP + 1u64 } else { 0u64 }
+    for i in start..b.window.len() {
+        next.push(b.window[i])
+    }
+    next.push(value)
+    b.window = next
+}
+
+/// Median absolute deviation of the retained window (0.0 when empty).
+pub fn Baseline.mad_value(b: Baseline) -> f64 {
+    mad(b.window.view_of()) ?? 0.0
+}
+
+/// Public learning status for API/CLI consumers.
+@derive(Eq, Show, std.Json)
+pub struct LearningStatus {
+    pub learning_enabled: bool,
+    pub learning_ready: bool,
+    pub samples: u64,
+    pub remaining_s: u64,
+}
+
+/// Learning Mode state; time is always supplied by the caller (`now_ns`), so tests are deterministic.
+@derive(Eq, Show)
+pub struct LearningState {
+    pub enabled: bool,
+    pub mute_backstops: bool,
+    pub duration_ns: u64,
+    pub min_samples: u64,
+    pub started_ns: u64,
+    pub samples: u64,
+    pub ready: bool,
+    pub load: Baseline,
+    pub mem: Baseline,
+    pub cpu: Baseline,
+}
+
+/// Creates a `LearningState`; `secs == 0` disables learning (already ready).
+pub fn LearningState.new(secs: u64, min_samples: u64, mute_backstops: bool) -> LearningState {
+    LearningState {
+        enabled: secs > 0u64,
+        mute_backstops: mute_backstops,
+        duration_ns: secs * 1_000_000_000u64,
+        min_samples: min_samples,
+        started_ns: 0u64,
+        samples: 0u64,
+        ready: secs == 0u64,
+        load: Baseline.new(),
+        mem: Baseline.new(),
+        cpu: Baseline.new(),
+    }
+}
+
+/// True while statistical alerts must be suppressed.
+pub fn LearningState.learning_active(st: LearningState) -> bool {
+    st.enabled && !st.ready
+}
+
+/// Whole seconds until the baseline matures (0 once ready or if time requirement is met).
+pub fn LearningState.remaining_s(st: LearningState, now_ns: u64) -> u64 {
+    if st.ready || !st.enabled || st.started_ns == 0u64 {
+        return if st.ready || !st.enabled { 0u64 } else { st.duration_ns / 1_000_000_000u64 }
+    }
+    let elapsed = if now_ns > st.started_ns { now_ns - st.started_ns } else { 0u64 }
+    if elapsed >= st.duration_ns { 0u64 } else { (st.duration_ns - elapsed + 999_999_999u64) / 1_000_000_000u64 }
+}
+
+/// Snapshot of the public status.
+pub fn LearningState.status(st: LearningState, now_ns: u64) -> LearningStatus {
+    LearningStatus {
+        learning_enabled: st.enabled,
+        learning_ready: st.ready,
+        samples: st.samples,
+        remaining_s: st.remaining_s(now_ns),
+    }
+}
+
+/// Folds one snapshot into the baselines. Returns `true` exactly when learning matures on this call.
+pub fn LearningState.observe(mut st: LearningState, snap: SystemSnapshot) -> bool {
+    if !st.enabled || st.ready {
+        return false
+    }
+    if st.started_ns == 0u64 {
+        st.started_ns = snap.ts_ns
+    }
+    let cores = if snap.cpu_cores == 0u64 { 1.0 } else { snap.cpu_cores.to_f64() }
+    st.load.update(snap.load_1m / cores)
+    st.mem.update(snap.mem_free_pct)
+    st.cpu.update(snap.cpu_busy_pct)
+    st.samples += 1u64
+    let elapsed = if snap.ts_ns > st.started_ns { snap.ts_ns - st.started_ns } else { 0u64 }
+    if elapsed >= st.duration_ns && st.samples >= st.min_samples {
+        st.ready = true
+        return true
+    }
+    false
+}
+
+/// Seeds the live detector from the learned baselines (used after restart or on maturity).
+pub fn LearningState.seed_detector(st: LearningState, mut det: AnomalyDetector) {
+    det.load_series = st.load.welford.clone()
+    det.mem_series = st.mem.welford.clone()
+    det.cpu_series = st.cpu.welford.clone()
+}
+
+/// Parses `30s`, `15m`, `2h`, `1d` (bare number = seconds) into seconds.
+pub fn parse_duration_secs(raw: str) -> u64 fails { PacemakerError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .InvalidConfig { reason: "empty --learn duration" }
+    }
+    let n = s.len()
+    let unit = s[(n - 1u64)..n]
+    let mult: u64 = 1u64
+    let digits = s
+    if unit == "s" {
+        digits = s[0u64..(n - 1u64)]
+    } else if unit == "m" {
+        mult = 60u64
+        digits = s[0u64..(n - 1u64)]
+    } else if unit == "h" {
+        mult = 3600u64
+        digits = s[0u64..(n - 1u64)]
+    } else if unit == "d" {
+        mult = 86400u64
+        digits = s[0u64..(n - 1u64)]
+    }
+    let v = std.num.parse_u64(digits) catch {
+        _ => fail .InvalidConfig { reason: "invalid --learn duration '${raw}' (use e.g. 90s, 30m, 2h, 1d)" }
+    }
+    if v == 0u64 || v > 31_536_000u64 / mult {
+        fail .InvalidConfig { reason: "--learn duration '${raw}' out of range" }
+    }
+    v * mult
+}
+
+priv fn encode_baseline(key: str, b: Baseline) -> str {
+    let w = ""
+    for i in 0..b.window.len() {
+        w = if i == 0u64 { "${b.window[i]}" } else { "${w},${b.window[i]}" }
+    }
+    "${key}=${b.welford.count};${b.welford.mean};${b.welford.m2};${b.ewma.count};${b.ewma.mean};${b.ewma.var};${w}\n"
+}
+
+priv fn pf(s: str) -> f64 fails { PacemakerError } {
+    std.num.parse_f64(s) catch { _ => fail .InvalidConfig { reason: "corrupt learning state value '${s}'" } }
+}
+
+priv fn pu(s: str) -> u64 fails { PacemakerError } {
+    std.num.parse_u64(s) catch { _ => fail .InvalidConfig { reason: "corrupt learning state value '${s}'" } }
+}
+
+priv fn decode_baseline(v: str) -> Baseline fails { PacemakerError } {
+    let f = v.split(";")
+    if f.len() != 7u64 {
+        fail .InvalidConfig { reason: "corrupt learning baseline" }
+    }
+    let b = Baseline.new()
+    b.welford = OnlineSeries { count: pu(f[0])?, mean: pf(f[1])?, m2: pf(f[2])?, cooldown_remaining: 0u64 }
+    b.ewma = Ewma { alpha: 0.1, mean: pf(f[4])?, var: pf(f[5])?, count: pu(f[3])? }
+    if !f[6].is_empty() {
+        let ws = f[6].split(",")
+        for i in 0..ws.len() {
+            b.window.push(pf(ws[i])?)
+        }
+    }
+    b
+}
+
+/// Serialises the state to a line-oriented text format.
+pub fn LearningState.encode(st: LearningState) -> str {
+    let head = "pacemaker-learning-v1\nstarted_ns=${st.started_ns}\nsamples=${st.samples}\nready=${st.ready}\nduration_ns=${st.duration_ns}\n"
+    "${head}${encode_baseline("load", st.load)}${encode_baseline("mem", st.mem)}${encode_baseline("cpu", st.cpu)}"
+}
+
+/// Restores persisted progress into `st`. A changed `--learn` duration keeps samples but re-evaluates maturity.
+pub fn LearningState.decode_into(mut st: LearningState, text: str) fails { PacemakerError } {
+    let lines = text.split("\n")
+    if lines.len() == 0u64 || lines[0] != "pacemaker-learning-v1" {
+        fail .InvalidConfig { reason: "unrecognised learning state header" }
+    }
+    for i in 1u64..lines.len() {
+        let kv = lines[i].split("=")
+        if kv.len() != 2u64 {
+            continue
+        }
+        let k = kv[0]
+        let v = kv[1]
+        if k == "started_ns" {
+            st.started_ns = pu(v)?
+        } else if k == "samples" {
+            st.samples = pu(v)?
+        } else if k == "ready" {
+            st.ready = v == "true"
+        } else if k == "load" {
+            st.load = decode_baseline(v)?
+        } else if k == "mem" {
+            st.mem = decode_baseline(v)?
+        } else if k == "cpu" {
+            st.cpu = decode_baseline(v)?
+        }
+    }
+    if !st.enabled {
+        st.ready = true
+    }
+}
+
+/// State file path inside `dir`.
+pub fn learning_state_path(dir: str) -> str {
+    "${dir}/learning.state"
+}
+
+/// Atomically persists `st` under `dir` (created 0700 if missing; write-tmp + rename).
+pub fn LearningState.save(st: LearningState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
+    let ex = std.sys.Fs.exists(dir) catch { _ => false }
+    if !ex {
+        std.sys.Fs.create_dir_mode(dir, 448u32) catch {
+            e => fail .SinkFailed { reason: "learning state dir '${dir}': ${e}" }
+        }
+    }
+    std.sys.Fs.write_atomic(learning_state_path(dir), std.bytes.of_str(st.encode()).view_of()) catch {
+        e => fail .SinkFailed { reason: "learning state write: ${e}" }
+    }
+}
+
+/// Loads persisted state from `dir` if present; a missing file is a no-op, a corrupt file is an error.
+pub fn LearningState.load(mut st: LearningState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
+    let path = learning_state_path(dir)
+    let ex = std.sys.Fs.exists(path) catch { _ => false }
+    if !ex {
+        return
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail .SinkFailed { reason: "learning state read failed: ${path}" }
+    }
+    st.decode_into(text)?
+}

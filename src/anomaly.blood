@@ -62,6 +62,38 @@ pub fn AnomalyDetector.evaluate(
     ring: HistoryRing,
     snap: SystemSnapshot,
 ) -> Vec<AnomalyEvent> {
+    det.evaluate_gated(cfg, ring, snap, false, false)
+}
+
+/// Like `evaluate`, but while `learning` is true statistical/drift events are suppressed (baselines still update);
+/// emergency backstops stay active unless `mute_backstops`.
+pub fn AnomalyDetector.evaluate_gated(
+    mut det: AnomalyDetector,
+    cfg: PacemakerConfig,
+    ring: HistoryRing,
+    snap: SystemSnapshot,
+    learning: bool,
+    mute_backstops: bool,
+) -> Vec<AnomalyEvent> {
+    let all = det.evaluate_raw(cfg, ring, snap)
+    if !learning {
+        return all
+    }
+    let kept = Vec.new<AnomalyEvent>()
+    for i in 0..all.len() {
+        if all[i].kind == .EmergencyBackstop && !mute_backstops {
+            kept.push(all[i].clone())
+        }
+    }
+    kept
+}
+
+priv fn AnomalyDetector.evaluate_raw(
+    mut det: AnomalyDetector,
+    cfg: PacemakerConfig,
+    ring: HistoryRing,
+    snap: SystemSnapshot,
+) -> Vec<AnomalyEvent> {
     let events = Vec.new<AnomalyEvent>()
     let cores = if snap.cpu_cores == 0u64 { 1.0 } else { snap.cpu_cores.to_f64() }
     let load_per_core = snap.load_1m / cores
