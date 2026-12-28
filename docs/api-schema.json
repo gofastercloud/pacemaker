@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pacemaker.local/api-schema.json",
+  "title": "pacemakerd local API v1",
+  "description": "Transport: HTTP/1.1 over UID-scoped 0700 UDS or 127.0.0.1 TCP. Request params are form-encoded (query string or body); labels as l.<key>=<value>.",
+  "$defs": {
+    "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "error": {
+      "type": "object", "required": ["error"], "additionalProperties": false,
+      "properties": { "error": { "type": "string" } }
+    },
+    "id": {
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": { "id": { "type": "integer", "minimum": 1 } }
+    },
+    "deleted": {
+      "type": "object", "required": ["deleted"], "additionalProperties": false,
+      "properties": { "deleted": { "type": "integer", "minimum": 1 } }
+    },
+    "metrics": {
+      "type": "object", "required": ["metrics"], "additionalProperties": false,
+      "properties": { "metrics": { "type": "array", "items": {
+        "type": "object", "required": ["name", "series", "label_keys"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]*$" },
+          "series": { "type": "integer", "minimum": 0 },
+          "label_keys": { "type": "array", "items": { "type": "string" } }
+        }
+      } } }
+    },
+    "query": {
+      "type": "object", "required": ["name", "labels", "points"],
+      "properties": {
+        "name": { "type": "string" },
+        "labels": { "$ref": "#/$defs/labels" },
+        "points": { "type": "array", "maxItems": 3600, "items": {
+          "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "number" }], "minItems": 2, "maxItems": 2
+        } }
+      }
+    },
+    "subscriptions": {
+      "type": "object", "required": ["subscriptions"],
+      "properties": { "subscriptions": { "type": "array", "maxItems": 64, "items": {
+        "type": "object", "required": ["id", "name", "labels"],
+        "properties": { "id": { "type": "integer" }, "name": { "type": "string" }, "labels": { "$ref": "#/$defs/labels" } }
+      } } }
+    },
+    "alarms": {
+      "type": "object", "required": ["alarms"],
+      "properties": { "alarms": { "type": "array", "maxItems": 64, "items": {
+        "type": "object", "required": ["id", "name", "labels", "op", "threshold", "firing"],
+        "properties": {
+          "id": { "type": "integer" }, "name": { "type": "string" }, "labels": { "$ref": "#/$defs/labels" },
+          "op": { "enum": ["gt", "lt"] }, "threshold": { "type": "number" }, "firing": { "type": "boolean" }
+        }
+      } } }
+    },
+    "event": {
+      "description": "One SSE `data:` payload from GET /v1/events.",
+      "oneOf": [
+        { "type": "object", "required": ["type", "sub", "name", "ts", "value"],
+          "properties": { "type": { "const": "sample" }, "sub": { "type": "integer" }, "name": { "type": "string" }, "ts": { "type": "integer" }, "value": { "type": "number" } } },
+        { "type": "object", "required": ["type", "alarm", "name", "value", "threshold"],
+          "properties": { "type": { "enum": ["alarm_fired", "alarm_cleared"] }, "alarm": { "type": "integer" }, "name": { "type": "string" }, "value": { "type": "number" }, "threshold": { "type": "number" } } }
+      ]
+    }
+  },
+  "routes": {
+    "GET /v1/metrics": { "200": "#/$defs/metrics" },
+    "GET /v1/query": { "params": "name (required), n (default 60, max 3600), l.<key>", "200": "#/$defs/query", "400": "#/$defs/error", "404": "#/$defs/error" },
+    "GET /v1/subscriptions": { "200": "#/$defs/subscriptions" },
+    "POST /v1/subscriptions": { "params": "name, l.<key>", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
+    "DELETE /v1/subscriptions/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
+    "GET /v1/alarms": { "200": "#/$defs/alarms" },
+    "POST /v1/alarms": { "params": "name, op=gt|lt, threshold, l.<key>", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
+    "DELETE /v1/alarms/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
+    "GET /v1/events": { "200": "text/event-stream of #/$defs/event" }
+  }
+}

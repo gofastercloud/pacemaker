@@ -1,0 +1,150 @@
+/// pacemaker.client: transport-agnostic request builders and response parsers for the local API.
+/// Callers write `ClientRequest.to_http()` to the UDS / loopback socket and feed bytes back to `parse_response`.
+namespace pacemaker
+
+/// A request ready to send.
+@derive(Eq, Show)
+pub struct ClientRequest {
+    pub method: str,
+    pub target: str,
+    pub body: str,
+}
+
+/// Parsed HTTP response.
+@derive(Eq, Show)
+pub struct ClientResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Renders the request as HTTP/1.1 text (`Connection: close`).
+pub fn ClientRequest.to_http(r: ClientRequest) -> str {
+    "${r.method} ${r.target} HTTP/1.1\r\nHost: pacemaker\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
+}
+
+/// A value is safe in the form-encoded API when it has no separators, whitespace or escapes.
+pub fn client_value_ok(v: str) -> bool {
+    if v.is_empty() {
+        return false
+    }
+    for i in 0..v.len() {
+        let c = v[i..i + 1u64]
+        if c == "&" || c == "=" || c == "?" || c == "%" || c == "+" || c == " " || c == "\n" || c == "\r" || c == "\t" || c == "#" || c == "/" {
+            return false
+        }
+    }
+    true
+}
+
+fn label_params(labels: Vec<MetricLabel>) -> Option<str> {
+    let s = ""
+    for i in 0..labels.len() {
+        if !validate_metric_name(labels[i].key) || !client_value_ok(labels[i].value) {
+            return .None
+        }
+        s.push("&l.${labels[i].key}=${labels[i].value}")
+    }
+    .Some(s)
+}
+
+/// GET /v1/metrics
+pub fn client_metrics() -> ClientRequest {
+    ClientRequest { method: "GET", target: "/v1/metrics", body: "" }
+}
+
+/// GET /v1/query for the last `n` points of a series; `.None` on invalid name/labels.
+pub fn client_query(name: str, labels: Vec<MetricLabel>, n: u64) -> Option<ClientRequest> {
+    if !validate_metric_name(name) {
+        return .None
+    }
+    let .Some(ls) = label_params(labels) else { return .None }
+    .Some(ClientRequest { method: "GET", target: "/v1/query?name=${name}&n=${n}${ls}", body: "" })
+}
+
+/// POST /v1/subscriptions
+pub fn client_subscribe(name: str, labels: Vec<MetricLabel>) -> Option<ClientRequest> {
+    if !validate_metric_name(name) {
+        return .None
+    }
+    let .Some(ls) = label_params(labels) else { return .None }
+    .Some(ClientRequest { method: "POST", target: "/v1/subscriptions", body: "name=${name}${ls}" })
+}
+
+/// DELETE /v1/subscriptions/<id>
+pub fn client_unsubscribe(id: u64) -> ClientRequest {
+    ClientRequest { method: "DELETE", target: "/v1/subscriptions/${id}", body: "" }
+}
+
+/// POST /v1/alarms (`gt` selects `op=gt`, else `lt`); `.None` on invalid name/labels or non-finite threshold.
+pub fn client_alarm(name: str, labels: Vec<MetricLabel>, gt: bool, threshold: f64) -> Option<ClientRequest> {
+    if !validate_metric_name(name) || (threshold - threshold) != 0.0 {
+        return .None
+    }
+    let .Some(ls) = label_params(labels) else { return .None }
+    let op = if gt { "gt" } else { "lt" }
+    .Some(ClientRequest { method: "POST", target: "/v1/alarms", body: "name=${name}&op=${op}&threshold=${threshold}${ls}" })
+}
+
+/// DELETE /v1/alarms/<id>
+pub fn client_delete_alarm(id: u64) -> ClientRequest {
+    ClientRequest { method: "DELETE", target: "/v1/alarms/${id}", body: "" }
+}
+
+/// GET /v1/events (SSE stream; read frames with `parse_sse_events`).
+pub fn client_events() -> ClientRequest {
+    ClientRequest { method: "GET", target: "/v1/events", body: "" }
+}
+
+/// Parses a full HTTP response; `.None` when malformed.
+pub fn parse_response(raw: str) -> Option<ClientResponse> {
+    let parts = raw.split("\r\n\r\n")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let first = parts[0].split("\r\n")[0].split(" ")
+    if first.len() < 2u64 || !first[0].starts_with("HTTP/1.") {
+        return .None
+    }
+    let status = std.num.parse_u64(first[1]) catch { _ => return .None }
+    if status > 599u64 {
+        return .None
+    }
+    let body = parts[1].clone()
+    for i in 2..parts.len() {
+        body.push("\r\n\r\n")
+        body.push(parts[i])
+    }
+    .Some(ClientResponse { status: status.to_u16(), body: body })
+}
+
+/// Extracts JSON payloads from SSE text (`data: <json>` lines; comments ignored).
+pub fn parse_sse_events(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].starts_with("data: ") {
+            out.push(lines[i]["data: ".len()..lines[i].len()].clone())
+        }
+    }
+    out
+}
+
+/// Extracts `(ts_ns, value)` pairs from a `/v1/query` response body.
+pub fn parse_points(body: str) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    let head = body.split("\"points\":[")
+    if head.len() < 2u64 {
+        return out
+    }
+    let pairs = head[1].split("[")
+    for i in 1..pairs.len() {
+        let inner = pairs[i].split("]")[0].split(",")
+        if inner.len() != 2u64 {
+            continue
+        }
+        let ts = std.num.parse_u64(inner[0].trim()) catch { _ => continue }
+        let v = std.num.parse_f64(inner[1].trim()) catch { _ => continue }
+        out.push((ts, v))
+    }
+    out
+}

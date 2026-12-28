@@ -1,0 +1,48 @@
+/// Deterministic client tests; round-trip against the real router, no sleeps.
+namespace pacemaker
+
+test "builders validate and encode" {
+    let l: Vec<MetricLabel> = [MetricLabel { key: "core", value: "0" }]
+    assert(client_query("cpu", l, 5u64) is .Some(r) && r.target == "/v1/query?name=cpu&n=5&l.core=0")
+    assert(client_query("a{b}", [], 1u64) is .None)
+    assert(client_query("cpu", [MetricLabel { key: "k", value: "a&b" }], 1u64) is .None)
+    assert(client_query("cpu", [MetricLabel { key: "k", value: "" }], 1u64) is .None)
+    assert(client_subscribe("cpu", l) is .Some(r) && r.body == "name=cpu&l.core=0")
+    assert(client_alarm("cpu", l, true, 0.9) is .Some(r) && r.body.contains("op=gt"))
+    assert(client_alarm("cpu", l, false, 0.0 / 0.0) is .None)
+    assert(client_alarm("cpu", l, true, 1.0 / 0.0) is .None)
+    assert(client_alarm("cpu", l, false, -1.0 / 0.0) is .None)
+    assert(client_unsubscribe(3u64).target == "/v1/subscriptions/3")
+    assert(client_delete_alarm(4u64).method == "DELETE")
+    let h = ClientRequest.to_http(client_metrics())
+    assert(h.starts_with("GET /v1/metrics HTTP/1.1\r\n") && h.contains("Content-Length: 0"))
+}
+
+test "client requests round-trip through the router" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let l: Vec<MetricLabel> = [MetricLabel { key: "core", value: "0" }]
+    st.registry.record("cpu", l, 7u64, 0.25) catch { _ => assert(false) }
+    let q = client_query("cpu", l, 5u64) ?? client_metrics()
+    let rq = parse_http_request(ClientRequest.to_http(q)) ?? HttpRequest { method: "", target: "", body: "" }
+    let resp = handle_request(mut st, rq.method, rq.target, rq.body)
+    let parsed = parse_response(format_http_response(resp)) ?? ClientResponse { status: 0u16, body: "" }
+    assert(parsed.status == 200u16)
+    let pts = parse_points(parsed.body)
+    assert(pts.len() == 1u64 && pts[0].0 == 7u64 && pts[0].1 == 0.25)
+
+    let sr = client_subscribe("cpu", l) ?? client_metrics()
+    assert(handle_request(mut st, sr.method, sr.target, sr.body).status == 201u16)
+    let ar = client_alarm("cpu", l, true, 0.5) ?? client_metrics()
+    assert(handle_request(mut st, ar.method, ar.target, ar.body).status == 201u16)
+    let ur = client_unsubscribe(1u64)
+    assert(handle_request(mut st, ur.method, ur.target, ur.body).status == 200u16)
+}
+
+test "response and sse parsing" {
+    assert(parse_response("junk") is .None)
+    assert(parse_response("HTTP/1.1 999 X\r\n\r\n") is .None)
+    assert(parse_response("HTTP/1.1 404 Not Found\r\n\r\n{}") is .Some(r) && r.status == 404u16 && r.body == "{}")
+    let ev = parse_sse_events(": ok\n\ndata: {\"a\":1}\n\ndata: {\"b\":2}\n\n")
+    assert(ev.len() == 2u64 && ev[1] == "{\"b\":2}")
+    assert(parse_points("{\"error\":\"x\"}").len() == 0u64)
+}
