@@ -1,8 +1,25 @@
 # pacemaker client examples
 
-Each example is under 20 lines. The API speaks plain HTTP/1.1 over a UID-scoped
-UDS or `127.0.0.1:<port>`. Schema: [`docs/api-schema.json`](../docs/api-schema.json).
-Replace `SOCK` / `PORT` with your daemon's values. Labels are passed as `l.<key>=<value>`.
+Minimal examples for the `pacemakerd` local API v1. The API speaks plain HTTP/1.1
+over a UID-scoped `0700` Unix domain socket (`PACEMAKER_API_UDS`) or loopback
+TCP (`PACEMAKER_API_HTTP_PORT`, bound to `127.0.0.1` only).
+
+- Schema: [`docs/api-schema.json`](../docs/api-schema.json)
+- Replace `SOCK` or `PORT` with your daemon's configured values.
+- Pass labels as form-encoded `l.<key>=<value>` parameters (query string or body).
+- `POST` routes return `201 Created` with `{"id": N}`; `DELETE` returns `200 OK` with `{"deleted": N}`.
+- `GET /v1/events` streams Server-Sent Events (`data: <json>\n\n`) with `type` values `sample`, `alarm_fired`, or `alarm_cleared`.
+
+## Starting the daemon with the local API
+
+```sh
+PACEMAKER_API_UDS=/tmp/pacemaker.sock \
+PACEMAKER_API_HTTP_PORT=9407 \
+pacemaker --watch --interval-ms 1000 --anomalies-only
+```
+
+In `--watch` mode, built-in host series include `host_load_1m`, `host_load_5m`,
+`host_load_15m`, `host_cpu_busy_pct`, `host_mem_free_pct`, and `host_swap_used_pct`.
 
 ## Python (stdlib, UDS)
 
@@ -18,7 +35,7 @@ class UDS(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 c = UDS("SOCK")
-c.request("GET", "/v1/query?name=cpu&l.core=0&n=5")
+c.request("GET", "/v1/query?name=host_load_1m&n=5")
 body = json.loads(c.getresponse().read())
 for ts, value in body["points"]:
     print(ts, value)
@@ -35,7 +52,7 @@ const a = await fetch(`${base}/v1/alarms`, {
   method: "POST",
   body: "name=cpu&op=gt&threshold=0.9&l.core=0",
 });
-console.log(await a.json()); // {"id":1}
+console.log(await a.json()); // {"id":1} (201 Created)
 
 const ev = await fetch(`${base}/v1/events`); // SSE
 for await (const chunk of ev.body!) console.log(Buffer.from(chunk).toString());
@@ -62,9 +79,12 @@ func main() {
 }
 ```
 
-## Blood
+## Blood (`pacemaker.client`)
 
-`pacemaker.client` (`src/client.blood`) is transport-agnostic: build a request
-(`client_query`, `client_subscribe`, `client_alarm`, ...), send
-`ClientRequest.to_http(req)` on your socket, then decode with `parse_response`,
-`parse_points` and `parse_sse_events`.
+`pacemaker.client` ([`src/client.blood`](../src/client.blood)) is transport-agnostic:
+
+- Build requests with `client_metrics()`, `client_query(name, labels, n)`, `client_subscribe(name, labels)`, `client_unsubscribe(id)`, `client_alarm(name, labels, gt, threshold)`, and `client_delete_alarm(id)`.
+- Serialise to HTTP/1.1 bytes with `ClientRequest.to_http(req)` and write them to your UDS or loopback socket.
+- Decode replies with `parse_response(raw)`, `parse_points(body)`, and `parse_sse_events(text)`.
+
+For label encoding rules, `client_value_ok(v)` rejects separators, whitespace, and escape characters (`&`, `=`, `?`, `%`, `+`, `#`, `/`, spaces, and newlines).
