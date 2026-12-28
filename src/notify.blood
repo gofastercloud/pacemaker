@@ -1,0 +1,113 @@
+/// Multi-transport alarm/subscription delivery: renders events for UDS (JSON lines), SSE and webhook (HTTP POST)
+/// and writes them to connected fds. Rendering and queueing are pure so tests need no sockets or sleeps.
+namespace pacemaker
+
+/// Max queued, undelivered messages per notifier (oldest dropped first).
+pub const NOTIFY_MAX_QUEUE: u64 = 256u64
+
+/// Delivery transport.
+@derive(Eq, Show)
+pub enum Transport {
+    Uds,
+    Sse,
+    Webhook { host: str, path: str },
+}
+
+/// One rendered message bound for destination `fd` (raw, -1 for not-yet-connected).
+@derive(Eq, Show)
+pub struct Delivery {
+    pub transport: Transport,
+    pub payload: str,
+}
+
+/// Escapes a string as a JSON string literal.
+pub fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// Canonical JSON for an alarm event.
+pub fn alarm_event_json(ev: AlarmEvent) -> str {
+    "{\"type\":\"alarm_${ev.kind}\",\"alarm\":${ev.rule_id},\"name\":${json_str(ev.name)},\"series\":${json_str(ev.series)},\"severity\":${json_str(ev.severity)},\"value\":${ev.value},\"threshold\":${ev.threshold},\"ts\":${ev.ts_ns},\"fingerprint\":\"${ev.fingerprint}\"}"
+}
+
+/// UDS framing: one JSON object per line.
+pub fn render_uds(json: str) -> str {
+    "${json}\n"
+}
+
+/// SSE framing.
+pub fn render_sse(json: str) -> str {
+    sse_frame(json)
+}
+
+/// Webhook framing: HTTP/1.1 POST with idempotency key (the dedup fingerprint) when known.
+pub fn render_webhook(host: str, path: str, json: str, fingerprint: str) -> str {
+    "POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nIdempotency-Key: ${fingerprint}\r\nConnection: close\r\n\r\n${json}"
+}
+
+/// Renders `json` for `t`.
+pub fn render_for(t: Transport, json: str, fingerprint: str) -> str {
+    match t {
+        .Uds => render_uds(json)
+        .Sse => render_sse(json)
+        .Webhook { host, path } => render_webhook(host, path, json, fingerprint)
+    }
+}
+
+/// Notifier: fan-out target list + bounded outbox.
+pub struct Notifier {
+    pub targets: Vec<Transport>,
+    pub outbox: Vec<Delivery>,
+    pub dropped: u64,
+}
+
+/// Creates a notifier with no targets.
+pub fn Notifier.new() -> Notifier {
+    Notifier { targets: [], outbox: [], dropped: 0u64 }
+}
+
+/// Registers a transport target.
+pub fn Notifier.add_target(mut n: Notifier, move t: Transport) {
+    n.targets.push(t)
+}
+
+fn enqueue(mut n: Notifier, move d: Delivery) {
+    if n.outbox.len() >= NOTIFY_MAX_QUEUE {
+        let kept: Vec<Delivery> = []
+        for i in 1..n.outbox.len() {
+            kept.push(n.outbox[i].clone())
+        }
+        n.outbox = kept
+        n.dropped += 1u64
+    }
+    n.outbox.push(d)
+}
+
+/// Queues `json` on every target.
+pub fn Notifier.publish_json(mut n: Notifier, json: str, fingerprint: str) {
+    for i in 0..n.targets.len() {
+        let t = n.targets[i].clone()
+        enqueue(mut n, Delivery { transport: t.clone(), payload: render_for(t, json, fingerprint) })
+    }
+}
+
+/// Queues an alarm transition on every target.
+pub fn Notifier.publish_alarm(mut n: Notifier, ev: AlarmEvent) {
+    n.publish_json(alarm_event_json(ev), ev.fingerprint)
+}
+
+/// Takes all queued deliveries.
+pub fn Notifier.drain(mut n: Notifier) -> Vec<Delivery> {
+    let out = n.outbox.clone()
+    n.outbox = []
+    out
+}
+
+/// Writes `payload` to a connected stream fd (UDS, SSE client or webhook socket); false on write failure.
+/// The fd is borrowed: ownership is returned to the caller's raw handle afterwards.
+pub fn deliver_to_fd(raw: i32, payload: str) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let w = try { std.sys.Fs.write_all(fd, std.bytes.of_str(payload).view_of())? }
+    let _ = std.os.into_raw(move fd)
+    w is .Ok(_)
+}

@@ -1,0 +1,77 @@
+/// Deterministic alarm/notify tests (synthetic timestamps; no sleeps).
+namespace pacemaker
+
+fn engine_gt() -> AlarmEngine {
+    let e = AlarmEngine.new()
+    let id = e.add_rule("hot", "cpu", "warn", true, 90.0, 70.0, 100u64)
+    assert(id is .Some(1u64))
+    e
+}
+
+test "hysteresis: fires once, clears only below clear_at" {
+    let e = engine_gt()
+    assert(e.observe("cpu", 50.0, 1u64).len() == 0u64)
+    let f = e.observe("cpu", 95.0, 2u64)
+    assert(f.len() == 1u64 && f[0].kind == "fired")
+    assert(e.observe("cpu", 99.0, 3u64).len() == 0u64)
+    assert(e.observe("cpu", 80.0, 4u64).len() == 0u64)
+    let c = e.observe("cpu", 60.0, 5u64)
+    assert(c.len() == 1u64 && c[0].kind == "cleared")
+    assert(e.observe("other", 99.0, 6u64).len() == 0u64)
+}
+
+test "cooldown suppresses refire then allows it, lt rules for quota" {
+    let e = engine_gt()
+    e.observe("cpu", 95.0, 10u64)
+    e.observe("cpu", 10.0, 20u64)
+    assert(e.observe("cpu", 95.0, 50u64).len() == 0u64)
+    assert(e.observe("cpu", 95.0, 111u64).len() == 1u64)
+    let q = AlarmEngine.new()
+    assert(q.add_rule("quota_low", "quota_remaining_pct", "crit", false, 10.0, 20.0, 0u64) is .Some(_))
+    assert(q.add_rule("bad", "x", "info", true, 1.0, 5.0, 0u64) is .None)
+    assert(q.observe("quota_remaining_pct", quota_remaining_pct(95.0, 100.0), 1u64).len() == 1u64)
+    assert(q.observe("quota_remaining_pct", 15.0, 2u64).len() == 0u64)
+    assert(q.observe("quota_remaining_pct", 25.0, 3u64).len() == 1u64)
+}
+
+test "fingerprints are stable and distinct" {
+    assert(fingerprint_of("a") == fingerprint_of("a"))
+    assert(fingerprint_of("a") != fingerprint_of("b"))
+    assert(fingerprint_of("a").len() == 16u64)
+    assert(alarm_fingerprint("ab", "c", "fired") != alarm_fingerprint("a", "bc", "fired"))
+    assert(alarm_fingerprint("a", "c", "fired") != alarm_fingerprint("a", "c", "cleared"))
+}
+
+test "burn and quota helpers" {
+    assert(quota_remaining_pct(25.0, 100.0) == 75.0)
+    assert(quota_remaining_pct(500.0, 100.0) == 0.0)
+    assert(quota_remaining_pct(1.0, 0.0) == 0.0)
+    assert(burn_per_hour(0.0, 1.0, 1800000000000u64) == 2.0)
+    assert(burn_per_hour(5.0, 1.0, 10u64) == 0.0)
+    assert(burn_per_hour(1.0, 2.0, 0u64) == 0.0)
+}
+
+test "notifier renders all transports" {
+    let e = engine_gt()
+    let evs = e.observe("cpu", 95.0, 2u64)
+    let n = Notifier.new()
+    n.add_target(.Uds)
+    n.add_target(.Sse)
+    n.add_target(.Webhook { host: "h", path: "/hook" })
+    n.publish_alarm(evs[0])
+    let d = n.drain()
+    assert(d.len() == 3u64 && n.outbox.len() == 0u64)
+    assert(d[0].payload.ends_with("}\n") && d[0].payload.contains("\"type\":\"alarm_fired\""))
+    assert(d[1].payload.starts_with("data: {") && d[1].payload.ends_with("\n\n"))
+    assert(d[2].payload.starts_with("POST /hook HTTP/1.1") && d[2].payload.contains("Idempotency-Key: ${evs[0].fingerprint}"))
+}
+
+test "outbox is bounded" {
+    let n = Notifier.new()
+    n.add_target(.Uds)
+    for i in 0..300u64 {
+        n.publish_json("{\"i\":${i}}", "f")
+    }
+    assert(n.outbox.len() == NOTIFY_MAX_QUEUE && n.dropped == 44u64)
+    assert(n.outbox[0].payload.contains("\"i\":44"))
+}

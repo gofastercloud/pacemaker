@@ -1,0 +1,189 @@
+/// Generic alarm engine: hysteresis, per-alarm cooldown and dedup fingerprints. Works for any metric series
+/// (host load, AI-harness quota remaining, burn rate); no product-specific knowledge.
+namespace pacemaker
+
+/// Max rules held by one engine (bounds memory).
+pub const ALARM_MAX_RULES: u64 = 256u64
+
+/// Max remembered fingerprints (oldest-first eviction by clear-all when exceeded).
+pub const ALARM_MAX_FINGERPRINTS: u64 = 1024u64
+
+/// Threshold rule. `gt`: fires when value >= `fire_at`, clears when value <= `clear_at` (reverse for `lt`).
+@derive(Eq, Show)
+pub struct AlarmRule {
+    pub id: u64,
+    pub name: str,
+    pub series: str,
+    pub severity: str,
+    pub gt: bool,
+    pub fire_at: f64,
+    pub clear_at: f64,
+    pub cooldown_ns: u64,
+    pub firing: bool,
+    pub last_fire_ns: u64,
+    pub ever_fired: bool,
+}
+
+/// Emitted alarm transition.
+@derive(Eq, Show)
+pub struct AlarmEvent {
+    pub rule_id: u64,
+    pub name: str,
+    pub series: str,
+    pub severity: str,
+    pub kind: str,
+    pub value: f64,
+    pub threshold: f64,
+    pub ts_ns: u64,
+    pub fingerprint: str,
+}
+
+/// Rule set plus dedup memory (fingerprint -> last emit ts).
+pub struct AlarmEngine {
+    pub rules: Vec<AlarmRule>,
+    pub seen: Map<str, u64>,
+    pub next_id: u64,
+}
+
+/// Creates an empty engine.
+pub fn AlarmEngine.new() -> AlarmEngine {
+    AlarmEngine { rules: [], seen: Map.new<str, u64>(), next_id: 1u64 }
+}
+
+/// Two independent 32-bit FNV-1a lanes (overflow-safe in u64), hex encoded (16 chars).
+pub fn fingerprint_of(text: str) -> str {
+    let h1 = 2166136261u64
+    let h2 = 3735928559u64
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        h1 = ((h1 ^ b) * 16777619u64) & 4294967295u64
+        h2 = ((h2 ^ (b + 1u64)) * 16777633u64) & 4294967295u64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for lane in 0..2u64 {
+        let h = if lane == 0u64 { h1 } else { h2 }
+        for k in 0..8u64 {
+            let d = (h >> ((7u64 - k) * 4u64)) & 15u64
+            out.push(digits[d..d + 1u64])
+        }
+    }
+    out
+}
+
+/// Stable fingerprint for a rule transition: identical (rule, series, kind) always collides.
+pub fn alarm_fingerprint(rule_name: str, series: str, kind: str) -> str {
+    fingerprint_of("${rule_name.len()}:${rule_name}|${series.len()}:${series}|${kind}")
+}
+
+/// Adds a rule; returns its id, or `.None` when the limit is reached or hysteresis band is inverted.
+pub fn AlarmEngine.add_rule(
+    mut e: AlarmEngine,
+    name: str,
+    series: str,
+    severity: str,
+    gt: bool,
+    fire_at: f64,
+    clear_at: f64,
+    cooldown_ns: u64,
+) -> Option<u64> {
+    if e.rules.len() >= ALARM_MAX_RULES {
+        return .None
+    }
+    let bad_band = if gt { clear_at > fire_at } else { clear_at < fire_at }
+    if bad_band {
+        return .None
+    }
+    let id = e.next_id
+    e.next_id += 1u64
+    e.rules.push(AlarmRule {
+        id: id, name: name.clone(), series: series.clone(), severity: severity.clone(), gt: gt,
+        fire_at: fire_at, clear_at: clear_at, cooldown_ns: cooldown_ns, firing: false, last_fire_ns: 0u64, ever_fired: false,
+    })
+    .Some(id)
+}
+
+/// Removes a rule by id; true when it existed.
+pub fn AlarmEngine.remove_rule(mut e: AlarmEngine, id: u64) -> bool {
+    let kept: Vec<AlarmRule> = []
+    let found = false
+    for i in 0..e.rules.len() {
+        if e.rules[i].id == id { found = true } else { kept.push(e.rules[i].clone()) }
+    }
+    e.rules = kept
+    found
+}
+
+fn crossed_fire(r: AlarmRule, v: f64) -> bool {
+    if r.gt { v >= r.fire_at } else { v <= r.fire_at }
+}
+
+fn crossed_clear(r: AlarmRule, v: f64) -> bool {
+    if r.gt { v <= r.clear_at } else { v >= r.clear_at }
+}
+
+fn make_event(r: AlarmRule, kind: str, v: f64, ts: u64) -> AlarmEvent {
+    AlarmEvent {
+        rule_id: r.id, name: r.name.clone(), series: r.series.clone(), severity: r.severity.clone(), kind: kind.clone(),
+        value: v, threshold: if kind == "fired" { r.fire_at } else { r.clear_at }, ts_ns: ts,
+        fingerprint: alarm_fingerprint(r.name, r.series, kind),
+    }
+}
+
+/// Feeds one sample of `series` through every matching rule; returns emitted transitions.
+/// - Fire requires crossing `fire_at`, and (if it fired before) `cooldown_ns` elapsed since the last fire and
+///   a not-recently-seen fingerprint; a suppressed fire leaves the rule armed so it fires once cooldown ends.
+/// - Clear requires crossing the (looser) `clear_at`, giving hysteresis; clears are emitted only after a fire.
+pub fn AlarmEngine.observe(mut e: AlarmEngine, series: str, value: f64, ts_ns: u64) -> Vec<AlarmEvent> {
+    let out: Vec<AlarmEvent> = []
+    for i in 0..e.rules.len() {
+        let r = e.rules[i].clone()
+        if r.series != series {
+            continue
+        }
+        if r.firing {
+            if crossed_clear(r, value) {
+                e.rules[i].firing = false
+                let ev = make_event(r, "cleared", value, ts_ns)
+                e.seen.remove(alarm_fingerprint(r.name, r.series, "fired"))
+                out.push(ev)
+            }
+        } else if crossed_fire(r, value) {
+            let ev = make_event(r, "fired", value, ts_ns)
+            let in_cooldown = r.ever_fired && ts_ns < r.last_fire_ns + r.cooldown_ns
+            let dup = match e.seen.lookup(ev.fingerprint.clone()) {
+                .Some(last) => ts_ns < last + r.cooldown_ns
+                .None => false
+            }
+            if !in_cooldown && !dup {
+                if e.seen.len() >= ALARM_MAX_FINGERPRINTS {
+                    e.seen = Map.new<str, u64>()
+                }
+                e.seen.insert(ev.fingerprint.clone(), ts_ns)
+                e.rules[i].firing = true
+                e.rules[i].ever_fired = true
+                e.rules[i].last_fire_ns = ts_ns
+                out.push(ev)
+            }
+        }
+    }
+    out
+}
+
+/// Remaining quota as a percentage (0..100) of `limit`; 0 when limit <= 0.
+pub fn quota_remaining_pct(used: f64, limit: f64) -> f64 {
+    if limit <= 0.0 {
+        return 0.0
+    }
+    let p = 100.0 * (limit - used) / limit
+    if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+}
+
+/// Burn rate in units per hour between two cumulative samples (0 when time does not advance or counter resets).
+pub fn burn_per_hour(prev: f64, cur: f64, dt_ns: u64) -> f64 {
+    if dt_ns == 0u64 || cur < prev {
+        return 0.0
+    }
+    (cur - prev) * 3600000000000.0 / dt_ns.to_f64()
+}
