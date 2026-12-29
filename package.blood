@@ -7,6 +7,8 @@ Package {
     // `pacemaker mcp` serves MCP over the process stdin/stdout, so the stdio transport needs .Stdio.
     // bandage-ignore-next-line new-access -- MCP stdio transport reads requests from and writes replies to stdout
     deps: [Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "toml", source: .Blood }]
+    // bandage-ignore-next-line new-access -- owner-approved read-only OS stat/sysctl FFI probes (#17)
+    ffi: Ffi { symbols: ["statvfs", "sysctlbyname", "mach_host_self", "host_statistics64", "getloadavg"] }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
 }
