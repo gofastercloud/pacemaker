@@ -63,6 +63,44 @@ test "client push helpers validate and round-trip POST /v1/ingest" {
     assert(prom.status == 200u16 && prom.body.contains("items_total{job=\"sync\"} 9"))
 }
 
+test "consolidated builders validate and round-trip" {
+    assert(client_status().method == "GET" && client_status().target == "/v1/status")
+    assert(client_anomalies().target == "/v1/anomalies")
+    assert(client_alarms().target == "/v1/alarms")
+    assert(client_rules().target == "/v1/alarms/rules")
+    assert(client_learning().target == "/v1/learning")
+    assert(client_delete_rule(9u64).method == "DELETE" && client_delete_rule(9u64).target == "/v1/alarms/rules/9")
+
+    assert(client_start_learning(0u64) is .None)
+    assert(client_start_learning(API_MAX_LEARN_SECS + 1u64) is .None)
+    let lr = client_start_learning(600u64) ?? client_metrics()
+    assert(lr.method == "POST" && lr.target == "/v1/learning" && lr.body == "secs=600")
+
+    let l: Vec<MetricLabel> = [MetricLabel { key: "env", value: "prod" }]
+    assert(client_rule("r", l.clone(), [], true, 0u64) is .None)
+    assert(client_rule("r", l.clone(), ["bad name,gt,1"], true, 0u64) is .None)
+    assert(client_rule("r", l.clone(), ["cpu,gt,1"], true, ADV_MAX_FOR_S + 1u64) is .None)
+    let rr = client_rule("r", l.clone(), ["cpu,gt,1", "mem,lt,90"], false, 5u64) ?? client_metrics()
+    assert(rr.method == "POST" && rr.target == "/v1/alarms/rules")
+    assert(rr.body == "name=r&combine=or&for_s=5&c0=cpu,gt,1&c1=mem,lt,90&l.env=prod")
+
+    assert(client_snooze(0u64, .Some("fp"), .None) is .None)
+    assert(client_snooze(60u64, .None, .None) is .None)
+    assert(client_snooze(60u64, .None, .Some(0u64)) is .None)
+    assert(client_snooze(60u64, .Some("a&b"), .None) is .None)
+    let sf = client_snooze(300u64, .Some("fp1"), .None) ?? client_metrics()
+    assert(sf.method == "POST" && sf.target == "/v1/snooze" && sf.body == "ttl_s=300&fingerprint=fp1")
+    let si = client_snooze(300u64, .None, .Some(2u64)) ?? client_metrics()
+    assert(si.body == "ttl_s=300&id=2")
+
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    assert(handle_request(mut st, lr.method, lr.target, lr.body).status == 202u16)
+    let created = handle_request(mut st, rr.method, rr.target, rr.body)
+    assert(created.status == 201u16)
+    assert(handle_request(mut st, client_rules().method, client_rules().target, "").status == 200u16)
+    assert(handle_request(mut st, client_delete_rule(1u64).method, client_delete_rule(1u64).target, "").status == 200u16)
+}
+
 test "response and sse parsing" {
     assert(parse_response("junk") is .None)
     assert(parse_response("HTTP/1.1 999 X\r\n\r\n") is .None)

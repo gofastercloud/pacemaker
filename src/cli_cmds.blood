@@ -89,7 +89,7 @@ pub fn verb_call(verb: str, o: VerbArgs) -> VerbCall fails { ToolError } {
     }
     if verb == "query" {
         let name = pos_at(o, 0u64, "metric NAME")?
-        let n = if o.pos.len() > 1u64 { u64_arg(o.pos[1].clone(), "N")? } else { 60u64 }
+        let n = if o.pos.len() > 1u64 { u64_arg(o.pos[1].clone(), "N")? } else { DEFAULT_QUERY_POINTS }
         let args = "{\"name\":${std.json.encode(name)},\"n\":${n},\"labels\":${str_array(o.labels)}}"
         return VerbCall { tool: "pacemaker_query_series", args: args }
     }

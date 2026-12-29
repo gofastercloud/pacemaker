@@ -47,7 +47,8 @@ test "threshold alarm create, list, delete" {
     let c = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"threshold\",\"name\":\"qdepth\",\"op\":\"gt\",\"threshold\":9}")
     assert(c.ok && id_in(c.body) > 0u64)
     let l = run_local(mut st, "pacemaker_list_alarms", "{}")
-    assert(l.ok && l.body.starts_with("{\"alarms\":{") && l.body.contains("\"rules\":{"))
+    assert(l.ok && l.body.starts_with("{\"alarms\":[") && l.body.contains("\"rules\":["))
+    assert(!l.body.contains("\"alarms\":{\"alarms\"") && !l.body.contains("\"rules\":{\"rules\""))
     let id = id_in(c.body)
     let d = run_local(mut st, "pacemaker_delete_alarm", "{\"id\":${id}}")
     assert(d.ok && d.body == "{\"deleted\":${id}}")
@@ -119,9 +120,67 @@ test "anomaly buffer is bounded and drops the oldest" {
     assert(st.anomalies[0] == "{\"n\":5}")
 }
 
-test "tool results mark errors and expose JSON objects as structured content" {
+test "tool results drop structuredContent duplication and mark errors" {
     let ok = to_tool_result(ToolOutcome { ok: true, body: "{\"a\":1}" })
-    assert(!mcp.Tool.Result.is_error(ok) && ok.structured.is_some())
+    assert(!mcp.Tool.Result.is_error(ok) && ok.structured.is_none())
+    assert(ok.content.len() == 1u64)
     let bad = to_tool_result(ToolOutcome { ok: false, body: "nope" })
     assert(mcp.Tool.Result.is_error(bad))
+}
+
+test "query series defaults to n=20 and catalog schema uses compact descriptions" {
+    let st = fresh_state()
+    for i in 1..31 {
+        let _ = run_local(mut st, "pacemaker_ingest_metric", "{\"name\":\"lat\",\"value\":${i},\"ts_ns\":${i}}")
+    }
+    let q = run_local(mut st, "pacemaker_query_series", "{\"name\":\"lat\"}")
+    assert(q.ok)
+    assert(parse_points(q.body).len() == DEFAULT_QUERY_POINTS)
+    assert(DEFAULT_QUERY_POINTS == 20u64)
+
+    let tools = pacemaker_tools()?
+    let desc_bytes = 0u64
+    let saw_query = false
+    for i in 0..tools.len() {
+        if tools[i].description is .Some(d) {
+            desc_bytes += d.len()
+        }
+        if tools[i].name == "pacemaker_query_series" {
+            saw_query = true
+            let raw = mcp.Schema.as_str(tools[i].input_schema)
+            assert(raw.contains("\"default\":20"))
+        }
+    }
+    assert(saw_query && desc_bytes < 500u64)
+}
+
+test "flatten preserves multi-key objects, escaped brackets, and errors" {
+    let esc = unwrap_keyed_body("alarms", "{\"alarms\":[{\"name\":\"a]b\"}]}")
+    assert(esc == "[{\"name\":\"a]b\"}]")
+    let multi = unwrap_keyed_body("alarms", "{\"alarms\":[],\"extra\":1}")
+    assert(multi == "{\"alarms\":[],\"extra\":1}")
+    let err_out = outcome_of([
+        ("alarms", ClientResponse { status: 200u16, body: "{\"alarms\":[]}" }),
+        ("rules", ClientResponse { status: 500u16, body: "{\"error\":\"boom\"}" }),
+    ])
+    assert(!err_out.ok && err_out.body == "{\"alarms\":[],\"rules\":{\"error\":\"boom\"}}")
+}
+
+test "MCP tool payloads drop >50% vs 2x duplicated baseline" {
+    let st = fresh_state()
+    for i in 1..61 {
+        let _ = run_local(mut st, "pacemaker_ingest_metric", "{\"name\":\"q\",\"value\":${i},\"ts_ns\":${i}}")
+    }
+    let status_body = run_local(mut st, "pacemaker_status", "{}").body
+    let alarms_body = run_local(mut st, "pacemaker_list_alarms", "{}").body
+    let q20_body = run_local(mut st, "pacemaker_query_series", "{\"name\":\"q\"}").body
+    let q60_body = run_local(mut st, "pacemaker_query_series", "{\"name\":\"q\",\"n\":60}").body
+
+    // Previous duplicated baseline stored both text body and structuredContent, with nested list_alarms and n=60.
+    let old_alarms = "{\"alarms\":{\"alarms\":[]},\"rules\":{\"rules\":[]}}"
+    let old_bytes = status_body.len() * 2u64 + old_alarms.len() * 2u64 + q60_body.len() * 2u64
+    let new_bytes = status_body.len() + alarms_body.len() + q20_body.len()
+    assert(new_bytes * 2u64 < old_bytes)
+    assert(alarms_body == "{\"alarms\":[],\"rules\":[]}")
+    assert(q20_body.len() * 3u64 < q60_body.len() * 2u64)
 }

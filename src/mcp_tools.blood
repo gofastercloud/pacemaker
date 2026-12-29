@@ -39,28 +39,28 @@ fn tool_def(name: str, desc: str, schema_raw: str, read_only: bool) -> mcp.Tool 
     mcp.Tool.with_annotations(t, mcp.Tool.Annotations { read_only_hint: .Some(read_only) })
 }
 
-/// The MCP tool catalog served by `pacemaker mcp` (11 tools, all arguments validated by their schema).
+/// Default point limit for MCP `pacemaker_query_series` and CLI `query` calls.
+pub const DEFAULT_QUERY_POINTS: u64 = 20u64
+
+/// The MCP tool catalog served by `pacemaker mcp` (11 tools, compact schemas validated by `mcp.Schema`).
 pub fn pacemaker_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     let out: Vec<mcp.Tool> = []
     let empty = r#"{"type":"object","properties":{}}"#
-    let metric = r#""name":{"type":"string","description":"Metric name, e.g. host_load_1m"}"#
-    let labels = r#""labels":{"type":"array","items":{"type":"string"},"description":"Label filters as key=value, e.g. [\"core=0\"]"}"#
-    out.push(tool_def("pacemaker_status", "Daemon summary: metric and series counts, alarms, rules, anomaly buffer, and Learning Mode state.", empty, true)?)
-    out.push(tool_def("pacemaker_list_metrics", "List metric names with their series counts and label keys.", empty, true)?)
-    out.push(tool_def("pacemaker_query_series", "Return the most recent points [ts_ns, value] of one series.", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"default\":60}},\"required\":[\"name\"]}", true)?)
-    out.push(tool_def("pacemaker_ingest_metric", "Push a gauge or counter sample into the registry; returns whether it was accepted and whether it was anomalous.", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"value\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\",\"enum\":[\"gauge\",\"counter\"],\"default\":\"gauge\"},\"ts_ns\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"name\",\"value\"]}", false)?)
-    out.push(tool_def("pacemaker_list_anomalies", "Recent anomaly events (oldest first), from statistical detection and pushed ingest series.", empty, true)?)
-    out.push(tool_def("pacemaker_list_alarms", "List threshold alarms and composite/runway rules with firing and snooze state.", empty, true)?)
-    out.push(tool_def("pacemaker_create_alarm", "Create an alarm. threshold: one gt/lt comparison. composite: several conditions combined with and/or plus for_s debounce. runway: predictive conditions (op runway or runway_lt, horizon in seconds).", "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"composite\",\"runway\"]},${metric},${labels},\"op\":{\"type\":\"string\",\"enum\":[\"gt\",\"lt\"]},\"threshold\":{\"type\":\"number\"},\"conditions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Each metric,op,threshold[,horizon_s] with no spaces\"},\"combine\":{\"type\":\"string\",\"enum\":[\"and\",\"or\"],\"default\":\"and\"},\"for_s\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"kind\",\"name\"]}", false)?)
-    out.push(tool_def("pacemaker_delete_alarm", "Delete a threshold alarm (kind threshold, default) or a composite/runway rule (kind rule) by id.", "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"rule\"],\"default\":\"threshold\"}},\"required\":[\"id\"]}", false)?)
-    out.push(tool_def("pacemaker_snooze_alarm", "Mute a rule for a duration (e.g. 30m, 2h). Give either fingerprint or the rule id.", "{\"type\":\"object\",\"properties\":{\"duration\":{\"type\":\"string\",\"description\":\"e.g. 30m, 2h, 1d\"},\"fingerprint\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"duration\"]}", false)?)
-    out.push(tool_def("pacemaker_learning_status", "Learning Mode state: enabled, ready, samples collected, and seconds remaining.", empty, true)?)
-    out.push(tool_def("pacemaker_start_learning", "Restart Learning Mode for a window (e.g. 2h, 24h); statistical alerts stay quiet until the baseline matures.", "{\"type\":\"object\",\"properties\":{\"duration\":{\"type\":\"string\",\"description\":\"e.g. 2h or 24h\"}},\"required\":[\"duration\"]}", false)?)
+    let metric = r#""name":{"type":"string"}"#
+    let labels = r#""labels":{"type":"array","items":{"type":"string"},"description":"k=v"}"#
+    let dur = r#""duration":{"type":"string","description":"30m,2h,1d"}"#
+    out.push(tool_def("pacemaker_status", "Daemon counts and learning state.", empty, true)?)
+    out.push(tool_def("pacemaker_list_metrics", "List metric names, series counts, label keys.", empty, true)?)
+    out.push(tool_def("pacemaker_query_series", "Recent [ts_ns,value] points (default 20).", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"default\":${DEFAULT_QUERY_POINTS}}},\"required\":[\"name\"]}", true)?)
+    out.push(tool_def("pacemaker_ingest_metric", "Push gauge/counter sample.", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"value\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\",\"enum\":[\"gauge\",\"counter\"],\"default\":\"gauge\"},\"ts_ns\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"name\",\"value\"]}", false)?)
+    out.push(tool_def("pacemaker_list_anomalies", "Recent anomalies (oldest first).", empty, true)?)
+    out.push(tool_def("pacemaker_list_alarms", "List alarms and rules.", empty, true)?)
+    out.push(tool_def("pacemaker_create_alarm", "Create threshold, composite, or runway alarm.", "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"composite\",\"runway\"]},${metric},${labels},\"op\":{\"type\":\"string\",\"enum\":[\"gt\",\"lt\"]},\"threshold\":{\"type\":\"number\"},\"conditions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"metric,op,threshold[,horizon_s]\"},\"combine\":{\"type\":\"string\",\"enum\":[\"and\",\"or\"],\"default\":\"and\"},\"for_s\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"kind\",\"name\"]}", false)?)
+    out.push(tool_def("pacemaker_delete_alarm", "Delete alarm or rule by id.", "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"rule\"],\"default\":\"threshold\"}},\"required\":[\"id\"]}", false)?)
+    out.push(tool_def("pacemaker_snooze_alarm", "Mute rule by fingerprint or id.", "{\"type\":\"object\",\"properties\":{${dur},\"fingerprint\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"duration\"]}", false)?)
+    out.push(tool_def("pacemaker_learning_status", "Learning Mode state.", empty, true)?)
+    out.push(tool_def("pacemaker_start_learning", "Restart silent Learning Mode window.", "{\"type\":\"object\",\"properties\":{${dur}},\"required\":[\"duration\"]}", false)?)
     out
-}
-
-fn get_req(target: str) -> ClientRequest {
-    ClientRequest { method: "GET", target: target.clone(), body: "" }
 }
 
 fn single(move req: ClientRequest) -> Vec<(str, ClientRequest)> {
@@ -126,24 +126,20 @@ fn alarm_request(a: ToolArgs) -> ClientRequest fails { ToolError } {
     if combine != "and" && combine != "or" {
         fail bad_arg("combine must be and or or")
     }
-    let body = "name=${name}&combine=${combine}&for_s=${a.for_s ?? 0u64}"
     for i in 0..conds.len() {
         let c = conds[i].clone()
         if !client_value_ok(c) {
             fail bad_arg("condition '${c}' must be metric,op,threshold[,horizon_s] with no spaces")
         }
         let parts = c.split(",")
-        if parts.len() < 3u64 || !validate_metric_name(parts[0]) {
+        if parts.len() < 3u64 || parts.len() > 4u64 || !validate_metric_name(parts[0]) {
             fail bad_arg("condition must start with a valid metric name: '${c}'")
         }
         if kind == "runway" && (parts[1] != "runway" && parts[1] != "runway_lt") {
             fail bad_arg("runway conditions need op runway or runway_lt: '${c}'")
         }
-        body.push("&c${i}=${c}")
     }
-    let .Some(lf) = label_params(labels) else { fail bad_arg("invalid label key or value") }
-    body.push(lf)
-    ClientRequest { method: "POST", target: "/v1/alarms/rules", body: body }
+    need(client_rule(name, labels, conds, combine == "and", a.for_s ?? 0u64), "rule")?
 }
 
 fn req_list(move raw: Option<Vec<str>>) -> Vec<str> fails { ToolError } {
@@ -157,18 +153,16 @@ fn req_list(move raw: Option<Vec<str>>) -> Vec<str> fails { ToolError } {
 fn snooze_request(a: ToolArgs) -> ClientRequest fails { ToolError } {
     let raw = req_str(a.duration.clone(), "duration")?
     let ttl = parse_duration_secs(raw) catch { _ => fail bad_arg("invalid duration '${raw}' (use e.g. 30m, 2h, 1d)") }
-    let body = "ttl_s=${ttl}"
     if a.fingerprint.clone() is .Some(fp) {
         if !client_value_ok(fp) {
             fail bad_arg("fingerprint contains reserved characters")
         }
-        body.push("&fingerprint=${fp}")
-    } else if a.id.clone() is .Some(rule) {
-        body.push("&id=${rule}")
-    } else {
-        fail bad_arg("snooze needs fingerprint or id")
+        return need(client_snooze(ttl, .Some(fp), .None), "snooze")?
     }
-    ClientRequest { method: "POST", target: "/v1/snooze", body: body }
+    if a.id.clone() is .Some(rule) {
+        return need(client_snooze(ttl, .None, .Some(rule)), "snooze")?
+    }
+    fail bad_arg("snooze needs fingerprint or id")
 }
 
 /// Maps a tool name and its JSON arguments onto labelled local API requests (several for `pacemaker_list_alarms`).
@@ -177,26 +171,26 @@ pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { 
         bad => fail bad_arg("invalid arguments: ${bad.format()}")
     }
     if tool == "pacemaker_status" {
-        return single(get_req("/v1/status"))
+        return single(client_status())
     }
     if tool == "pacemaker_list_metrics" {
         return single(client_metrics())
     }
     if tool == "pacemaker_list_anomalies" {
-        return single(get_req("/v1/anomalies"))
+        return single(client_anomalies())
     }
     if tool == "pacemaker_learning_status" {
-        return single(get_req("/v1/learning"))
+        return single(client_learning())
     }
     if tool == "pacemaker_list_alarms" {
         let out: Vec<(str, ClientRequest)> = []
-        out.push(("alarms", get_req("/v1/alarms")))
-        out.push(("rules", get_req("/v1/alarms/rules")))
+        out.push(("alarms", client_alarms()))
+        out.push(("rules", client_rules()))
         return out
     }
     if tool == "pacemaker_query_series" {
         let name = req_str(a.name.clone(), "name")?
-        return single(need(client_query(name, label_list(a.labels.clone())?, a.n.clone() ?? 60u64), "query")?)
+        return single(need(client_query(name, label_list(a.labels.clone())?, a.n.clone() ?? DEFAULT_QUERY_POINTS), "query")?)
     }
     if tool == "pacemaker_ingest_metric" {
         let name = req_str(a.name.clone(), "name")?
@@ -213,7 +207,7 @@ pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { 
     if tool == "pacemaker_delete_alarm" {
         let id = req_u64(a.id.clone(), "id")?
         if (a.kind.clone() ?? "threshold") == "rule" {
-            return single(ClientRequest { method: "DELETE", target: "/v1/alarms/rules/${id}", body: "" })
+            return single(client_delete_rule(id))
         }
         return single(client_delete_alarm(id))
     }
@@ -223,12 +217,64 @@ pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { 
     if tool == "pacemaker_start_learning" {
         let raw = req_str(a.duration.clone(), "duration")?
         let secs = parse_duration_secs(raw) catch { _ => fail bad_arg("invalid duration '${raw}' (use e.g. 2h or 24h)") }
-        return single(ClientRequest { method: "POST", target: "/v1/learning", body: "secs=${secs}" })
+        return single(need(client_start_learning(secs), "learning window")?)
     }
     fail bad_arg("unknown tool '${tool}'")
 }
 
-/// Joins labelled responses: one call yields its body; several yield an object keyed by label. `ok` requires every status < 400.
+/// Returns the byte index of the closing `]` or `}` matching `s[0]`, or `0` if invalid/not bracketed.
+priv fn matching_close(s: str) -> u64 {
+    if s.is_empty() {
+        return 0u64
+    }
+    let open = s[0..1u64]
+    if open != "[" && open != "{" {
+        return 0u64
+    }
+    let depth = 0u64
+    let in_str = false
+    let esc = false
+    for i in 0..s.len() {
+        let ch = s[i..i + 1u64]
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+        } else if ch == "\"" {
+            in_str = true
+        } else if ch == "[" || ch == "{" {
+            depth += 1u64
+        } else if ch == "]" || ch == "}" {
+            if depth == 0u64 {
+                return 0u64
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+    }
+    0u64
+}
+
+/// Unwraps `{"<label>":<array-or-object>}` to `<array-or-object>` so multi-part replies are flat.
+fn unwrap_keyed_body(label: str, body: str) -> str {
+    let t = body.trim()
+    let prefix = "{${std.json.encode(label)}:"
+    if t.starts_with(prefix) && t.ends_with("}") {
+        let inner = t[prefix.len()..t.len() - 1u64].trim()
+        if inner.len() >= 2u64 && matching_close(inner) == inner.len() - 1u64 {
+            return inner.clone()
+        }
+    }
+    body.clone()
+}
+
+/// Joins labelled responses: one call yields its body; several yield a flat object keyed by label. `ok` requires every status < 400.
 pub fn outcome_of(parts: Vec<(str, ClientResponse)>) -> ToolOutcome {
     let ok = true
     for i in 0..parts.len() {
@@ -244,7 +290,12 @@ pub fn outcome_of(parts: Vec<(str, ClientResponse)>) -> ToolOutcome {
         if i > 0u64 {
             s.push(",")
         }
-        s.push("${std.json.encode(parts[i].0)}:${parts[i].1.body}")
+        let val = if parts[i].1.status < 400u16 {
+            unwrap_keyed_body(parts[i].0, parts[i].1.body)
+        } else {
+            parts[i].1.body.clone()
+        }
+        s.push("${std.json.encode(parts[i].0)}:${val}")
     }
     s.push("}")
     ToolOutcome { ok: ok, body: s }
@@ -272,11 +323,10 @@ pub fn run_local(mut st: ApiState, tool: str, args_raw: str) -> ToolOutcome {
     outcome_of(parts)
 }
 
-/// Converts an outcome into MCP tool content: errors set `isError`, JSON objects also carry `structuredContent`.
+/// Converts an outcome into MCP tool content: errors set `isError`; success returns a single text payload without duplicating JSON in `structuredContent`.
 pub fn to_tool_result(o: ToolOutcome) -> mcp.Tool.Result {
     if !o.ok {
         return mcp.Tool.Result.error(o.body.clone())
     }
-    let obj = mcp.JsonObject.parse(o.body.clone()) catch { _ => return mcp.Tool.Result.text(o.body.clone()) }
-    mcp.Tool.Result { content: [.Text { text: o.body.clone() }], structured: .Some(obj) }
+    mcp.Tool.Result.text(o.body.clone())
 }

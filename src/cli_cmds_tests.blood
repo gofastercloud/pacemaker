@@ -24,6 +24,8 @@ test "verbs are recognised and everything else is not" {
 }
 
 test "query verb maps to pacemaker_query_series with labels and N" {
+    let dflt = verb_call("query", parse_verb_args(argv_of(["query", "cpu"]))?)?
+    assert(dflt.tool == "pacemaker_query_series" && dflt.args.contains("\"n\":20"))
     let argv = argv_of(["query", "cpu", "5", "core=0"])
     let call = verb_call("query", parse_verb_args(argv)?)?
     assert(call.tool == "pacemaker_query_series")

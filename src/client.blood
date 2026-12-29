@@ -22,6 +22,18 @@ pub fn ClientRequest.to_http(r: ClientRequest) -> str {
     "${r.method} ${r.target} HTTP/1.1\r\nHost: pacemaker\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
 }
 
+priv fn req_get(target: str) -> ClientRequest {
+    ClientRequest { method: "GET", target: target.clone(), body: "" }
+}
+
+priv fn req_post(target: str, move body: str) -> ClientRequest {
+    ClientRequest { method: "POST", target: target.clone(), body: body }
+}
+
+priv fn req_delete(target: str) -> ClientRequest {
+    ClientRequest { method: "DELETE", target: target.clone(), body: "" }
+}
+
 /// A value is safe in the form-encoded API when it has no separators, whitespace or escapes.
 pub fn client_value_ok(v: str) -> bool {
     if v.is_empty() {
@@ -36,7 +48,7 @@ pub fn client_value_ok(v: str) -> bool {
     true
 }
 
-fn label_params(labels: Vec<MetricLabel>) -> Option<str> {
+priv fn label_params(labels: Vec<MetricLabel>) -> Option<str> {
     let s = ""
     for i in 0..labels.len() {
         if !validate_metric_name(labels[i].key) || !client_value_ok(labels[i].value) {
@@ -47,56 +59,132 @@ fn label_params(labels: Vec<MetricLabel>) -> Option<str> {
     .Some(s)
 }
 
+priv fn series_body(name: str, labels: Vec<MetricLabel>, extra: str) -> Option<str> {
+    if !validate_metric_name(name) {
+        return .None
+    }
+    let .Some(ls) = label_params(labels) else { return .None }
+    .Some("name=${name}${extra}${ls}")
+}
+
+/// GET /v1/status
+pub fn client_status() -> ClientRequest {
+    req_get("/v1/status")
+}
+
 /// GET /v1/metrics
 pub fn client_metrics() -> ClientRequest {
-    ClientRequest { method: "GET", target: "/v1/metrics", body: "" }
+    req_get("/v1/metrics")
+}
+
+/// GET /v1/anomalies
+pub fn client_anomalies() -> ClientRequest {
+    req_get("/v1/anomalies")
+}
+
+/// GET /v1/alarms
+pub fn client_alarms() -> ClientRequest {
+    req_get("/v1/alarms")
+}
+
+/// GET /v1/alarms/rules
+pub fn client_rules() -> ClientRequest {
+    req_get("/v1/alarms/rules")
+}
+
+/// GET /v1/learning
+pub fn client_learning() -> ClientRequest {
+    req_get("/v1/learning")
+}
+
+/// POST /v1/learning; `.None` when `secs` is outside `1..=API_MAX_LEARN_SECS`.
+pub fn client_start_learning(secs: u64) -> Option<ClientRequest> {
+    if secs == 0u64 || secs > API_MAX_LEARN_SECS {
+        return .None
+    }
+    .Some(req_post("/v1/learning", "secs=${secs}"))
 }
 
 /// GET /v1/query for the last `n` points of a series; `.None` on invalid name/labels.
 pub fn client_query(name: str, labels: Vec<MetricLabel>, n: u64) -> Option<ClientRequest> {
-    if !validate_metric_name(name) {
-        return .None
-    }
-    let .Some(ls) = label_params(labels) else { return .None }
-    .Some(ClientRequest { method: "GET", target: "/v1/query?name=${name}&n=${n}${ls}", body: "" })
+    let .Some(q) = series_body(name, labels, "&n=${n}") else { return .None }
+    .Some(req_get("/v1/query?${q}"))
 }
 
 /// POST /v1/subscriptions
 pub fn client_subscribe(name: str, labels: Vec<MetricLabel>) -> Option<ClientRequest> {
-    if !validate_metric_name(name) {
-        return .None
-    }
-    let .Some(ls) = label_params(labels) else { return .None }
-    .Some(ClientRequest { method: "POST", target: "/v1/subscriptions", body: "name=${name}${ls}" })
+    let .Some(b) = series_body(name, labels, "") else { return .None }
+    .Some(req_post("/v1/subscriptions", b))
 }
 
 /// DELETE /v1/subscriptions/<id>
 pub fn client_unsubscribe(id: u64) -> ClientRequest {
-    ClientRequest { method: "DELETE", target: "/v1/subscriptions/${id}", body: "" }
+    req_delete("/v1/subscriptions/${id}")
 }
 
 /// POST /v1/alarms (`gt` selects `op=gt`, else `lt`); `.None` on invalid name/labels or non-finite threshold.
 pub fn client_alarm(name: str, labels: Vec<MetricLabel>, gt: bool, threshold: f64) -> Option<ClientRequest> {
-    if !validate_metric_name(name) || (threshold - threshold) != 0.0 {
+    if !is_finite_f64(threshold) {
         return .None
     }
-    let .Some(ls) = label_params(labels) else { return .None }
     let op = if gt { "gt" } else { "lt" }
-    .Some(ClientRequest { method: "POST", target: "/v1/alarms", body: "name=${name}&op=${op}&threshold=${threshold}${ls}" })
+    let .Some(b) = series_body(name, labels, "&op=${op}&threshold=${threshold}") else { return .None }
+    .Some(req_post("/v1/alarms", b))
+}
+
+/// POST /v1/alarms/rules for composite or runway rules; `.None` on invalid name/labels/conditions or bounds.
+pub fn client_rule(name: str, labels: Vec<MetricLabel>, conds: Vec<str>, combine_and: bool, for_s: u64) -> Option<ClientRequest> {
+    if conds.len() == 0u64 || conds.len() > ADV_MAX_CONDS || for_s > ADV_MAX_FOR_S {
+        return .None
+    }
+    let comb = if combine_and { "and" } else { "or" }
+    let extra = "&combine=${comb}&for_s=${for_s}"
+    for i in 0..conds.len() {
+        let c = conds[i].clone()
+        if !client_value_ok(c) {
+            return .None
+        }
+        let parts = c.split(",")
+        if parts.len() < 3u64 || parts.len() > 4u64 || !validate_metric_name(parts[0]) {
+            return .None
+        }
+        extra.push("&c${i}=${c}")
+    }
+    let .Some(b) = series_body(name, labels, extra) else { return .None }
+    .Some(req_post("/v1/alarms/rules", b))
+}
+
+/// POST /v1/snooze by `fingerprint` or rule `id`; `.None` on invalid TTL, target, or reserved characters.
+pub fn client_snooze(ttl_s: u64, fingerprint: Option<str>, id: Option<u64>) -> Option<ClientRequest> {
+    if ttl_s == 0u64 || ttl_s > ADV_MAX_FOR_S {
+        return .None
+    }
+    let body = "ttl_s=${ttl_s}"
+    if fingerprint is .Some(fp) {
+        if !client_value_ok(fp) {
+            return .None
+        }
+        body.push("&fingerprint=${fp}")
+    } else if id is .Some(rule) {
+        if rule == 0u64 {
+            return .None
+        }
+        body.push("&id=${rule}")
+    } else {
+        return .None
+    }
+    .Some(req_post("/v1/snooze", body))
 }
 
 /// POST /v1/ingest pushes one custom gauge or counter sample into the local daemon.
 /// Returns `.None` on invalid metric name/labels, non-finite value, or negative counter.
 pub fn client_ingest(name: str, labels: Vec<MetricLabel>, value: f64, is_counter: bool, ts_ns: u64) -> Option<ClientRequest> {
-    if !validate_metric_name(name) || (value - value) != 0.0 {
+    if !is_finite_f64(value) || (is_counter && value < 0.0) {
         return .None
     }
-    if is_counter && value < 0.0 {
-        return .None
-    }
-    let .Some(ls) = label_params(labels) else { return .None }
     let kind = if is_counter { "counter" } else { "gauge" }
-    .Some(ClientRequest { method: "POST", target: "/v1/ingest", body: "name=${name}&type=${kind}&value=${value}&ts=${ts_ns}${ls}" })
+    let .Some(b) = series_body(name, labels, "&type=${kind}&value=${value}&ts=${ts_ns}") else { return .None }
+    .Some(req_post("/v1/ingest", b))
 }
 
 /// POST /v1/ingest convenience helper for a gauge metric.
@@ -111,7 +199,12 @@ pub fn client_push_counter(name: str, labels: Vec<MetricLabel>, value: f64, ts_n
 
 /// DELETE /v1/alarms/<id>
 pub fn client_delete_alarm(id: u64) -> ClientRequest {
-    ClientRequest { method: "DELETE", target: "/v1/alarms/${id}", body: "" }
+    req_delete("/v1/alarms/${id}")
+}
+
+/// DELETE /v1/alarms/rules/<id>
+pub fn client_delete_rule(id: u64) -> ClientRequest {
+    req_delete("/v1/alarms/rules/${id}")
 }
 
 /// Parses a full HTTP response; `.None` when malformed.
