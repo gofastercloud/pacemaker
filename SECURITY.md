@@ -1,57 +1,53 @@
 # Security Policy & Posture
 
-`pacemaker` is a local, single-user observability daemon designed to run unprivileged without OAuth tokens, cloud credentials, or external orchestrator dependencies. This document records the **implemented** controls in HEAD (`d7c87ff`) separately from **open Carbon review findings** that require remediation.
+**Telltale** (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is a local, single-user observability daemon designed to run unprivileged without OAuth credentials, cloud accounts, or external orchestrator dependencies. This document describes the **implemented security controls** in the v0.3.0 codebase alongside current operational caveats.
 
-## Capability & Dependency Surface
+## Capability, FFI & Dependency Surface
 
-Declared in [`package.blood`](package.blood) (toolchain Blood `0.0.25+`):
+Declared in [`package.blood`](package.blood) (toolchain Blood `0.0.25+`, package `bordersquirrel_telltale`):
 
 - **Capabilities (`caps` / `test_caps`):** `.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Stdio`
-- **Dependencies (`deps`):** first-party Blood packages only — `mcp`, `mcp.stdio` (requires `.Stdio`), `toml` (plus transitive `jsonrpc`, all hash-pinned with BLAKE3 in [`package.lock`](package.lock))
-- **Zero credential access:** AI harness collectors (`src/harness_usage.blood`) invoke only public CLI stats commands (`agy usage --json`, `opencode stats --days N --json`) or read local `.jsonl` session logs (`--claude-dir` / `$HOME/.claude/projects`). All harness collectors are disabled by default.
+- **Read-only OS probe FFI (`ffi.symbols`):** `statvfs`, `sysctlbyname`, `mach_host_self`, `host_statistics64`, `getloadavg` — owner-approved read-only kernel queries replacing shell subprocess forks where available.
+- **Dependencies (`deps`):** zero external third-party packages. Only first-party Blood packages — `mcp`, `mcp.stdio` (requires `.Stdio`), and `toml` (plus transitive `jsonrpc`), all BLAKE3-pinned in [`package.lock`](package.lock).
+- **Zero credential access:** opt-in AI harness collectors (`src/harness_usage.blood`) invoke only public CLI stats commands or read local `.jsonl` session logs (`--claude-dir` / `$HOME/.claude/projects`). All harness collectors are disabled by default.
 
 ## Implemented Controls
 
 | Control | Mechanism | Source |
 | --- | --- | --- |
-| State directory hardening | `check_state_dir` rejects symlinks (`st.kind == .Symlink`), non-directories, and any mode other than exact `0700` (`(st.mode & 511u16) != 448u16`). New directories are created with `create_dir_mode(dir, 448u32)`. | `src/config.blood` |
-| Durable `0600` atomic state writes | `state_write_atomic` writes `runtime.state` and `learning.state` via `std.sys.AtomicFile.create(path, 384u32)` (`0600`), calls `abort()` on write failure, and commits with `SyncMode.Ordered`. `state_read_text` verifies the target is a regular non-symlink file. | `src/config.blood`, `src/learning.blood` |
-| `0700` UDS API listener | `ApiServer.start` refuses existing non-socket paths (`s.kind != .Other`), unlinks stale sockets, creates the socket with `Unix.listen_with_mode(p, 16, 448u32)` (`0700`), and verifies `peer.uid() == my_uid` on accepted connections. | `src/api_http.blood` |
-| UDS notifier peer verification | `notify_uds_line_with_uid` checks `lstat` (rejects symlinks and non-sockets), connects natively via `std.sys.Unix` (no `sh -c nc -U` shell-out), and closes immediately on `peer.uid()` mismatch or lookup error. `notify_uds_line` fails closed when self-UID lookup fails. | `src/probe.blood` |
-| Loopback-only local API TCP | `ApiServer.start` binds `PACEMAKER_API_HTTP_PORT` exclusively to `std.sys.SocketAddr.localhost(port)` (`127.0.0.1`). | `src/api_http.blood` |
-| Bounded OS probe subprocesses | `run_cmd_stdout_bounded` uses `std.sys.spawn_io` with `stdin: .Null`, `stderr: .Null`, `own_group: true`, `reset_sigpipe: true`, a single end-to-end deadline (`DEFAULT_PROBE_TIMEOUT_MS = 5000`), stdout cap (`DEFAULT_PROBE_MAX_BYTES = 262144`), and `child.abort()` on timeout/overflow. `df -k --` and `du -sk --` pass `--` to block option injection. | `src/probe.blood` |
-| Bounded `/proc` and cgroup reads | `read_text_bounded` reads host files in `8 KiB` chunks up to `DEFAULT_PROBE_MAX_BYTES`. | `src/probe.blood` |
-| Bounded Prometheus HTTP I/O | `recv_http_head_fd` (`8192` byte cap, `50 ms` deadline, `128` polls) and `send_all_fd` (`50 ms` deadline, `128` `WouldBlock` retries, fails closed on error) prevent silent/slow clients from stalling the daemon loop. | `src/metrics_http.blood` |
-| Strict metric/label validation | `validate_metric_name` (`[a-zA-Z_:][a-zA-Z0-9_:]*`), `validate_label_key` (`[a-zA-Z_][a-zA-Z0-9_]*`), duplicate-key rejection, escaped canonical series keys (`escape_label_value`), Prometheus label escaping (`prom_escape`), and `is_finite_f64` / non-negative counter enforcement. | `src/registry_schema.blood`, `src/ingest.blood`, `src/metrics_http.blood` |
-| Strict TOML configuration | `parse_file_config` delegates to 1P Blood `pkg/toml` with explicit key allow-lists (`check_entries`), finite-float checks (`is_finite`), metric-name checks, and `API_MAX_ENTRIES` caps. | `src/config.blood` |
-| Bounded client response buffer | `daemon_call` caps replies at `DAEMON_MAX_RESPONSE_BYTES = 4194304` (4 MiB). | `src/mcp_client.blood` |
+| Fail-closed UID lookup | `current_uid_checked()` fails closed with `PacemakerError` (never falls back to root UID `0`) if `Unix.pair()` or `Unix.peer()` fails. | `src/api_http_guard.blood`, `src/api_http.blood` |
+| `0700` UDS listener & owner/symlink checks | `check_uds_mode`, `check_uds_stat`, `verify_existing_uds_ok`, and `verify_created_uds` explicitly reject symlinks, non-sockets, unexpected owners, and non-`0700` modes. Listener binds via `Unix.listen_with_mode(..., 448u32)` and checks `peer.uid()` on accept. | `src/api_http_guard.blood`, `src/api_http.blood` |
+| UDS client & notifier peer verification | `daemon_call` and `notify_uds_line_with_uid` verify non-symlink socket type via `lstat`, connect natively via `std.sys.Unix` (no shell-outs), and close immediately on `peer.uid()` mismatch or lookup failure. Replies in `daemon_call` are capped at `4 MiB`. | `src/mcp_client.blood`, `src/probe.blood` |
+| State directory & `0600` atomic writes | `check_state_dir` rejects symlinks, non-directories, and any mode other than exact `0700`. `state_write_atomic` writes `runtime.state` and `learning.state` via `std.sys.AtomicFile.create(path, 384u32)` (`0600`), calls `abort()` on failure, and commits with `SyncMode.Ordered`. | `src/config.blood`, `src/learning.blood` |
+| Loopback CSRF & DNS-rebinding guard | `check_loopback_csrf` validates `Host`, `Origin`, and `Sec-Fetch-Site` on loopback HTTP routes (`127.0.0.1` only), failing closed if `listener_local_port` cannot determine the bound port (never falls back to port `0`). | `src/api_http_guard.blood`, `src/api_http.blood` |
+| Metric namespace isolation & AuthN/AuthZ | `POST /v1/ingest` unconditionally enforces `<namespace>_<name>` (`[a-z][a-z0-9]{1,23}_`, `400` if unnamespaced) and reserves built-in prefixes (`host_`, `telltale_`, `gpu_`, `cgroup_`, `harness_`, `proc_`, `sys_`, `403` on spoof attempts). Per-namespace `max_series` defaults to `64` within the global `256` cap. `[[ingest.namespaces]]` grants enforce `read`/`write`/`read_write`/`*` scopes, `uids` (`SO_PEERCRED`), and constant-time SHA-256 `credential_sha256` matching (plaintext credentials are never stored or logged). Denials increment `telltale_ingest_auth_denied_total{reason}`. | `src/ingest_auth.blood`, `src/ingest_auth_crypto.blood`, `src/api_routes.blood`, `src/metrics_http.blood` |
+| Byte-accurate bounded HTTP wire I/O | `api_read_request` tracks raw byte lengths (avoiding lossy UTF-8 truncation) up to `API_MAX_REQUEST = 16384`. Shared `http_wire` enforces `8192`-byte header caps, `50 ms` read/write deadlines, and `128` poll/retry limits on both `ApiServer` and `MetricsServer`. | `src/api_http_guard.blood`, `src/http_wire.blood`, `src/metrics_http.blood` |
+| Strict input, label & timestamp bounds | `MAX_METRIC_NAME_LEN = 128`, `MAX_LABEL_KEY_LEN = 64`, `MAX_LABEL_VALUE_LEN = 256`, `MAX_LABELS_PER_SERIES = 16`, `API_MAX_PARAMS = 64`, percent-decoding via `std.url.decode_component`, duplicate-label rejection, escaped canonical keys, Prometheus label escaping, finite-float checks, non-negative monotonic counter enforcement, and `std.sys.Clock.now()` default when `ts_ns == 0`. | `src/registry_schema.blood`, `src/api.blood`, `src/ingest.blood`, `src/main.blood` |
+| Strict TOML configuration | `parse_file_config` delegates to first-party Blood `pkg/toml` with explicit key allow-lists, finite-float checks, namespace/grant validation, and `API_MAX_ENTRIES` caps. | `src/config.blood` |
+| Zero-fork native probes & bounded subprocesses | Read-only native probes (`src/probe_native.blood`) fail closed to `.None` on swap/sysctl failure and avoid double-counting purgeable/external pages. Subprocess fallbacks and `du` runs (`src/probe_cmd.blood`, `src/probe_du.blood`) enforce `stdin/stderr: .Null`, `own_group: true`, `reset_sigpipe: true`, `--` option termination, `5 s` timeout, `256 KiB` stdout cap, and graceful handling of transient `ENOENT`/`du` exit `1`. Harness collectors use bounded execution and reads. | `src/probe_native.blood`, `src/probe_cmd.blood`, `src/probe_du.blood`, `src/harness_usage.blood` |
+| Read-only WebUI & strict CSP | Embedded `<28 KiB` single-page WebUI (`GET /`, `GET /ui`) loads zero external CDN assets, never exposes write credentials, and sets strict `WEBUI_CSP` (`default-src 'none'; connect-src 'self'; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY`. | `src/webui.blood`, `src/webui_custom.blood`, `src/api_http.blood` |
+| SDK transport-level Bearer guard | All four generated SDKs (`sdk/python`, `sdk/typescript`, `sdk/go`, `sdk/rust`) refuse `bearer_cred` over cleartext non-loopback `http://`, embedded userinfo/query/fragment URLs, or CR/LF characters. Validation checks actual socket transport fields (`scheme`, `host`, `port`, `uds_path`) at construction and before every request. Verified by `scripts/gen_sdk.py --self-test`. | `scripts/sdk_render_*.py`, `sdk/*` |
+| SSE anomaly parity | `format_anomaly_event` emits `labels`, `welford_z`, `ewma_mean`, and `mad_z` on live `ingest_anomaly` SSE frames, ensuring accurate per-series anomaly badges in the WebUI and SSE consumers. | `src/ingest.blood` |
 
-## Open Carbon Review Findings
+## Current Caveats & Operational Notes
 
-> [!WARNING]
-> The items below are **not yet remediated** in HEAD (`d7c87ff`). Operators exposing loopback TCP endpoints or enabling opt-in harness collectors must treat them as active risks until the corresponding SDRs land.
-
-| ID | Severity | Finding | Current Code | Target Remediation |
-| --- | --- | --- | --- | --- |
-| `SEC-01` | High | **Fail-open UID lookup & unverified UDS client.** `current_uid()` returns `0u32` (root) if `Unix.pair()` or `Unix.peer()` fails, risking privileged peer bypass. `daemon_call` does not check `lstat` (symlink) or server `peer.uid()`. `ApiServer.start` should explicitly reject `.Symlink` with a dedicated error. | `src/api_http.blood` (`current_uid`, `ApiServer.start`), `src/mcp_client.blood` (`daemon_call`) | [`SDR-001`](docs/sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
-| `SEC-02` | High | **Missing loopback CSRF / DNS-rebinding protection.** Neither `api_http.blood` nor `metrics_http.blood` inspects `Host`, `Origin`, or `Sec-Fetch-Site`. A malicious browser tab can issue cross-origin requests to `127.0.0.1:<port>` (including `POST /v1/ingest`, `POST /v1/alarms`, `POST /v1/learning`, `POST /v1/snooze`, and `GET /v1/events`). `MetricsServer.bind` also accepts non-loopback `PACEMAKER_METRICS_ADDR` (e.g. `0.0.0.0:9408`) without explicit opt-in guard. | `src/api_http.blood`, `src/metrics_http.blood` | [`SDR-002`](docs/sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `SEC-03` | Medium | **Unbounded label/param dimensions & `ts=0` default.** `registry_schema.blood` checks syntax and duplicates but does not cap metric-name length, label count per series, or label key/value byte lengths. `api.blood` `parse_params` does not cap parameter count; `create_alarm` and `parse_cond` do not verify finite floats; omitted `ts` on `POST /v1/ingest` defaults to `0u64` instead of `Clock.now()`. `state_read_text` uses unbounded `Fs.read_text`. | `src/registry_schema.blood`, `src/api.blood`, `src/config.blood` | [`SDR-002`](docs/sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md), [`SDR-001`](docs/sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
-| `SEC-04` | Medium | **Unbounded harness subprocesses & JSONL reads.** `run_harness_cmd` invokes `std.sys.Process.run` with no timeout, output cap, or process-group abort. `collect_claude_jsonl` uses unbounded `walk_dir` and `std.sys.Fs.read_text`. | `src/harness_usage.blood` | [`SDR-002`](docs/sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `SEC-05` | Medium | **Unbounded single-read / unretried write on Local API.** `api_http.blood` `serve_conn` performs a single `Fs.read_some` without a bounded header/body loop and ignores partial/`WouldBlock` write outcomes. | `src/api_http.blood` | [`SDR-002`](docs/sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `SEC-06` | Low | **Form-encoding and anomaly-shape edge cases.** `parse_params` splits on `=` without percent-decoding, truncating values containing `=`. `api.blood` `ingest_request` buffers an `ingest_anomaly` payload lacking `welford_z`, `ewma_mean`, and `mad_z` (diverging from `ingest.blood` and `docs/api-schema.json`). | `src/api.blood` | [`ADR-002`](docs/adr/ADR-002-1p-toml-and-compact-mcp-payloads.md), [`docs/api-schema.json`](docs/api-schema.json) |
+- **Unconfigured loopback reads:** When zero `[[ingest.namespaces]]` grants exist, unauthenticated loopback `GET /metrics` receives a read-only all-access principal so local scraping works out of the box. Configure `[[ingest.namespaces]]` grants to require SHA-256 credential grants on all `/metrics` and `/v1/*` reads.
+- **Rust SDK TLS:** Rust `std` does not bundle TLS. `sdk/rust` accepts `https://` URLs with `bearer_cred` and fails closed when attempting a raw socket without an external TLS adapter. Use `uds_path`, loopback HTTP, or a local TLS-terminating proxy.
+- **Buffered `GET /v1/anomalies` ingest shape:** Live SSE `ingest_anomaly` frames include `labels`, `welford_z`, `ewma_mean`, and `mad_z`; the buffered `GET /v1/anomalies` copy currently omits the three statistical z-score fields (documented in [`docs/API.md`](docs/API.md)).
+- **Default per-namespace series quota:** All custom namespaces default to `max_series = 64` within the global `256` custom series cap. Raising `[[ingest.namespaces]].max_series` (up to `256`) requires explicit configuration.
 
 ## Operational Hardening Guidance
 
-- Prefer `PACEMAKER_API_UDS` inside a `0700` user-owned directory over `PACEMAKER_API_HTTP_PORT`.
-- Always bind `PACEMAKER_METRICS_ADDR` / `prometheus_bind` to loopback (`127.0.0.1:9408`) unless fronted by an authenticated reverse proxy with TLS.
-- Keep `state_dir` dedicated to `pacemaker` with permissions `0700` (never `/tmp` shared directories or symlinks).
-- Leave `--harness` disabled unless you explicitly intend to run local `agy`/`opencode` CLIs or read `$HOME/.claude/projects`.
-- Never place secrets in metric names, label values, alarm names, or `pacemaker.toml` (all except `state_dir` internals may appear in `/v1/*`, `/metrics`, SSE streams, or MCP responses).
+- Prefer `TELLTALE_API_UDS` inside a dedicated mode `0700` user-owned directory (never `/tmp` or symlinks) over `TELLTALE_API_HTTP_PORT`.
+- Always bind `TELLTALE_METRICS_ADDR` / `prometheus_bind` to loopback (`127.0.0.1:9408`) unless fronted by an authenticated TLS reverse proxy.
+- Configure explicit `[[ingest.namespaces]]` grants with least-privilege `scopes` and SHA-256 `credential_sha256` digests whenever multiple local apps or remote proxies push metrics.
+- Leave `--harness` disabled unless you explicitly intend to run local CLI stats commands or read `$HOME/.claude/projects`.
+- Never place credentials in metric names, label values, alarm names, or `telltale.toml`.
 
 ## Reporting Vulnerabilities
 
-Do not file public issues with exploit payloads, credential fragments, or private host logs. Report security issues privately to the repository maintainers with:
+Do not file public issues containing exploit payloads, credentials, or private host logs. Report security issues privately to the `gofastercloud/telltale` maintainers with:
 
-1. Affected commit or version (`pacemaker --version`), OS, and Blood toolchain version.
-2. Exact component (`src/<file>.blood`), reproduction steps, and minimal non-sensitive fixture.
+1. Affected commit or version (`telltale --version`), OS, and Blood toolchain version.
+2. Exact component (`src/<file>.blood`, `scripts/<file>.py`, or `sdk/<lang>`), reproduction steps, and minimal non-sensitive fixture.
 3. Impact assessment relative to the trust boundaries in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
