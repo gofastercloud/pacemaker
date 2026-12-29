@@ -47,6 +47,8 @@ pub struct ApiState {
     pub anomalies: Vec<str>,
     pub learn: LearningStatus,
     pub learn_req_secs: u64,
+    pub started_ns: u64,
+    pub now_ns: u64,
 }
 
 /// Router response.
@@ -58,7 +60,25 @@ pub struct ApiResponse {
 
 pub fn ApiState.new(move registry: MetricRegistry) -> ApiState {
     let learn = LearningStatus { learning_enabled: false, learning_ready: true, samples: 0u64, remaining_s: 0u64 }
-    ApiState { registry: registry, ingest: IngestEngine.with_defaults(), subs: [], alarms: [], adv: AdvEngine.new(), next_id: 1u64, anomalies: [], learn: learn, learn_req_secs: 0u64 }
+    ApiState { registry: registry, ingest: IngestEngine.with_defaults(), subs: [], alarms: [], adv: AdvEngine.new(), next_id: 1u64, anomalies: [], learn: learn, learn_req_secs: 0u64, started_ns: 0u64, now_ns: 0u64 }
+}
+
+/// Creates an `ApiState` anchored at a caller-supplied start instant (`started_ns`).
+pub fn ApiState.new_at(move registry: MetricRegistry, started_ns: u64) -> ApiState {
+    let st = ApiState.new(move registry)
+    st.started_ns = started_ns
+    st.now_ns = started_ns
+    st
+}
+
+/// Advances the clock instant used for `GET /healthz` uptime (anchors `started_ns` on first non-zero call if unset).
+pub fn ApiState.record_clock(mut st: ApiState, now_ns: u64) {
+    if st.started_ns == 0u64 && now_ns > 0u64 {
+        st.started_ns = now_ns
+    }
+    if now_ns > st.now_ns {
+        st.now_ns = now_ns
+    }
 }
 
 /// Buffers one anomaly event (pre-encoded JSON), dropping the oldest beyond `API_MAX_ANOMALIES`.
@@ -232,6 +252,28 @@ fn status_json(st: ApiState) -> str {
     "{\"metrics\":${metrics},\"subscriptions\":${st.subs.len()},\"alarms\":${st.alarms.len()},\"rules\":${st.adv.rules.len()},\"anomalies\":${st.anomalies.len()},\"learning\":${std.json.encode(st.learn)}}"
 }
 
+/// Liveness and telemetry summary (`GET /healthz`) for both UDS and loopback HTTP.
+fn healthz_json(st: ApiState) -> str {
+    let series = st.registry.series_count()
+    let samples = 0u64
+    for i in 0..st.registry.rings.len() {
+        samples += st.registry.rings[i].total_pushed
+    }
+    let uptime_s = if st.started_ns > 0u64 && st.now_ns > st.started_ns {
+        (st.now_ns - st.started_ns) / 1000000000u64
+    } else {
+        0u64
+    }
+    let alarms_firing = 0u64
+    for i in 0..st.alarms.len() {
+        if st.alarms[i].firing { alarms_firing += 1u64 }
+    }
+    for i in 0..st.adv.rules.len() {
+        if st.adv.rules[i].firing { alarms_firing += 1u64 }
+    }
+    "{\"status\":\"ok\",\"uptime_s\":${uptime_s},\"series\":${series},\"samples\":${samples},\"alarms_firing\":${alarms_firing},\"learning\":${std.json.encode(st.learn)}}"
+}
+
 /// Buffered anomaly events, oldest first (`GET /v1/anomalies`).
 fn anomalies_json(st: ApiState) -> str {
     let s = "{\"anomalies\":["
@@ -282,7 +324,7 @@ pub fn handle_request(mut st: ApiState, method: str, target: str, body: str) -> 
     if parse_params_into(mut ps, body) is .Some(err) {
         return err_reply(400u16, err)
     }
-    if method == "GET" && path == "/metrics" { return reply(200u16, st.ingest.render_prometheus()) }
+    if public_route(st, method, path) is .Some(r) { return r }
     if method == "POST" && path == "/v1/ingest" { return ingest_request(mut st, ps) }
     if method == "GET" && path == "/v1/metrics" { return reply(200u16, metrics_json(st.registry)) }
     if ops_route(mut st, method, path, ps) is .Some(r) { return r }

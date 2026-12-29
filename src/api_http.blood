@@ -48,9 +48,12 @@ fn reason_of(status: u16) -> str {
     if status == 200u16 { "OK" } else if status == 201u16 { "Created" } else if status == 400u16 { "Bad Request" } else if status == 404u16 { "Not Found" } else if status == 405u16 { "Method Not Allowed" } else if status == 429u16 { "Too Many Requests" } else { "Error" }
 }
 
-/// Serializes a response with `Connection: close`.
+/// Serializes a response with `Connection: close` and strict security headers.
 pub fn format_http_response(r: ApiResponse) -> str {
-    "HTTP/1.1 ${r.status} ${reason_of(r.status)}\r\nContent-Type: application/json\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
+    if r.status == 200u16 && r.body.starts_with("<!doctype html>") {
+        return webui_http_response_body(r.body)
+    }
+    "HTTP/1.1 ${r.status} ${reason_of(r.status)}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
 }
 
 /// SSE handshake header.
@@ -168,8 +171,9 @@ fn accept_some(mut st: ApiState, mut srv: ApiServer, raw: i32, check_uid: Option
     let _ = std.os.into_raw(move listener)
 }
 
-/// One non-blocking service pass: accepts pending clients (same-UID only on UDS) then pushes SSE events.
-pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+/// One non-blocking service cycle that accepts pending clients (same-UID only on UDS) then pushes SSE events.
+pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    st.record_clock(std.sys.Clock.now())
     if srv.uds >= 0 {
         accept_some(mut st, mut srv, srv.uds, .Some(my_uid))
     }

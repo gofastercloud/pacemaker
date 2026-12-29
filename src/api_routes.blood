@@ -237,6 +237,22 @@ fn learning_route(mut st: ApiState, method: str, ps: Vec<(str, str)>) -> Option<
     .Some(reply(202u16, "{\"accepted\":true,\"secs\":${secs}}"))
 }
 
+/// Public liveness, WebUI, and Prometheus scrape routes (`/healthz`, `/`, `/ui`, `/metrics`).
+fn public_route(st: ApiState, method: str, path: str) -> Option<ApiResponse> {
+    if path == "/healthz" {
+        if method == "GET" { return .Some(reply(200u16, healthz_json(st))) }
+        return .Some(err_reply(405u16, "method not allowed"))
+    }
+    if is_webui_path(path) {
+        if method == "GET" { return .Some(reply(200u16, render_webui_html())) }
+        return .Some(err_reply(405u16, "method not allowed"))
+    }
+    if method == "GET" && path == "/metrics" {
+        return .Some(reply(200u16, st.ingest.render_prometheus()))
+    }
+    .None
+}
+
 /// Status, anomaly buffer, and Learning Mode routes (used by `pacemaker status|learn|mcp`).
 fn ops_route(mut st: ApiState, method: str, path: str, ps: Vec<(str, str)>) -> Option<ApiResponse> {
     if method == "GET" && path == "/v1/status" { return .Some(reply(200u16, status_json(st))) }

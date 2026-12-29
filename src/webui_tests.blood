@@ -1,0 +1,191 @@
+/// Deterministic unit and transport tests for Pacemaker WebUI and GET /healthz (no sleeps).
+namespace pacemaker
+
+fn make_ui_state() -> ApiState {
+    let st = ApiState.new_at(MetricRegistry.with_defaults(), 10000000000u64)
+    let base = 10000000000u64
+    // Sample timestamps intentionally span 1000s, distinct from the clock-derived uptime.
+    st.registry.record("host_cpu_busy_pct", [], base, 22.5) catch { _ => assert(false) }
+    st.registry.record("host_cpu_busy_pct", [], base + 1000000000000u64, 38.0) catch { _ => assert(false) }
+    st.registry.record("host_load_1m", [], base + 1000000000000u64, 1.25) catch { _ => assert(false) }
+    st.registry.record("host_mem_free_pct", [], base + 1000000000000u64, 61.5) catch { _ => assert(false) }
+    st.registry.record("host_swap_used_pct", [], base + 1000000000000u64, 4.0) catch { _ => assert(false) }
+    st.record_clock(base + 42000000000u64)
+    st
+}
+
+test "healthz route returns exact status summary JSON and rejects non-GET" {
+    let st = make_ui_state()
+    st.learn = LearningStatus { learning_enabled: true, learning_ready: false, samples: 7u64, remaining_s: 120u64 }
+    let _ = handle_request(mut st, "POST", "/v1/alarms", "name=host_cpu_busy_pct&op=gt&threshold=30")
+    let _ = collect_events(mut st)
+    let r = handle_request(mut st, "GET", "/healthz", "")
+    assert(r.status == 200u16)
+    assert(r.body.contains("\"status\":\"ok\""))
+    assert(r.body.contains("\"uptime_s\":42"))
+    assert(r.body.contains("\"series\":4"))
+    assert(r.body.contains("\"samples\":5"))
+    assert(r.body.contains("\"alarms_firing\":1"))
+    assert(r.body.contains("\"learning\":{"))
+    assert(r.body.contains("\"learning_enabled\":true"))
+    assert(r.body.contains("\"remaining_s\":120"))
+    assert(handle_request(mut st, "POST", "/healthz", "").status == 405u16)
+}
+
+test "healthz uptime uses start instant, not sample timestamps" {
+    // Empty state with unset clock reports 0.
+    let st0 = ApiState.new(MetricRegistry.with_defaults())
+    let r0 = handle_request(mut st0, "GET", "/healthz?check=1", "")
+    assert(r0.status == 200u16)
+    assert(r0.body.contains("\"status\":\"ok\""))
+    assert(r0.body.contains("\"uptime_s\":0"))
+    assert(r0.body.contains("\"series\":0"))
+    assert(r0.body.contains("\"samples\":0"))
+    assert(r0.body.contains("\"alarms_firing\":0"))
+
+    // Samples spanning 500s without a recorded clock still report uptime 0.
+    st0.registry.record("host_cpu_busy_pct", [], 1000000000u64, 10.0) catch { _ => assert(false) }
+    st0.registry.record("host_cpu_busy_pct", [], 501000000000u64, 20.0) catch { _ => assert(false) }
+    assert(handle_request(mut st0, "GET", "/healthz", "").body.contains("\"uptime_s\":0"))
+
+    // Empty rings still report elapsed uptime from started_ns.
+    let st1 = ApiState.new_at(MetricRegistry.with_defaults(), 10000000000u64)
+    st1.record_clock(5000000000u64) // Clock regression must not underflow.
+    assert(handle_request(mut st1, "GET", "/healthz", "").body.contains("\"uptime_s\":0"))
+    st1.record_clock(135000000000u64)
+    let r1 = handle_request(mut st1, "GET", "/healthz", "")
+    assert(r1.body.contains("\"uptime_s\":125"))
+    assert(r1.body.contains("\"series\":0"))
+    assert(r1.body.contains("\"samples\":0"))
+}
+
+test "webui HTML is under 20KB, zero-CDN, and matches BorderSquirrel palette" {
+    let html = render_webui_html()
+    assert(html.starts_with("<!doctype html>"))
+    assert(html.len() > 1000u64)
+    assert(html.len() < WEBUI_MAX_BYTES)
+    assert(html.contains(BS_BG_OBSIDIAN))
+    assert(html.contains(BS_ACCENT_CRIMSON))
+    assert(html.contains(BS_ACCENT_CHERENKOV))
+    assert(html.contains("oklch("))
+    assert(html.contains("prefers-reduced-motion"))
+    assert(html.contains("aria-label=\"BorderSquirrel Pacemaker\""))
+    assert(html.contains("CPU Busy"))
+    assert(html.contains("Load Avg"))
+    assert(html.contains("RAM Free"))
+    assert(html.contains("Swap Used"))
+    assert(html.contains("Disk Free"))
+    assert(html.contains("Alarms Firing"))
+    assert(html.contains("learn-badge"))
+    assert(html.contains("/healthz"))
+    assert(html.contains("/v1/metrics"))
+    assert(html.contains("/v1/query"))
+    assert(html.contains("/v1/events"))
+    assert(html.contains("/v1/alarms"))
+    assert(!html.contains("://"))
+    assert(!html.contains("cdn."))
+}
+
+test "webui routes / and /ui and emits strict CSP, nosniff, and DENY headers" {
+    let st = make_ui_state()
+    let r_root = handle_request(mut st, "GET", "/", "")
+    let r_ui = handle_request(mut st, "GET", "/ui?tab=overview", "")
+    assert(r_root.status == 200u16 && r_root.body == r_ui.body)
+    assert(handle_request(mut st, "POST", "/", "").status == 405u16)
+    assert(handle_request(mut st, "DELETE", "/ui", "").status == 405u16)
+    assert(handle_request(mut st, "GET", "/missing", "").status == 404u16)
+
+    let wire = format_http_response(r_root)
+    assert(wire.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(wire.contains("Content-Type: text/html; charset=utf-8\r\n"))
+    assert(wire.contains("Content-Security-Policy: ${WEBUI_CSP}\r\n"))
+    assert(wire.contains("X-Content-Type-Options: nosniff\r\n"))
+    assert(wire.contains("X-Frame-Options: DENY\r\n"))
+    assert(wire.contains("Referrer-Policy: no-referrer\r\n"))
+    assert(wire.contains("Content-Length: ${r_root.body.len()}\r\n"))
+
+    let h_wire = format_http_response(handle_request(mut st, "GET", "/healthz", ""))
+    assert(h_wire.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(h_wire.contains("Content-Type: application/json\r\n"))
+    assert(h_wire.contains("X-Content-Type-Options: nosniff\r\n"))
+    assert(h_wire.contains("X-Frame-Options: DENY\r\n"))
+}
+
+fn read_all_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } {
+    let out = ""
+    for _i in 0..32u64 {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        out.push(std.text.from_utf8_lossy(buf.view_of()))
+    }
+    out
+}
+
+fn tcp_roundtrip(port: u16, req: str, mut st: ApiState, mut srv: ApiServer, uid: u32) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let cl = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return "" }
+    std.sys.Fs.write_all(cl, std.bytes.of_str(req).view_of()) catch { _ => () }
+    srv.pump(mut st, uid)
+    let out = read_all_fd(cl)
+    let _ = std.sys.Fs.close(move cl) catch { _ => () }
+    out
+}
+
+test "healthz and webui are served over both UDS and loopback HTTP" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-webui-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .Some(0u16)) catch {
+            _ => {
+                assert(false)
+                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+            }
+        }
+        let listener = std.os.from_raw(srv.http)
+        let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+        srv.http = std.os.into_raw(move listener)
+        assert(port > 0u16)
+
+        let now_ns = std.sys.Clock.now()
+        let start_ns = if now_ns > 42000000000u64 { now_ns - 42000000000u64 } else { 1u64 }
+        let st = ApiState.new_at(MetricRegistry.with_defaults(), start_ns)
+        st.registry.record("host_cpu_busy_pct", [], 10000000000u64, 22.5) catch { _ => assert(false) }
+        st.registry.record("host_cpu_busy_pct", [], 1010000000000u64, 38.0) catch { _ => assert(false) }
+        st.registry.record("host_load_1m", [], 1010000000000u64, 1.25) catch { _ => assert(false) }
+        st.registry.record("host_mem_free_pct", [], 1010000000000u64, 61.5) catch { _ => assert(false) }
+        st.registry.record("host_swap_used_pct", [], 1010000000000u64, 4.0) catch { _ => assert(false) }
+        let uid = current_uid()
+
+        // UDS /healthz
+        let uc = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(uc, std.bytes.of_str("GET /healthz HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump(mut st, uid)
+        let u_resp = read_all_fd(uc)
+        let _ = std.sys.Fs.close(move uc) catch { _ => () }
+        assert(u_resp.starts_with("HTTP/1.1 200 OK") && u_resp.contains("\"status\":\"ok\"") && (u_resp.contains("\"uptime_s\":42") || u_resp.contains("\"uptime_s\":43")) && !u_resp.contains("\"uptime_s\":1000"))
+
+        // UDS /ui
+        let uc2 = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(uc2, std.bytes.of_str("GET /ui HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump(mut st, uid)
+        let u_ui = read_all_fd(uc2)
+        let _ = std.sys.Fs.close(move uc2) catch { _ => () }
+        assert(u_ui.starts_with("HTTP/1.1 200 OK") && u_ui.contains("Content-Security-Policy:") && u_ui.contains("<!doctype html>"))
+
+        // Loopback HTTP /healthz and /
+        let h_resp = tcp_roundtrip(port, "GET /healthz HTTP/1.1\r\n\r\n", mut st, mut srv, uid)
+        assert(h_resp.starts_with("HTTP/1.1 200 OK") && h_resp.contains("\"status\":\"ok\"") && h_resp.contains("\"samples\":5"))
+        let w_resp = tcp_roundtrip(port, "GET / HTTP/1.1\r\n\r\n", mut st, mut srv, uid)
+        assert(w_resp.starts_with("HTTP/1.1 200 OK") && w_resp.contains("text/html; charset=utf-8") && w_resp.contains("</html>"))
+
+        // Unanchored ApiState gets started_ns set on first pump and reports uptime 0.
+        let st_fresh = ApiState.new(MetricRegistry.with_defaults())
+        st_fresh.registry.record("host_cpu_busy_pct", [], 1000000000u64, 10.0) catch { _ => assert(false) }
+        st_fresh.registry.record("host_cpu_busy_pct", [], 501000000000u64, 20.0) catch { _ => assert(false) }
+        let f_resp = tcp_roundtrip(port, "GET /healthz HTTP/1.1\r\n\r\n", mut st_fresh, mut srv, uid)
+        assert(f_resp.starts_with("HTTP/1.1 200 OK") && f_resp.contains("\"uptime_s\":0") && f_resp.contains("\"samples\":2"))
+
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}
