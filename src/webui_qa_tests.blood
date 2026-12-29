@@ -1,0 +1,389 @@
+/// Automated visual, accessibility (a11y), responsive layout, and runtime DOM QA harness
+/// for the Telltale BDS WebUI (zero sleeps, zero CDN, deterministic Node DOM verification).
+namespace pacemaker
+
+fn qa_extract_between(src: str, start_tok: str, end_tok: str) -> str {
+    let p1 = src.split(start_tok)
+    if p1.len() < 2u64 { return "" }
+    let p2 = p1[1].split(end_tok)
+    if p2.len() < 2u64 { return "" }
+    p2[0].clone()
+}
+
+fn qa_extract_script(html: str) -> str {
+    qa_extract_between(html, "<script>(function(){", "})();</script>")
+}
+
+fn qa_extract_style(html: str) -> str {
+    qa_extract_between(html, "<style>", "</style>")
+}
+
+fn qa_run_node(tag: str, js: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = "/tmp/telltale-webui-qa-${tag}-${std.sys.Process.pid()}.js"
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+    std.sys.Fs.write(path, std.bytes.of_str(js)) catch { _ => assert(false) }
+    let out = run_cmd_stdout_bounded("node", [path.clone()], 5000u64, 32768u64) catch {
+        _ => {
+            let _ = std.sys.Fs.remove(path) catch { _ => () }
+            assert(false)
+            ""
+        }
+    }
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+    out.trim().clone()
+}
+
+fn qa_rec(mut st: ApiState, name: str, ts_ns: u64, val: f64) {
+    st.registry.record(name, [], ts_ns, val) catch { _ => assert(false) }
+}
+
+fn qa_make_rich_state() -> (ApiState, str) {
+    let base = 10000000000u64
+    let st = ApiState.new_at(MetricRegistry.with_defaults(), base)
+    st.learn = LearningStatus { learning_enabled: false, learning_ready: true, samples: 12u64, remaining_s: 0u64 }
+    for i in 0..4u64 {
+        let ts = base + (i + 1u64) * 1000000000u64
+        let fi = i.to_f64()
+        qa_rec(mut st, "host_cpu_busy_pct", ts, 24.0 + fi * 12.0)
+        qa_rec(mut st, "host_load_1m", ts, 0.8 + fi * 0.25)
+        qa_rec(mut st, "host_load_5m", ts, 0.7 + fi * 0.1)
+        qa_rec(mut st, "host_load_15m", ts, 0.65 + fi * 0.05)
+        qa_rec(mut st, "host_mem_free_pct", ts, 68.0 - fi * 2.5)
+        qa_rec(mut st, "host_swap_used_pct", ts, 12.0 + fi * 3.5)
+        qa_rec(mut st, "host_disk_free_pct", ts, 74.0 - fi * 0.5)
+        qa_rec(mut st, "telltale_gpu_device_utilization_pct", ts, 31.0 + fi * 6.0)
+        qa_rec(mut st, "telltale_gpu_renderer_utilization_pct", ts, 28.0 + fi * 5.0)
+        qa_rec(mut st, "telltale_gpu_tiler_utilization_pct", ts, 19.0 + fi * 4.0)
+        qa_rec(mut st, "telltale_gpu_in_use_system_memory_bytes", ts, 1073741824.0 + fi * 67108864.0)
+    }
+    st.record_clock(base + 90000000000u64)
+    // Ingest custom namespaced gauge (with anomaly), counter, and second namespace gauge.
+    for i in 0..12u64 {
+        let v = 20.0 + (i % 2u64).to_f64() * 0.1
+        assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_latency_ms&type=gauge&value=${v}&ts=${i + 1u64}&l.env=prod&l.svc=api").status == 200u16)
+    }
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_latency_ms&type=gauge&value=920.0&ts=50&l.env=prod&l.svc=api").status == 200u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_requests_total&type=counter&value=10.0&ts=1").status == 200u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_requests_total&type=counter&value=42.0&ts=2").status == 200u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=beta_queue_depth&type=gauge&value=3.0&ts=1").status == 200u16)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=beta_queue_depth&type=gauge&value=7.0&ts=2").status == 200u16)
+    // One firing threshold alarm and one composite rule.
+    assert(handle_request(mut st, "POST", "/v1/alarms", "name=host_cpu_busy_pct&op=gt&threshold=40").status == 201u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms/rules", "name=swap_watch&combine=and&c0=host_swap_used_pct,gt,80").status == 201u16)
+    let evs = collect_events(mut st)
+    let anom_ev = ""
+    for i in 0..evs.len() {
+        if evs[i].contains("\"type\":\"ingest_anomaly\"") { anom_ev = evs[i].clone() }
+    }
+    (st, anom_ev)
+}
+
+fn qa_route_map_js(mut st: ApiState, authed: bool) -> str {
+    let p = st.ingest.auth.owner_principal()
+    let routes = [
+        "/healthz",
+        "/v1/metrics",
+        "/v1/alarms",
+        "/v1/alarms/rules",
+        "/v1/anomalies",
+        "/metrics",
+        "/v1/query?name=host_cpu_busy_pct&n=60",
+        "/v1/query?name=host_load_1m&n=60",
+        "/v1/query?name=host_load_5m&n=60",
+        "/v1/query?name=host_load_15m&n=60",
+        "/v1/query?name=host_mem_free_pct&n=60",
+        "/v1/query?name=host_swap_used_pct&n=60",
+        "/v1/query?name=host_disk_free_pct&n=60",
+        "/v1/query?name=telltale_gpu_device_utilization_pct&n=60",
+        "/v1/query?name=telltale_gpu_renderer_utilization_pct&n=60",
+        "/v1/query?name=telltale_gpu_tiler_utilization_pct&n=60",
+        "/v1/query?name=telltale_gpu_in_use_system_memory_bytes&n=60",
+        "/v1/query?name=acme_latency_ms&l.env=prod&l.svc=api&n=60",
+        "/v1/query?name=acme_requests_total&n=60",
+        "/v1/query?name=beta_queue_depth&n=60",
+    ]
+    let js = "var ROUTES={\n"
+    for i in 0..routes.len() {
+        let resp = if authed {
+            handle_request_authed(mut st, "GET", routes[i], "", p)
+        } else {
+            handle_request(mut st, "GET", routes[i], "")
+        }
+        assert(resp.status == 200u16)
+        js.push("  ${std.json.encode(routes[i])}:${std.json.encode(resp.body)},\n")
+    }
+    js.push("};\n")
+    js
+}
+
+fn qa_js_assert_helpers() -> str {
+    let js = "function assert(ok,m){if(!ok)throw new Error('QA FAIL: '+m)}\n"
+    js.push("function assertEq(a,b,m){if(a!==b)throw new Error('QA FAIL '+m+': expected '+JSON.stringify(b)+' got '+JSON.stringify(a))}\n")
+    js
+}
+
+fn qa_build_legacy_audit_js(html: str, css: str, script: str, wire: str) -> str {
+    let js = qa_js_assert_helpers()
+    js.push("var html=${std.json.encode(html)},css=${std.json.encode(css)},sc=${std.json.encode(script)},wire=${std.json.encode(wire)};\n")
+    js.push("var visible=html.replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<script[\\s\\S]*?<\\/script>/gi,'').replace(/<[^>]+>/g,' ');\n")
+    js.push("['html','css','script','visible','http'].forEach(function(k,i){\n")
+    js.push("  var s=[html,css,sc,visible,wire][i].toLowerCase();\n")
+    js.push("  assert(!s.includes('pacemaker'),'legacy pacemaker found in '+k);\n")
+    js.push("  assert(!s.includes('bsq'),'legacy bsq found in '+k);\n")
+    js.push("});\n")
+    js.push("assert(visible.includes('Telltale')&&visible.includes('BorderSquirrel'),'missing Telltale/BorderSquirrel branding');\n")
+    js.push("assert(css.includes('--bds-')&&html.includes('bds-custom'),'missing BDS token/class prefix');\n")
+    js.push("console.log('OK');\n")
+    js
+}
+
+fn qa_build_palette_css_js(css: str) -> str {
+    let js = qa_js_assert_helpers()
+    js.push("var css=${std.json.encode(css)};\n")
+    js.push("var depth=0,paren=0,inQ=null;\n")
+    js.push("for(var i=0;i<css.length;i++){var ch=css[i];if(inQ){if(ch===inQ&&css[i-1]!=='\\\\')inQ=null;continue}if(ch==='\"'||ch===\"'\"){inQ=ch;continue}if(ch==='{')depth++;else if(ch==='}'){depth--;assert(depth>=0,'unmatched }')}else if(ch==='(')paren++;else if(ch===')'){paren--;assert(paren>=0,'unmatched )')}}\n")
+    js.push("assertEq(depth,0,'balanced braces');assertEq(paren,0,'balanced parens');assertEq(inQ,null,'closed quotes');\n")
+    js.push("assert(!css.includes('/*'),'unexpected unclosed/stray comment');\n")
+    js.push("var rm=css.match(/:root\\{([^}]+)\\}/);assert(rm,'missing :root block');\n")
+    js.push("var toks={};rm[1].split(';').forEach(function(p){var k=p.split(':');if(k.length===2&&k[0].trim().startsWith('--bds-'))toks[k[0].trim()]=k[1].trim()});\n")
+    js.push("var req=['--bds-bg','--bds-panel','--bds-panel-hi','--bds-line','--bds-ink','--bds-dim','--bds-red','--bds-red-t','--bds-cyan','--bds-ok','--bds-warn'];\n")
+    js.push("req.forEach(function(t){assert(/^#[0-9A-Fa-f]{6}$/.test(toks[t]||''),'missing hex token '+t)});\n")
+    js.push("var okm=css.match(/@supports\\s*\\(color:oklch\\(0 0 0\\)\\)\\{:root\\{([^}]+)\\}/);assert(okm,'missing OKLCH @supports block');\n")
+    js.push("req.forEach(function(t){assert(okm[1].includes(t+':oklch('),'missing oklch override for '+t)});\n")
+    js.push("var vr=css.match(/var\\((--[a-z0-9-]+)\\)/g)||[];vr.forEach(function(v){var n=v.slice(4,-1);assert(toks[n]!==undefined,'undefined var '+n)});\n")
+    js.push("function lum(h){var c=[1,3,5].map(function(i){var x=parseInt(h.slice(i,i+2),16)/255;return x<=0.03928?x/12.92:Math.pow((x+0.055)/1.055,2.4)});return 0.2126*c[0]+0.7152*c[1]+0.0722*c[2]}\n")
+    js.push("function cr(a,b){var x=lum(a),y=lum(b);return (Math.max(x,y)+0.05)/(Math.min(x,y)+0.05)}\n")
+    js.push("var bgs=['--bds-bg','--bds-panel','--bds-panel-hi'];\n")
+    js.push("['--bds-ink','--bds-dim','--bds-red-t','--bds-cyan','--bds-ok','--bds-warn'].forEach(function(fg){bgs.forEach(function(bg){assert(cr(toks[fg],toks[bg])>=7.0,'AAA contrast '+fg+' on '+bg)})});\n")
+    js.push("bgs.forEach(function(bg){assert(cr(toks['--bds-red'],toks[bg])>=3.0,'UI contrast --bds-red on '+bg)});\n")
+    js.push("assert(css.includes(':focus-visible')&&css.includes('outline:2px solid var(--bds-cyan)'),'missing focus-visible ring');\n")
+    js.push("assert(css.includes('prefers-reduced-motion:reduce')&&css.includes('animation:none!important')&&css.includes('transition:none!important'),'missing reduced-motion rule');\n")
+    js.push("console.log('OK');\n")
+    js
+}
+
+fn qa_build_a11y_html_js(html: str, script: str) -> str {
+    let js = qa_js_assert_helpers()
+    js.push("var html=${std.json.encode(html)},sc=${std.json.encode(script)};\n")
+    js.push("assert(html.includes('<html lang=\"en\">'),'missing lang=en');\n")
+    js.push("assert(html.includes('<meta charset=\"utf-8\">'),'missing utf-8 meta');\n")
+    js.push("assert(html.includes('<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">'),'missing viewport meta');\n")
+    js.push("assert(html.includes('<meta name=\"color-scheme\" content=\"dark\">'),'missing color-scheme meta');\n")
+    js.push("assert(/<title>[^<]+<\\/title>/.test(html),'missing title');\n")
+    js.push("var stripped=html.replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<script[\\s\\S]*?<\\/script>/gi,'').replace(/<!doctype[^>]*>/i,'');\n")
+    js.push("var voidT={meta:1,link:1,br:1,hr:1,img:1,input:1,rect:1,path:1,circle:1,line:1};\n")
+    js.push("var stack=[],ids={},re=/<(\\/)?([a-z][a-z0-9]*)([^>]*?)(\\/)?>/gi,m;\n")
+    js.push("while((m=re.exec(stripped))){var cl=!!m[1],tg=m[2].toLowerCase(),at=m[3]||'',sf=!!m[4]||!!voidT[tg];\n")
+    js.push("  if(cl){assert(stack.length>0&&stack[stack.length-1]===tg,'mismatched close </'+tg+'>');stack.pop();continue}\n")
+    js.push("  assert(!/\\son[a-z]+\\s*=/i.test(at),'inline event handler in <'+tg+'>');\n")
+    js.push("  var im=at.match(/\\bid=\"([^\"]+)\"/);if(im){assert(!ids[im[1]],'duplicate id '+im[1]);ids[im[1]]=1}\n")
+    js.push("  if(!sf)stack.push(tg);\n")
+    js.push("}\nassertEq(stack.length,0,'unclosed HTML tags: '+stack.join(','));\n")
+    js.push("assert((stripped.match(/<h1[\\s>]/gi)||[]).length===1,'expected single h1');\n")
+    js.push("assert(stripped.includes('<header')&&stripped.includes('<footer>'),'missing header/footer landmarks');\n")
+    js.push("var secs=stripped.match(/<section[^>]*>/gi)||[];assert(secs.length>=3,'expected >=3 sections');\n")
+    js.push("assert(secs.filter(function(s){return /aria-label=\"[^\"]+\"/.test(s)}).length>=3,'sections missing aria-label');\n")
+    js.push("var svgs=stripped.match(/<svg[^>]*>/gi)||[];assert(svgs.length>=5,'expected >=5 static SVGs');\n")
+    js.push("svgs.forEach(function(s){assert(/role=\"img\"/.test(s)&&/aria-label=\"[^\"]+\"/.test(s)&&/viewBox=\"[^\"]+\"/.test(s),'svg a11y incomplete: '+s)});\n")
+    js.push("assert(/id=\"bds-cpills\"[^>]*role=\"tablist\"[^>]*aria-label=\"[^\"]+\"/.test(stripped),'cpills tablist a11y missing');\n")
+    js.push("var gm=sc.match(/el\\('([a-z0-9-]+)'\\)/g)||[];gm.forEach(function(g){var id=g.slice(4,-2);assert(ids[id],'script lookup missing id '+id)});\n")
+    js.push("['innerHTML','outerHTML','document.write','eval(','new Function','Authorization','<form','<input','javascript:'].forEach(function(bad){assert(!html.includes(bad),'forbidden pattern '+bad)});\n")
+    js.push("['POST','PUT','PATCH','DELETE'].forEach(function(v){assert(!sc.includes(v),'mutating verb in client JS: '+v)});\n")
+    js.push("console.log('OK');\n")
+    js
+}
+
+fn qa_build_responsive_js(css: str, html: str) -> str {
+    let js = qa_js_assert_helpers()
+    js.push("var css=${std.json.encode(css)},html=${std.json.encode(html)};\n")
+    js.push("assert(css.includes('*{box-sizing:border-box}'),'missing border-box reset');\n")
+    js.push("assert(css.includes('html,body{margin:0;padding:0;'),'missing html/body margin reset');\n")
+    js.push("var wm=css.match(/\\.wrap\\{[^}]*padding:[0-9]+px ([0-9]+)px/);assert(wm,'missing .wrap horizontal padding');\n")
+    js.push("var padX=parseInt(wm[1],10)*2;\n")
+    js.push("function gridMin(sel){var r=new RegExp(sel.replace('.','\\\\.')+'\\\\{[^}]*repeat\\\\(auto-fit,minmax\\\\(([0-9]+)px,1fr\\\\)\\\\)');var m=css.match(r);assert(m,'missing responsive grid for '+sel);return parseInt(m[1],10)}\n")
+    js.push("var grids=[{s:'.kpis',m:gridMin('.kpis')},{s:'.charts',m:gridMin('.charts')},{s:'.grid2',m:gridMin('.grid2')},{s:'.bds-cgrid',m:gridMin('.bds-cgrid')}];\n")
+    js.push("var vps=[360,390,768,1280,1440];\n")
+    js.push("grids.forEach(function(g){\n")
+    js.push("  assert(g.m+padX<=360,'grid '+g.s+' overflows 360px mobile: '+(g.m+padX));\n")
+    js.push("  vps.forEach(function(w){var inner=Math.min(w,1280)-padX;var cols=Math.max(1,Math.floor(inner/g.m));assert(cols>=1&&cols<=8,'bad col count '+g.s+'@'+w)})\n")
+    js.push("});\n")
+    js.push("function colsAt(minW,vp){return Math.max(1,Math.floor((Math.min(vp,1280)-padX)/minW))}\n")
+    js.push("assertEq(colsAt(grids[1].m,360),1,'charts 1-col mobile');\n")
+    js.push("assert(colsAt(grids[0].m,1280)>=6,'kpis >=6 cols desktop');\n")
+    js.push("assert(colsAt(grids[1].m,1280)>=3,'charts >=3 cols desktop');\n")
+    js.push("assert(colsAt(grids[2].m,1280)>=2,'grid2 >=2 cols desktop');\n")
+    js.push("assert(colsAt(grids[3].m,1280)>=3,'bds-cgrid >=3 cols desktop');\n")
+    js.push("['.top','.badges','.bds-pills','.bds-cbadges','.bds-clbls','footer'].forEach(function(sel){var r=new RegExp(sel.replace('.','\\\\.')+'\\\\{[^}]*flex-wrap:wrap');assert(r.test(css),'missing flex-wrap on '+sel)});\n")
+    js.push("assert(css.includes('overflow-wrap:anywhere'),'missing long metric name wrap');\n")
+    js.push("assert(css.includes('svg.plot{display:block;width:100%')&&css.includes('svg.bds-cspark{display:block;width:100%'),'SVGs must be fluid width:100%');\n")
+    js.push("assert(!/position\\s*:\\s*(fixed|absolute)/.test(css),'unexpected fixed/absolute overlay in CSS');\n")
+    js.push("var fixW=css.match(/(^|[;{])width\\s*:\\s*([0-9]+)px/g)||[];fixW.forEach(function(d){var n=parseInt(d.match(/([0-9]+)px/)[1],10);assert(n<=64,'rigid width >64px risks overflow: '+d)});\n")
+    js.push("assert(html.includes('preserveAspectRatio=\"none\"'),'missing responsive SVG aspect ratio');\n")
+    js.push("console.log('OK');\n")
+    js
+}
+
+fn qa_dom_preamble_js(script_body: str, routes_js: str) -> str {
+    let js = qa_js_assert_helpers()
+    js.push("var errors=[],warns=[],fetches=[];\n")
+    js.push("var console={error:function(){errors.push([].join.call(arguments,' '))},warn:function(){warns.push([].join.call(arguments,' '))},log:process.stdout.write.bind(process.stdout)};\n")
+    js.push("function mkNode(tag,ns){return{tag:tag,ns:ns||'',id:'',className:'',textContent:'',children:[],attrs:{},style:{},type:'',onclick:null,get firstChild(){return this.children[0]||null},appendChild:function(c){this.children.push(c);return c},removeChild:function(c){var i=this.children.indexOf(c);if(i>=0)this.children.splice(i,1);return c},setAttribute:function(k,v){this.attrs[k]=String(v)},getAttribute:function(k){return this.attrs[k]}}}\n")
+    js.push("var els={};['learn-badge','learn-txt','sse-badge','sse-txt','k-cpu','k-cpu-m','k-load','k-load-m','k-mem','k-mem-m','k-swap','k-swap-m','k-disk','k-dsk-m','k-alarm-card','k-alarms','k-alarms-m','k-up','k-up-m','cv-cpu','cs-cpu','cn-cpu','cx-cpu','cv-load','cs-load','cn-load','cx-load','cv-mem','cs-mem','cn-mem','cx-mem','cv-swap','cs-swap','cn-swap','cx-swap','bds-custom','bds-csum','bds-cpills','bds-cgrid','al-cnt','al-list','sr-cnt','ev-list','ft-ts'].forEach(function(id){var n=mkNode(id.indexOf('cs-')===0?'svg':'div',id.indexOf('cs-')===0?'http://www.w3.org/2000/svg':'');n.id=id;if(id.indexOf('cs-')===0){n.setAttribute('role','img');n.setAttribute('aria-label',id+' trend')}els[id]=n});\n")
+    js.push("var document={getElementById:function(id){assert(els[id]!==undefined,'missing DOM id '+id);return els[id]},createElement:function(t){return mkNode(t)},createElementNS:function(ns,t){return mkNode(t,ns)}};\n")
+    js.push("var lastEs=null;function FakeES(u){this.url=u;lastEs=this}\n")
+    js.push("var window={EventSource:FakeES},EventSource=FakeES;\n")
+    js.push(routes_js)
+    js.push("function fetch(u){fetches.push(u);var b=ROUTES[u];var ok=b!==undefined;return Promise.resolve({ok:ok,status:ok?200:404,json:function(){return Promise.resolve(ok?JSON.parse(b):{})},text:function(){return Promise.resolve(ok?b:'')}})}\n")
+    js.push("function setInterval(){return 0}\n")
+    js.push("function flush(){return new Promise(function(r){setImmediate(function(){setImmediate(function(){setImmediate(r)})})})}\n")
+    js.push("function findAll(n,cls,out){out=out||[];if((' '+n.className+' ').indexOf(' '+cls+' ')>=0)out.push(n);for(var i=0;i<n.children.length;i++)findAll(n.children[i],cls,out);return out}\n")
+    js.push("function findCls(n,cls){return findAll(n,cls,[])[0]||null}\n")
+    js.push("function checkSvg(svg,label,minPaths){assert(svg.attrs.role==='img'&&svg.attrs['aria-label'],'svg a11y missing: '+label);var lines=0,paths=0,circles=0;svg.children.forEach(function(c){Object.keys(c.attrs).forEach(function(k){var v=c.attrs[k];assert(!/(NaN|Infinity|undefined|null)/.test(v),'bad svg attr '+label+' '+k+'='+v)});if(c.tag==='line')lines++;if(c.tag==='path')paths++;if(c.tag==='circle')circles++});assert(lines>=1,'svg missing grid line: '+label);assert(paths>=minPaths,'svg missing path: '+label);assert(circles>=1,'svg missing marker: '+label)}\n")
+    js.push("function walkText(n){var s=(n.textContent||'')+' '+(n.className||'')+' '+(n.id||'');Object.keys(n.attrs||{}).forEach(function(k){s+=' '+n.attrs[k]});for(var i=0;i<n.children.length;i++)s+=' '+walkText(n.children[i]);return s}\n")
+    js.push(script_body)
+    js
+}
+
+fn qa_build_runtime_rich_js(script_body: str, routes_js: str, anom_ev: str) -> str {
+    let js = qa_dom_preamble_js(script_body, routes_js)
+    js.push("\n;(async function(){\n")
+    js.push("  await flush();\n")
+    js.push("  assert(lastEs&&lastEs.url==='/v1/events','SSE not opened');\n")
+    js.push("  lastEs.onopen();assertEq(els['sse-badge'].className,'pill live','SSE live badge');assertEq(els['sse-txt'].textContent,'SSE Live','SSE live text');\n")
+    js.push("  assertEq(els['learn-txt'].textContent,'Baseline Ready','learning ready badge');\n")
+    js.push("  assertEq(els['k-cpu'].textContent,'60.0%','cpu KPI');\n")
+    js.push("  assertEq(els['k-swap'].textContent,'22.5%','swap KPI gauge');\n")
+    js.push("  assertEq(els['k-mem'].textContent,'60.5%','mem KPI');\n")
+    js.push("  assertEq(els['k-disk'].textContent,'72.5%','disk KPI');\n")
+    js.push("  assertEq(els['k-alarms'].textContent,'1','firing alarm count');\n")
+    js.push("  assertEq(els['k-alarm-card'].className,'kpi fire','firing alarm card highlight');\n")
+    js.push("  ['cs-cpu','cs-load','cs-mem','cs-swap'].forEach(function(id){checkSvg(els[id],id,2)});\n")
+    js.push("  var cards=findAll(els['bds-cgrid'],'bds-ccard');assertEq(cards.length,3,'3 custom cards on All tab');\n")
+    js.push("  var anomCards=findAll(els['bds-cgrid'],'bds-fire');assertEq(anomCards.length,1,'1 anomalous custom card');\n")
+    js.push("  var anomBadge=findCls(anomCards[0],'bds-canom');assert(anomBadge&&anomBadge.attrs.role==='status'&&anomBadge.textContent==='ANOMALY','ANOMALY status badge');\n")
+    js.push("  assert(findAll(els['bds-cgrid'],'bds-ckind').length===3,'kind badges on custom cards');\n")
+    js.push("  findAll(els['bds-cgrid'],'bds-cspark').forEach(function(sv,i){checkSvg(sv,'custom-'+i,2)});\n")
+    js.push("  var pills=findAll(els['bds-cpills'],'bds-pill');assertEq(pills.length,4,'All + Built-in + acme + beta pills');\n")
+    js.push("  var sel=pills.filter(function(p){return p.attrs['aria-selected']==='true'});assertEq(sel.length,1,'single active tab');assertEq(sel[0].children[0].textContent,'All','All selected');\n")
+    js.push("  var qbars=findAll(els['bds-cpills'],'bds-qbar');assertEq(qbars.length,2,'quota bars on custom ns pills');\n")
+    js.push("  qbars.forEach(function(q){assert(/\\/[0-9]+$/.test(q.attrs['aria-label']||''),'quota bar aria-label')});\n")
+    js.push("  pills.filter(function(p){return p.children[0].textContent==='Built-in'})[0].onclick();await flush();\n")
+    js.push("  var biCards=findAll(els['bds-cgrid'],'bds-ccard');var biNames=biCards.map(function(c){return findCls(c,'bds-cname').textContent});\n")
+    js.push("  ['telltale_gpu_device_utilization_pct','telltale_gpu_renderer_utilization_pct','telltale_gpu_tiler_utilization_pct','telltale_gpu_in_use_system_memory_bytes','host_swap_used_pct'].forEach(function(m){assert(biNames.indexOf(m)>=0,'missing built-in gauge card '+m)});\n")
+    js.push("  findAll(els['bds-cgrid'],'bds-cspark').forEach(function(sv,i){checkSvg(sv,'builtin-'+i,2)});\n")
+    js.push("  findAll(els['bds-cpills'],'bds-pill').filter(function(p){return p.children[0].textContent==='acme'})[0].onclick();await flush();\n")
+    js.push("  assertEq(findAll(els['bds-cgrid'],'bds-ccard').length,2,'acme filter shows 2 cards');\n")
+    js.push("  findAll(els['bds-cpills'],'bds-pill').filter(function(p){return p.children[0].textContent==='beta'})[0].onclick();await flush();\n")
+    js.push("  assertEq(findAll(els['bds-cgrid'],'bds-ccard').length,1,'beta filter shows 1 card');\n")
+    js.push("  lastEs.onmessage({data:JSON.stringify({type:'sample',name:'host_swap_used_pct',ts:999,value:72.5})});\n")
+    js.push("  assertEq(els['k-swap'].textContent,'72.5%','SSE swap gauge updated');checkSvg(els['cs-swap'],'cs-swap-sse',2);\n")
+    js.push("  lastEs.onmessage({data:${std.json.encode(anom_ev)}});\n")
+    js.push("  lastEs.onmessage({data:JSON.stringify({type:'alarm_fired',name:'host_cpu_busy_pct',value:95})});\n")
+    js.push("  assert(els['ev-list'].children.length>=1,'SSE alarm event rendered');\n")
+    js.push("  lastEs.onmessage({data:'{bad-json'});lastEs.onerror();\n")
+    js.push("  assertEq(els['sse-badge'].className,'pill alert','SSE reconnect badge');\n")
+    js.push("  Object.keys(els).forEach(function(id){var t=walkText(els[id]).toLowerCase();assert(!t.includes('pacemaker')&&!t.includes('bsq'),'legacy text in DOM #'+id)});\n")
+    js.push("  var badFetches=fetches.filter(function(u){return ROUTES[u]===undefined});assertEq(badFetches.length,0,'unmatched fetches: '+badFetches.join(','));\n")
+    js.push("  assertEq(errors.length,0,'console errors: '+errors.join(';'));assertEq(warns.length,0,'console warns: '+warns.join(';'));\n")
+    js.push("  console.log('OK\\n');\n")
+    js.push("})().catch(function(e){process.stderr.write(String(e&&e.stack||e)+'\\n');process.exit(1)});\n")
+    js
+}
+
+fn qa_build_empty_js(script_body: str) -> str {
+    let q_empty = "'{\"namespace\":\"host\",\"source\":\"builtin\",\"labels\":{},\"points\":[]}'"
+    let routes = "var ROUTES={'/healthz':'{\"status\":\"ok\",\"uptime_s\":0,\"series\":0,\"samples\":0,\"alarms_firing\":0,\"learning\":{\"learning_enabled\":false,\"learning_ready\":true,\"samples\":0,\"remaining_s\":0}}','/v1/metrics':'{\"metrics\":[]}','/v1/alarms':'{\"alarms\":[]}','/v1/alarms/rules':'{\"rules\":[]}','/v1/anomalies':'{\"anomalies\":[]}','/metrics':'','/v1/query?name=host_cpu_busy_pct&n=60':${q_empty},'/v1/query?name=host_load_1m&n=60':${q_empty},'/v1/query?name=host_load_5m&n=60':${q_empty},'/v1/query?name=host_load_15m&n=60':${q_empty},'/v1/query?name=host_mem_free_pct&n=60':${q_empty},'/v1/query?name=host_swap_used_pct&n=60':${q_empty}};\n"
+    let js = qa_dom_preamble_js(script_body, routes)
+    js.push("\n;(async function(){\n")
+    js.push("  await flush();\n")
+    js.push("  ['cpu','load','mem','swap'].forEach(function(id){assertEq(els['cv-'+id].textContent,'--','empty chart val '+id);assertEq(els['cs-'+id].children.length,4,'empty chart grid '+id)});\n")
+    js.push("  assert(walkText(els['bds-cgrid']).indexOf('No custom metrics yet')>=0,'empty custom message');\n")
+    js.push("  assert(walkText(els['al-list']).indexOf('No alarms configured.')>=0,'empty alarms message');\n")
+    js.push("  assertEq(errors.length,0,'empty console errors');assertEq(warns.length,0,'empty console warns');\n")
+    js.push("  console.log('OK\\n');\n")
+    js.push("})().catch(function(e){process.stderr.write(String(e&&e.stack||e)+'\\n');process.exit(1)});\n")
+    js
+}
+
+test "webui qa: zero legacy pacemaker or bsq branding across HTML, CSS, JS, and HTTP headers" {
+    let html = render_webui_html()
+    let (st, _) = qa_make_rich_state()
+    let wire = format_http_response(handle_request(mut st, "GET", "/", ""))
+    assert(html.starts_with("<!doctype html>"))
+    assert(html.len() < WEBUI_MAX_BYTES)
+    assert(!html.contains("pacemaker") && !html.contains("Pacemaker") && !html.contains("PACEMAKER"))
+    assert(!html.contains("bsq") && !html.contains("Bsq") && !html.contains("BSQ"))
+    assert(!wire.contains("pacemaker") && !wire.contains("bsq"))
+    assert(html.contains("<title>Telltale &middot; BorderSquirrel</title>"))
+    assert(html.contains("<h1>Telltale</h1>"))
+    assert(html.contains("aria-label=\"BorderSquirrel Telltale\""))
+    assert(html.contains("Telltale &middot; Pure Blood &middot; Zero CDN"))
+    assert(!html.contains("://") && !html.contains("cdn.") && !html.contains("<script src=") && !html.contains("<link ") && !html.contains("<img "))
+    assert(wire.contains("Content-Security-Policy:") && wire.contains("X-Content-Type-Options: nosniff") && wire.contains("X-Frame-Options: DENY"))
+    assert(wire.contains("Referrer-Policy: no-referrer") && wire.contains("Cache-Control: no-store"))
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = qa_run_node("legacy", qa_build_legacy_audit_js(html, qa_extract_style(html), qa_extract_script(html), wire))
+        assert(out == "OK")
+    }
+}
+
+test "webui qa: BDS palette, OKLCH tokens, WCAG contrast ratios, and CSS integrity" {
+    let html = render_webui_html()
+    let css = qa_extract_style(html)
+    assert(css.len() > 200u64)
+    assert(css.contains(BS_BG_OBSIDIAN) && css.contains(BS_BG_PANEL) && css.contains(BS_BG_PANEL_HI))
+    assert(css.contains(BS_LINE_SUBTLE) && css.contains(BS_INK_PRIMARY) && css.contains(BS_INK_MUTED))
+    assert(css.contains(BS_ACCENT_CRIMSON) && css.contains(BS_ACCENT_CRIMSON_TXT) && css.contains(BS_ACCENT_CHERENKOV))
+    assert(css.contains(BS_STATUS_OK) && css.contains(BS_STATUS_WARN))
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = qa_run_node("palette", qa_build_palette_css_js(css))
+        assert(out == "OK")
+    }
+}
+
+test "webui qa: semantic HTML, a11y landmarks, ARIA roles, and read-only safety" {
+    let html = render_webui_html()
+    let script = qa_extract_script(html)
+    assert(html.contains("<html lang=\"en\">"))
+    assert(script.len() > 500u64)
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = qa_run_node("a11y", qa_build_a11y_html_js(html, script))
+        assert(out == "OK")
+    }
+}
+
+test "webui qa: responsive grid and flex layout across mobile, tablet, and desktop" {
+    let html = render_webui_html()
+    let css = qa_extract_style(html)
+    assert(css.contains("repeat(auto-fit,minmax("))
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = qa_run_node("responsive", qa_build_responsive_js(css, html))
+        assert(out == "OK")
+    }
+}
+
+test "webui qa: live DOM renders custom metrics charts, GPU/swap gauges, and SSE with zero errors" {
+    let html = render_webui_html()
+    let script = qa_extract_script(html)
+    let (st_auth, anom_ev) = qa_make_rich_state()
+    assert(anom_ev.contains("\"type\":\"ingest_anomaly\""))
+    let routes_auth = qa_route_map_js(mut st_auth, true)
+    let (st_raw, _) = qa_make_rich_state()
+    let routes_raw = qa_route_map_js(mut st_raw, false)
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out_auth = qa_run_node("runtime-auth", qa_build_runtime_rich_js(script, routes_auth, anom_ev))
+        assert(out_auth == "OK")
+        let out_raw = qa_run_node("runtime-raw", qa_build_runtime_rich_js(script, routes_raw, anom_ev))
+        assert(out_raw == "OK")
+    }
+}
+
+test "webui qa: empty telemetry state renders cleanly with zero console or chart errors" {
+    let html = render_webui_html()
+    let script = qa_extract_script(html)
+    assert(script.len() > 500u64)
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let out = qa_run_node("empty", qa_build_empty_js(script))
+        assert(out == "OK")
+    }
+}
