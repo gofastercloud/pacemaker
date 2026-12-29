@@ -178,17 +178,13 @@ pub fn run_cmd_stdout(program: str, args: [str]) -> str needs { std.sys.Process,
     run_cmd_stdout_bounded(program, args, DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_MAX_BYTES)?
 }
 
-/// Queries static host facts (`hw.ncpu`, `hw.memsize`) once at boot on macOS.
+/// Queries static host facts (`hw.ncpu`, `hw.memsize`) once at boot on macOS in a single sysctl fork.
 pub fn probe_static_host_facts() -> StaticHostFacts needs { std.sys.Process, std.sys.Clock } {
     if std.os.target() == .Linux {
         return StaticHostFacts { cpu_cores: 0u64, mem_bytes: 0u64 }
     }
-    let ncpu_raw = run_cmd_stdout("sysctl", ["-n", "hw.ncpu"]) catch { _ => "" }
-    let cores_parsed = std.num.parse_u64(ncpu_raw.trim()) catch { _ => 1u64 }
-    let cores = if cores_parsed == 0u64 { 1u64 } else { cores_parsed }
-    let mem_raw = run_cmd_stdout("sysctl", ["-n", "hw.memsize"]) catch { _ => "" }
-    let mem_bytes = std.num.parse_u64(mem_raw.trim()) catch { _ => 0u64 }
-    StaticHostFacts { cpu_cores: cores, mem_bytes: mem_bytes }
+    let raw = run_cmd_stdout("sysctl", ["-n", "hw.ncpu", "hw.memsize"]) catch { _ => "" }
+    parse_macos_static_facts(raw)
 }
 
 pub fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
@@ -229,6 +225,7 @@ priv fn collect_procs(prefixes: [str]) -> Vec<ProcStat> needs { std.sys.Process,
 /// Production `ProbeBackend` supporting direct Linux `/proc` and lightweight macOS `sysctl`/`vm_stat`.
 pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let facts: StaticHostFacts = probe_static_host_facts()
+    let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
 
     fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
         let target = std.os.target()
@@ -242,15 +239,17 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
             let mem_raw = read_text_bounded("/proc/meminfo", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
             let mem = parse_proc_meminfo(mem_raw)
             let stat_raw = read_text_bounded("/proc/stat", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
-            let (_ticks, cores) = parse_proc_stat(stat_raw)
+            let (ticks, cores) = parse_proc_stat(stat_raw)
+            let prev_ticks = prev_cpu.with { mut p =>
+                let old = p
+                if ticks.total > 0u64 {
+                    p = ticks
+                }
+                old
+            }
             let psi_raw = read_text_bounded("/proc/pressure/memory", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
             let psi = parse_psi_some_avg10(psi_raw)
-            let cpu_pct = if cores > 0u64 {
-                let raw_pct = (l1 * 100.0) / cores.to_f64()
-                if raw_pct > 100.0 { 100.0 } else { raw_pct }
-            } else {
-                0.0
-            }
+            let cpu_pct = linux_cpu_pct_step(prev_ticks, ticks)
             return SystemSnapshot {
                 ts_ns: now_ns,
                 os_name: "linux",
@@ -270,13 +269,12 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
             }
         }
 
-        // macOS native lightweight probes (reuses static hw.ncpu / hw.memsize cached at boot)
-        let load_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg"])?
-        let (l1, l5, l15) = parse_macos_loadavg(load_raw)
+        // macOS native lightweight probes (single batched sysctl fork/tick; reuses boot facts)
+        let sysctl_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg", "vm.swapusage"])?
+        let ((l1, l5, l15), swap_raw) = parse_macos_sysctl_batch(sysctl_raw)
         let cores = if facts.cpu_cores == 0u64 { 1u64 } else { facts.cpu_cores }
         let mem_bytes = facts.mem_bytes
         let vm_raw = run_cmd_stdout("vm_stat", [])?
-        let swap_raw = run_cmd_stdout("sysctl", ["-n", "vm.swapusage"])?
         let mem = parse_macos_vm_stat(vm_raw, mem_bytes, swap_raw)
         let cpu_pct = if cores > 0u64 {
             let raw_pct = (l1 * 100.0) / cores.to_f64()

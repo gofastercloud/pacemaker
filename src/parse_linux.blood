@@ -136,6 +136,14 @@ pub fn cpu_busy_pct_delta(prev: CpuTicks, curr: CpuTicks) -> f64 {
     (db.to_f64() * 100.0) / dt.to_f64()
 }
 
+/// Computes Linux CPU busy % for a collector tick; returns `0.0` before the first baseline sample.
+pub fn linux_cpu_pct_step(prev: CpuTicks, curr: CpuTicks) -> f64 {
+    if prev.total == 0u64 {
+        return 0.0
+    }
+    cpu_busy_pct_delta(prev, curr)
+}
+
 /// Parses Linux PSI `some avg10=1.25 ...` line from `/proc/pressure/memory`.
 pub fn parse_psi_some_avg10(raw: str) -> f64 {
     let lines = raw.lines()

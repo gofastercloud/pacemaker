@@ -280,3 +280,69 @@ test "PacemakerEngine.step initializes metrics server from env and serves /metri
         }
     }
 }
+
+fn count_line_prefix(body: str, prefix: str) -> u64 {
+    let n = 0u64
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with(prefix) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "http_reason covers required HTTP status codes and fallback" {
+    assert(http_reason(200u16) == "OK")
+    assert(http_reason(201u16) == "Created")
+    assert(http_reason(204u16) == "No Content")
+    assert(http_reason(400u16) == "Bad Request")
+    assert(http_reason(401u16) == "Unauthorized")
+    assert(http_reason(403u16) == "Forbidden")
+    assert(http_reason(404u16) == "Not Found")
+    assert(http_reason(405u16) == "Method Not Allowed")
+    assert(http_reason(409u16) == "Conflict")
+    assert(http_reason(413u16) == "Payload Too Large")
+    assert(http_reason(429u16) == "Too Many Requests")
+    assert(http_reason(500u16) == "Internal Server Error")
+    assert(http_reason(503u16) == "Service Unavailable")
+    assert(http_reason(418u16) == "Error")
+    let wire = format_metrics_http_response(MetricsHttpResponse {
+        status: 503u16,
+        content_type: "text/plain",
+        body: "busy\n",
+        is_metrics_scrape: false,
+    })
+    assert(wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+}
+
+test "MetricsExporter emits HELP and TYPE once per family and groups multi-label samples" {
+    let exp = MetricsExporter.new(4u64)
+    let snap = make_metrics_snap(
+        1u64,
+        [
+            MountStat { mount_point: "/", total_kib: 1000u64, avail_kib: 500u64, free_pct: 50.0 },
+            MountStat { mount_point: "/data", total_kib: 2000u64, avail_kib: 1000u64, free_pct: 50.0 },
+        ],
+        [
+            DirStat { path: "/var/log", used_mib: 100u64, max_mib: 1024u64 },
+            DirStat { path: "/tmp", used_mib: 50u64, max_mib: 512u64 },
+        ],
+        [
+            ProcStat { pid: 10u64, name: "alpha", cpu_pct: 1.0, rss_kib: 4096u64 },
+            ProcStat { pid: 20u64, name: "beta", cpu_pct: 2.0, rss_kib: 8192u64 },
+        ],
+    )
+    let r = exp.update(snap)
+    assert(count_line_prefix(r.body, "# HELP pacemaker_disk_free_pct ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE pacemaker_disk_free_pct ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP pacemaker_disk_avail_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE pacemaker_disk_avail_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP pacemaker_dir_used_mib ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE pacemaker_dir_max_mib ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP pacemaker_proc_rss_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE pacemaker_proc_rss_kib ") == 1u64)
+    let body = exp.render_for_scrape("", 2u64)
+    assert(count_line_prefix(body, "# HELP pacemaker_scrapes_total ") == 1u64)
+    assert(count_line_prefix(body, "# TYPE pacemaker_scrapes_total ") == 1u64)
+}

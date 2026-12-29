@@ -8,13 +8,6 @@ pub const METRICS_ENV_ADDR: str = "PACEMAKER_METRICS_ADDR"
 pub const METRICS_DEFAULT_MAX_PROCS: u64 = 64u64
 pub const METRICS_DEFAULT_MAX_MOUNTS: u64 = 64u64
 pub const METRICS_DEFAULT_MAX_DIRS: u64 = 64u64
-/// HTTP header and I/O deadline / retry bounds.
-pub const METRICS_MAX_HEADER_BYTES: u64 = 8192u64
-pub const METRICS_READ_DEADLINE_NS: u64 = 50_000_000u64
-pub const METRICS_READ_MAX_POLLS: u64 = 128u64
-pub const METRICS_WRITE_DEADLINE_NS: u64 = 50_000_000u64
-pub const METRICS_WRITE_MAX_RETRIES: u64 = 128u64
-pub const METRICS_POLL_BACKOFF_NS: u64 = 1_000_000u64
 
 /// Stable label key identifying a tracked process RSS series.
 @derive(Eq, Show)
@@ -110,8 +103,8 @@ fn render_scalar_metrics(mut buf: str, snap: SystemSnapshot, mut out: RenderResu
 }
 
 fn render_mount_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {
-    buf.push("# HELP pacemaker_disk_free_pct Filesystem free percentage by mount.\n# TYPE pacemaker_disk_free_pct gauge\n")
-    buf.push("# HELP pacemaker_disk_avail_kib Filesystem available KiB by mount.\n# TYPE pacemaker_disk_avail_kib gauge\n")
+    let free_buf = "# HELP pacemaker_disk_free_pct Filesystem free percentage by mount.\n# TYPE pacemaker_disk_free_pct gauge\n"
+    let avail_buf = "# HELP pacemaker_disk_avail_kib Filesystem available KiB by mount.\n# TYPE pacemaker_disk_avail_kib gauge\n"
     let active: Vec<str> = []
     for i in 0..snap.mounts.len() {
         let m = snap.mounts[i]
@@ -121,23 +114,27 @@ fn render_mount_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnap
         }
         active.push(m.mount_point.clone())
         let esc = prom_escape(m.mount_point)
-        buf.push("pacemaker_disk_free_pct{mount=\"${esc}\"} ${m.free_pct}\npacemaker_disk_avail_kib{mount=\"${esc}\"} ${m.avail_kib}\n")
+        free_buf.push("pacemaker_disk_free_pct{mount=\"${esc}\"} ${m.free_pct}\n")
+        avail_buf.push("pacemaker_disk_avail_kib{mount=\"${esc}\"} ${m.avail_kib}\n")
         out.series_count += 2u64
     }
     for i in 0..exp.prev_mounts.len() {
         let old = exp.prev_mounts[i]
         if !contains_str(active, old) {
             let esc = prom_escape(old)
-            buf.push("pacemaker_disk_free_pct{mount=\"${esc}\"} 0\npacemaker_disk_avail_kib{mount=\"${esc}\"} 0\n")
+            free_buf.push("pacemaker_disk_free_pct{mount=\"${esc}\"} 0\n")
+            avail_buf.push("pacemaker_disk_avail_kib{mount=\"${esc}\"} 0\n")
             out.stale_reset += 1u64
         }
     }
+    buf.push(free_buf)
+    buf.push(avail_buf)
     exp.prev_mounts = active
 }
 
 fn render_dir_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {
-    buf.push("# HELP pacemaker_dir_used_mib Watched directory usage in MiB.\n# TYPE pacemaker_dir_used_mib gauge\n")
-    buf.push("# HELP pacemaker_dir_max_mib Watched directory budget in MiB.\n# TYPE pacemaker_dir_max_mib gauge\n")
+    let used_buf = "# HELP pacemaker_dir_used_mib Watched directory usage in MiB.\n# TYPE pacemaker_dir_used_mib gauge\n"
+    let max_buf = "# HELP pacemaker_dir_max_mib Watched directory budget in MiB.\n# TYPE pacemaker_dir_max_mib gauge\n"
     let active: Vec<str> = []
     for i in 0..snap.dirs.len() {
         let d = snap.dirs[i]
@@ -147,17 +144,21 @@ fn render_dir_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapsh
         }
         active.push(d.path.clone())
         let esc = prom_escape(d.path)
-        buf.push("pacemaker_dir_used_mib{path=\"${esc}\"} ${d.used_mib}\npacemaker_dir_max_mib{path=\"${esc}\"} ${d.max_mib}\n")
+        used_buf.push("pacemaker_dir_used_mib{path=\"${esc}\"} ${d.used_mib}\n")
+        max_buf.push("pacemaker_dir_max_mib{path=\"${esc}\"} ${d.max_mib}\n")
         out.series_count += 2u64
     }
     for i in 0..exp.prev_dirs.len() {
         let old = exp.prev_dirs[i]
         if !contains_str(active, old) {
             let esc = prom_escape(old)
-            buf.push("pacemaker_dir_used_mib{path=\"${esc}\"} 0\npacemaker_dir_max_mib{path=\"${esc}\"} 0\n")
+            used_buf.push("pacemaker_dir_used_mib{path=\"${esc}\"} 0\n")
+            max_buf.push("pacemaker_dir_max_mib{path=\"${esc}\"} 0\n")
             out.stale_reset += 1u64
         }
     }
+    buf.push(used_buf)
+    buf.push(max_buf)
     exp.prev_dirs = active
 }
 
@@ -208,179 +209,6 @@ pub fn MetricsExporter.render_for_scrape(exp: MetricsExporter, platform: str, sc
     "${exp.last_body}# HELP pacemaker_scrapes_total Successful GET /metrics scrapes served.\n# TYPE pacemaker_scrapes_total counter\npacemaker_scrapes_total ${scrapes_total}\n${platform}"
 }
 
-/// Outcome of reading an HTTP request header block.
-@derive(Eq, Show)
-pub enum ReadHeadResult {
-    Complete { head: str },
-    Timeout,
-    TooLarge,
-    Closed,
-    Error { reason: str },
-}
-
-/// Single step result from a non-blocking read attempt.
-@derive(Eq, Show)
-pub enum ReadStep {
-    Bytes { data: str },
-    WouldBlock,
-    Eof,
-    Failed { reason: str },
-}
-
-/// State machine for bounded non-blocking HTTP header reads.
-@derive(Eq, Show)
-pub struct HeadReaderState {
-    pub acc: str,
-    pub max_bytes: u64,
-    pub polls: u64,
-    pub max_polls: u64,
-}
-
-/// Creates a new `HeadReaderState`.
-pub fn HeadReaderState.new(max_bytes: u64, max_polls: u64) -> HeadReaderState {
-    HeadReaderState { acc: "", max_bytes: max_bytes, polls: 0u64, max_polls: max_polls }
-}
-
-/// Feeds one non-blocking read step into `st`; returns `.Some(outcome)` when terminal.
-pub fn HeadReaderState.step(mut st: HeadReaderState, ev: ReadStep, elapsed_ns: u64, deadline_ns: u64) -> Option<ReadHeadResult> {
-    if elapsed_ns >= deadline_ns { return .Some(.Timeout) }
-    match ev {
-        .Bytes { data } => {
-            if data.is_empty() { return .Some(.Closed) }
-            if st.acc.len() + data.len() > st.max_bytes { return .Some(.TooLarge) }
-            st.acc.push(data)
-            if st.acc.contains("\r\n\r\n") { return .Some(.Complete { head: st.acc.clone() }) }
-            if st.acc.len() >= st.max_bytes { return .Some(.TooLarge) }
-            .None
-        }
-        .WouldBlock => {
-            st.polls += 1u64
-            if st.polls >= st.max_polls { return .Some(.Timeout) }
-            .None
-        }
-        .Eof => .Some(.Closed),
-        .Failed { reason } => .Some(.Error { reason: reason.clone() }),
-    }
-}
-
-fn backoff_for_deadline(elapsed_ns: u64, deadline_ns: u64) needs { std.sys.Clock } {
-    if elapsed_ns >= deadline_ns { return }
-    let rem_ns = deadline_ns - elapsed_ns
-    let step_ns = if rem_ns < METRICS_POLL_BACKOFF_NS { rem_ns } else { METRICS_POLL_BACKOFF_NS }
-    if step_ns > 0u64 {
-        std.sys.Clock.sleep(std.time.nanos(step_ns))
-    }
-}
-
-fn elapsed_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
-    let now_ns = std.sys.Clock.now()
-    if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
-}
-
-/// Reads an HTTP request header block from non-blocking `fd` until `\r\n\r\n`, size cap, or deadline.
-pub fn recv_http_head_fd(
-    fd: std.os.Fd,
-    max_bytes: u64,
-    deadline_ns: u64,
-    max_polls: u64,
-) -> ReadHeadResult needs { std.sys.Net, std.sys.Clock } {
-    let st = HeadReaderState.new(max_bytes, max_polls)
-    let start_ns = std.sys.Clock.now()
-    while true {
-        if elapsed_since(start_ns) >= deadline_ns { return .Timeout }
-        let rem = max_bytes - st.acc.len()
-        if rem == 0u64 { return .TooLarge }
-        let buf = std.bytes.Bytes.with_capacity(rem)
-        let res = try { std.sys.Net.recv_upto(fd, mut buf, rem)? }
-        let ev = match res {
-            .Ok(n) => if n == 0u64 { ReadStep.Eof } else { ReadStep.Bytes { data: std.text.from_utf8_lossy(buf.view_of()) } },
-            .Err(e) => if e.kind is .WouldBlock { ReadStep.WouldBlock } else { ReadStep.Failed { reason: "${e}" } },
-        }
-        let elapsed_ns = elapsed_since(start_ns)
-        let done = st.step(ev, elapsed_ns, deadline_ns)
-        if done is .Some(r) { return r }
-        if ev is .WouldBlock { backoff_for_deadline(elapsed_ns, deadline_ns) }
-    }
-    .Timeout
-}
-
-/// Single step result from a non-blocking write attempt.
-@derive(Eq, Show)
-pub enum WriteStep {
-    Sent { n: u64 },
-    WouldBlock,
-    Failed { reason: str },
-}
-
-/// Terminal outcome of a bounded full-response write loop.
-@derive(Eq, Show)
-pub enum WriteOutcome {
-    Complete { written: u64 },
-    Failed { reason: str, written: u64 },
-}
-
-/// State machine for bounded partial/`WouldBlock` HTTP response writes (fails closed on error).
-@derive(Eq, Show)
-pub struct WriteLoopState {
-    pub offset: u64,
-    pub total: u64,
-    pub retries: u64,
-    pub max_retries: u64,
-}
-
-/// Creates a new `WriteLoopState`.
-pub fn WriteLoopState.new(total: u64, max_retries: u64) -> WriteLoopState {
-    WriteLoopState { offset: 0u64, total: total, retries: 0u64, max_retries: max_retries }
-}
-
-/// Advances `st` by one write event; returns `.Some(outcome)` when finished or failed closed.
-pub fn WriteLoopState.step(mut st: WriteLoopState, ev: WriteStep, elapsed_ns: u64, deadline_ns: u64) -> Option<WriteOutcome> {
-    if st.offset >= st.total { return .Some(.Complete { written: st.offset }) }
-    if elapsed_ns >= deadline_ns { return .Some(.Failed { reason: "write deadline exceeded", written: st.offset }) }
-    match ev {
-        .Sent { n } => {
-            if n == 0u64 { return .Some(.Failed { reason: "peer closed during write", written: st.offset }) }
-            st.offset += n
-            st.retries = 0u64
-            if st.offset >= st.total { .Some(.Complete { written: st.offset }) } else { .None }
-        }
-        .WouldBlock => {
-            st.retries += 1u64
-            if st.retries > st.max_retries { .Some(.Failed { reason: "write would-block retries exhausted", written: st.offset }) } else { .None }
-        }
-        .Failed { reason } => .Some(.Failed { reason: reason.clone(), written: st.offset }),
-    }
-}
-
-/// Writes all bytes of `data` to `fd` with bounded `WouldBlock` retry and deadline; fails closed on error.
-pub fn send_all_fd(
-    fd: std.os.Fd,
-    data: str,
-    deadline_ns: u64,
-    max_retries: u64,
-) -> WriteOutcome needs { std.sys.Net, std.sys.Clock } {
-    let tx_vec = std.bytes.of_str(data)
-    let tx = std.bytes.Bytes.from_vec(move tx_vec)
-    let st = WriteLoopState.new(tx.len(), max_retries)
-    if st.total == 0u64 { return .Complete { written: 0u64 } }
-    let start_ns = std.sys.Clock.now()
-    while st.offset < st.total {
-        if elapsed_since(start_ns) >= deadline_ns {
-            return .Failed { reason: "write deadline exceeded", written: st.offset }
-        }
-        let res = try { std.sys.Net.send_from(fd, tx, st.offset)? }
-        let ev = match res {
-            .Ok(n) => WriteStep.Sent { n: n },
-            .Err(e) => if e.kind is .WouldBlock { WriteStep.WouldBlock } else { WriteStep.Failed { reason: "${e}" } },
-        }
-        let elapsed_ns = elapsed_since(start_ns)
-        let done = st.step(ev, elapsed_ns, deadline_ns)
-        if done is .Some(o) { return o }
-        if ev is .WouldBlock { backoff_for_deadline(elapsed_ns, deadline_ns) }
-    }
-    .Complete { written: st.offset }
-}
-
 /// Formatted HTTP response metadata.
 @derive(Eq, Show)
 pub struct MetricsHttpResponse {
@@ -390,17 +218,9 @@ pub struct MetricsHttpResponse {
     pub is_metrics_scrape: bool,
 }
 
-fn metrics_reason(status: u16) -> str {
-    if status == 200u16 { "OK" }
-    else if status == 400u16 { "Bad Request" }
-    else if status == 404u16 { "Not Found" }
-    else if status == 405u16 { "Method Not Allowed" }
-    else { "Error" }
-}
-
 /// Formats a `MetricsHttpResponse` as a complete HTTP/1.1 wire response.
 pub fn format_metrics_http_response(r: MetricsHttpResponse) -> str {
-    "HTTP/1.1 ${r.status} ${metrics_reason(r.status)}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
+    "HTTP/1.1 ${r.status} ${http_reason(r.status)}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
 }
 
 /// Parses the request line of an HTTP/1.x header block into `(method, path)`.

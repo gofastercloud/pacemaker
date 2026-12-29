@@ -2,6 +2,13 @@
 /// Strictly zero OAuth / credential access: invokes only public CLI stats commands or reads local JSONL logs.
 namespace pacemaker
 
+/// Default finite bounds for harness subprocesses and local Claude JSONL reads.
+pub const HARNESS_CMD_TIMEOUT_MS: u64 = 5000u64
+pub const HARNESS_CMD_MAX_BYTES: u64 = 262144u64
+pub const CLAUDE_JSONL_MAX_FILES: u64 = 64u64
+pub const CLAUDE_JSONL_MAX_FILE_BYTES: u64 = 1048576u64
+pub const CLAUDE_JSONL_MAX_TOTAL_BYTES: u64 = 4194304u64
+
 /// Constructs a baseline `HarnessUsageReport` with zeroed counters.
 pub fn empty_harness_report(
     harness: HarnessKind,
@@ -285,30 +292,20 @@ pub fn HarnessTracker.record_reports(
     out
 }
 
-priv fn run_harness_cmd(program: str, args: [str]) -> str needs { std.sys.Process } fails { PacemakerError } {
-    let cmd = std.sys.command(program)
-    for i in 0..args.len() {
-        cmd.args.push(args[i].clone())
-    }
-    let out = std.sys.Process.run(cmd) catch {
-        _ => fail .ProbeFailed { reason: "failed spawning ${program}" }
-    }
-    if out.status is .Code { code: 0u8 } {
-        return out.stdout
-    }
-    fail .ProbeFailed { reason: "${program} exited with ${out.status}" }
+priv fn run_harness_cmd(program: str, args: [str]) -> str needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+    run_cmd_stdout_bounded(program, args, HARNESS_CMD_TIMEOUT_MS, HARNESS_CMD_MAX_BYTES)?
 }
 
-/// Runs `agy usage --json` (zero OAuth access).
-pub fn collect_agy_usage(ts_ns: u64) -> HarnessUsageReport needs { std.sys.Process } {
+/// Runs `agy usage --json` (zero OAuth access, bounded timeout & stdout cap).
+pub fn collect_agy_usage(ts_ns: u64) -> HarnessUsageReport needs { std.sys.Process, std.sys.Clock } {
     let raw = run_harness_cmd("agy", ["usage", "--json"]) catch {
         e => return empty_harness_report(.Agy, ts_ns, false, .Some("${e}"))
     }
     parse_agy_usage_json(raw, ts_ns)
 }
 
-/// Runs `opencode stats --days N --json` (zero OAuth access).
-pub fn collect_opencode_stats(days: u64, ts_ns: u64) -> HarnessUsageReport needs { std.sys.Process } {
+/// Runs `opencode stats --days N --json` (zero OAuth access, bounded timeout & stdout cap).
+pub fn collect_opencode_stats(days: u64, ts_ns: u64) -> HarnessUsageReport needs { std.sys.Process, std.sys.Clock } {
     let days_arg = "${days}"
     let raw = run_harness_cmd("opencode", ["stats", "--days", days_arg, "--json"]) catch {
         e => return empty_harness_report(.Opencode, ts_ns, false, .Some("${e}"))
@@ -327,8 +324,15 @@ pub fn resolve_claude_dir(dir_opt: Option<str>) -> Option<str> needs { std.sys.E
     .None
 }
 
-/// Walks local Claude `.jsonl` session files without touching any OAuth or credential files.
-pub fn collect_claude_jsonl(dir_opt: Option<str>, ts_ns: u64) -> HarnessUsageReport needs { std.sys.Fs, std.sys.Env } {
+/// Walks local Claude `.jsonl` session files with explicit file-count, per-file byte, and total byte caps.
+/// Never touches OAuth or credential files.
+pub fn collect_claude_jsonl_bounded(
+    dir_opt: Option<str>,
+    ts_ns: u64,
+    max_files: u64,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> HarnessUsageReport needs { std.sys.Fs, std.sys.Env } {
     let .Some(root) = resolve_claude_dir(dir_opt) else {
         return empty_harness_report(.ClaudeJsonl, ts_ns, false, .Some("HOME unset and no --claude-dir"))
     }
@@ -341,12 +345,24 @@ pub fn collect_claude_jsonl(dir_opt: Option<str>, ts_ns: u64) -> HarnessUsageRep
     }
 
     let agg = empty_harness_report(.ClaudeJsonl, ts_ns, true, .None)
+    let files_read = 0u64
+    let total_bytes = 0u64
     for i in 0..entries.len() {
+        if files_read >= max_files || total_bytes >= max_total_bytes {
+            break
+        }
         let e = entries[i]
         if e.is_dir || !e.path.ends_with(".jsonl") {
             continue
         }
-        let text = std.sys.Fs.read_text(e.path) catch { _ => continue }
+        let rem_total = max_total_bytes - total_bytes
+        let file_cap = if rem_total < max_file_bytes { rem_total } else { max_file_bytes }
+        if file_cap == 0u64 {
+            break
+        }
+        let text = read_text_bounded(e.path, file_cap) catch { _ => continue }
+        files_read += 1u64
+        total_bytes += text.len()
         let file_rpt = parse_claude_jsonl_text(text, ts_ns)
         if file_rpt.sessions > 0u64 {
             agg.sessions += 1u64
@@ -361,12 +377,23 @@ pub fn collect_claude_jsonl(dir_opt: Option<str>, ts_ns: u64) -> HarnessUsageRep
     agg
 }
 
+/// Walks local Claude `.jsonl` session files under default bounds without touching OAuth/credential files.
+pub fn collect_claude_jsonl(dir_opt: Option<str>, ts_ns: u64) -> HarnessUsageReport needs { std.sys.Fs, std.sys.Env } {
+    collect_claude_jsonl_bounded(
+        dir_opt,
+        ts_ns,
+        CLAUDE_JSONL_MAX_FILES,
+        CLAUDE_JSONL_MAX_FILE_BYTES,
+        CLAUDE_JSONL_MAX_TOTAL_BYTES,
+    )
+}
+
 /// Polls all opted-in harness collectors if `poll_interval_ms` has elapsed.
 pub fn HarnessTracker.poll_if_due(
     mut tracker: HarnessTracker,
     cfg: HarnessConfig,
     now_ns: u64,
-) -> Option<HarnessEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+) -> Option<HarnessEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if !tracker.is_due(cfg, now_ns) {
         return .None
     }

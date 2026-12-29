@@ -164,3 +164,25 @@ test "format_compact_harness_event and usage_text render expected summaries" {
     assert(line.contains("opencode(tok=15"))
     assert(usage_text().contains("--harness"))
 }
+
+test "collect_claude_jsonl_bounded enforces max files, per-file byte cap, and total byte cap" {
+    provide { std.sys.SimFs, std.sim.SimDisk(), std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/claude-bounds")?
+        let rec = "{\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
+        std.sys.Fs.write("/claude-bounds/a.jsonl", std.bytes.of_str(rec))?
+        std.sys.Fs.write("/claude-bounds/b.jsonl", std.bytes.of_str(rec))?
+        std.sys.Fs.write("/claude-bounds/c.jsonl", std.bytes.of_str(rec))?
+
+        // Max 2 files stops before the 3rd file.
+        let r_files = collect_claude_jsonl_bounded(.Some("/claude-bounds"), 100u64, 2u64, 4096u64, 4096u64)
+        assert(r_files.ok && r_files.sessions == 2u64 && r_files.total_tokens == 30u64)
+
+        // Per-file byte cap smaller than one JSONL line truncates each file so nothing parses.
+        let r_per_file = collect_claude_jsonl_bounded(.Some("/claude-bounds"), 100u64, 10u64, 16u64, 4096u64)
+        assert(r_per_file.ok && r_per_file.sessions == 0u64 && r_per_file.total_tokens == 0u64)
+
+        // Total byte cap allows at most 1 complete record.
+        let r_total = collect_claude_jsonl_bounded(.Some("/claude-bounds"), 100u64, 10u64, 4096u64, rec.len())
+        assert(r_total.ok && r_total.sessions == 1u64 && r_total.total_tokens == 15u64)
+    }
+}

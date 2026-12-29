@@ -256,20 +256,40 @@ fn platform_meta(name: str) -> Option<(str, str)> {
 /// Renders the platform series recorded at `ts_ns` as Prometheus text; returns `(body, series_count)`.
 /// Reads each registry series' latest point, so only values from the pass at `ts_ns` are emitted: a series
 /// absent from the latest snapshot (e.g. memory limit removed) is not re-exposed from an older sample.
+/// Groups samples by metric family so `# HELP` and `# TYPE` are emitted once per family.
 pub fn render_platform_prom(reg: MetricRegistry, ts_ns: u64) -> (str, u64) {
-    let buf = ""
-    let n = 0u64
+    let names: Vec<str> = []
+    let helps: Vec<str> = []
+    let kinds: Vec<str> = []
+    let lines: Vec<str> = []
     for i in 0..reg.keys.len() {
         let key = reg.keys[i].clone()
         let name = key.split("{")[0].clone()
         if platform_meta(name) is .Some((help, kind)) {
             if reg.rings[i].latest() is .Some(p) {
                 if p.ts_ns == ts_ns {
-                    buf.push("# HELP ${name} ${help}\n# TYPE ${name} ${kind}\n${key} ${p.value}\n")
-                    n += 1u64
+                    names.push(name)
+                    helps.push(help)
+                    kinds.push(kind)
+                    lines.push("${key} ${p.value}\n")
                 }
             }
         }
     }
-    (buf, n)
+    let buf = ""
+    let emitted: Vec<str> = []
+    for i in 0..names.len() {
+        let fam = names[i]
+        if contains_str(emitted, fam) {
+            continue
+        }
+        emitted.push(fam.clone())
+        buf.push("# HELP ${fam} ${helps[i]}\n# TYPE ${fam} ${kinds[i]}\n")
+        for j in i..names.len() {
+            if names[j] == fam {
+                buf.push(lines[j])
+            }
+        }
+    }
+    (buf, names.len())
 }

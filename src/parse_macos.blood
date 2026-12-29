@@ -7,6 +7,48 @@ pub fn parse_macos_loadavg(raw: str) -> (f64, f64, f64) {
     parse_proc_loadavg(cleaned)
 }
 
+/// Parses batched `sysctl -n hw.ncpu hw.memsize` output into `StaticHostFacts`.
+pub fn parse_macos_static_facts(raw: str) -> StaticHostFacts {
+    let lines = raw.lines()
+    let cores_parsed = if lines.len() >= 1u64 {
+        std.num.parse_u64(lines[0].trim()) catch { _ => 1u64 }
+    } else {
+        1u64
+    }
+    let cores = if cores_parsed == 0u64 { 1u64 } else { cores_parsed }
+    let mem_bytes = if lines.len() >= 2u64 {
+        std.num.parse_u64(lines[1].trim()) catch { _ => 0u64 }
+    } else {
+        0u64
+    }
+    StaticHostFacts { cpu_cores: cores, mem_bytes: mem_bytes }
+}
+
+/// Parses batched `sysctl -n vm.loadavg vm.swapusage` output into `((load_1m, load_5m, load_15m), swap_raw)`.
+pub fn parse_macos_sysctl_batch(raw: str) -> ((f64, f64, f64), str) {
+    let lines = raw.lines()
+    let load_line = ""
+    let swap_line = ""
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() {
+            continue
+        }
+        if load_line.is_empty() && t.contains("{") {
+            load_line = t.clone()
+        } else if swap_line.is_empty() && (t.contains("total =") || t.contains("total=")) {
+            swap_line = t.clone()
+        }
+    }
+    if load_line.is_empty() && lines.len() >= 1u64 {
+        load_line = lines[0].trim().clone()
+    }
+    if swap_line.is_empty() && lines.len() >= 2u64 {
+        swap_line = lines[1].trim().clone()
+    }
+    (parse_macos_loadavg(load_line), swap_line)
+}
+
 /// Strips a trailing ASCII `.` or `:` from a numeric token (e.g. `vm_stat` page counts like `"12345."`).
 priv fn trim_num_punct(s: str) -> str {
     let t = s.trim()

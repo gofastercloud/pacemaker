@@ -2,7 +2,7 @@
 namespace pacemaker
 
 fn near(a: f64, b: f64) -> bool {
-    abs_f64(a - b) < 0.0001
+    std.f64.abs(a - b) < 0.0001
 }
 
 test "welford mean and stddev" {
@@ -77,4 +77,14 @@ test "hysteresis latches until low threshold" {
     assert(!h.update(7.0) && h.active)
     assert(!h.update(5.0) && !h.active)
     assert(h.update(11.0))
+}
+
+test "sqrt_f64 and abs_f64 delegate to std.f64 intrinsics" {
+    assert(sqrt_f64(0.0) == 0.0)
+    assert(sqrt_f64(-4.0) == 0.0)
+    assert(near(sqrt_f64(9.0), 3.0))
+    assert(near(sqrt_f64(2.0), std.f64.sqrt(2.0)))
+    assert(abs_f64(-3.5) == 3.5)
+    assert(abs_f64(3.5) == 3.5)
+    assert(abs_f64(0.0) == 0.0)
 }

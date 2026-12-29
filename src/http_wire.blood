@@ -1,0 +1,202 @@
+/// Shared bounded non-blocking HTTP/1.1 wire transport helpers for `pacemaker`.
+/// Zero external dependencies and zero cross-module references to private `api_http` helpers.
+namespace pacemaker
+
+/// HTTP header size, I/O deadline, retry, and backoff bounds.
+pub const METRICS_MAX_HEADER_BYTES: u64 = 8192u64
+pub const METRICS_READ_DEADLINE_NS: u64 = 50_000_000u64
+pub const METRICS_READ_MAX_POLLS: u64 = 128u64
+pub const METRICS_WRITE_DEADLINE_NS: u64 = 50_000_000u64
+pub const METRICS_WRITE_MAX_RETRIES: u64 = 128u64
+pub const METRICS_POLL_BACKOFF_NS: u64 = 1_000_000u64
+
+/// Standard HTTP/1.1 reason phrase for common status codes.
+pub fn http_reason(status: u16) -> str {
+    if status == 200u16 { "OK" }
+    else if status == 201u16 { "Created" }
+    else if status == 204u16 { "No Content" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 401u16 { "Unauthorized" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 409u16 { "Conflict" }
+    else if status == 413u16 { "Payload Too Large" }
+    else if status == 429u16 { "Too Many Requests" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 503u16 { "Service Unavailable" }
+    else { "Error" }
+}
+
+/// Outcome of reading an HTTP request header block.
+@derive(Eq, Show)
+pub enum ReadHeadResult {
+    Complete { head: str },
+    Timeout,
+    TooLarge,
+    Closed,
+    Error { reason: str },
+}
+
+/// Single step result from a non-blocking read attempt.
+@derive(Eq, Show)
+pub enum ReadStep {
+    Bytes { data: str },
+    WouldBlock,
+    Eof,
+    Failed { reason: str },
+}
+
+/// State machine for bounded non-blocking HTTP header reads.
+@derive(Eq, Show)
+pub struct HeadReaderState {
+    pub acc: str,
+    pub max_bytes: u64,
+    pub polls: u64,
+    pub max_polls: u64,
+}
+
+/// Creates a new `HeadReaderState`.
+pub fn HeadReaderState.new(max_bytes: u64, max_polls: u64) -> HeadReaderState {
+    HeadReaderState { acc: "", max_bytes: max_bytes, polls: 0u64, max_polls: max_polls }
+}
+
+/// Feeds one non-blocking read step into `st`; returns `.Some(outcome)` when terminal.
+pub fn HeadReaderState.step(mut st: HeadReaderState, ev: ReadStep, elapsed_ns: u64, deadline_ns: u64) -> Option<ReadHeadResult> {
+    if elapsed_ns >= deadline_ns { return .Some(.Timeout) }
+    match ev {
+        .Bytes { data } => {
+            if data.is_empty() { return .Some(.Closed) }
+            if st.acc.len() + data.len() > st.max_bytes { return .Some(.TooLarge) }
+            st.acc.push(data)
+            if st.acc.contains("\r\n\r\n") { return .Some(.Complete { head: st.acc.clone() }) }
+            if st.acc.len() >= st.max_bytes { return .Some(.TooLarge) }
+            .None
+        }
+        .WouldBlock => {
+            st.polls += 1u64
+            if st.polls >= st.max_polls { return .Some(.Timeout) }
+            .None
+        }
+        .Eof => .Some(.Closed),
+        .Failed { reason } => .Some(.Error { reason: reason.clone() }),
+    }
+}
+
+priv fn backoff_for_deadline(elapsed_ns: u64, deadline_ns: u64) needs { std.sys.Clock } {
+    if elapsed_ns >= deadline_ns { return }
+    let rem_ns = deadline_ns - elapsed_ns
+    let step_ns = if rem_ns < METRICS_POLL_BACKOFF_NS { rem_ns } else { METRICS_POLL_BACKOFF_NS }
+    if step_ns > 0u64 {
+        std.sys.Clock.sleep(std.time.nanos(step_ns))
+    }
+}
+
+priv fn elapsed_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+}
+
+/// Reads an HTTP request header block from non-blocking `fd` until `\r\n\r\n`, size cap, or deadline.
+pub fn recv_http_head_fd(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    deadline_ns: u64,
+    max_polls: u64,
+) -> ReadHeadResult needs { std.sys.Net, std.sys.Clock } {
+    let st = HeadReaderState.new(max_bytes, max_polls)
+    let start_ns = std.sys.Clock.now()
+    while true {
+        if elapsed_since(start_ns) >= deadline_ns { return .Timeout }
+        let rem = max_bytes - st.acc.len()
+        if rem == 0u64 { return .TooLarge }
+        let buf = std.bytes.Bytes.with_capacity(rem)
+        let res = try { std.sys.Net.recv_upto(fd, mut buf, rem)? }
+        let ev = match res {
+            .Ok(n) => if n == 0u64 { ReadStep.Eof } else { ReadStep.Bytes { data: std.text.from_utf8_lossy(buf.view_of()) } },
+            .Err(e) => if e.kind is .WouldBlock { ReadStep.WouldBlock } else { ReadStep.Failed { reason: "${e}" } },
+        }
+        let elapsed_ns = elapsed_since(start_ns)
+        let done = st.step(ev, elapsed_ns, deadline_ns)
+        if done is .Some(r) { return r }
+        if ev is .WouldBlock { backoff_for_deadline(elapsed_ns, deadline_ns) }
+    }
+    .Timeout
+}
+
+/// Single step result from a non-blocking write attempt.
+@derive(Eq, Show)
+pub enum WriteStep {
+    Sent { n: u64 },
+    WouldBlock,
+    Failed { reason: str },
+}
+
+/// Terminal outcome of a bounded full-response write loop.
+@derive(Eq, Show)
+pub enum WriteOutcome {
+    Complete { written: u64 },
+    Failed { reason: str, written: u64 },
+}
+
+/// State machine for bounded partial/`WouldBlock` HTTP response writes (fails closed on error).
+@derive(Eq, Show)
+pub struct WriteLoopState {
+    pub offset: u64,
+    pub total: u64,
+    pub retries: u64,
+    pub max_retries: u64,
+}
+
+/// Creates a new `WriteLoopState`.
+pub fn WriteLoopState.new(total: u64, max_retries: u64) -> WriteLoopState {
+    WriteLoopState { offset: 0u64, total: total, retries: 0u64, max_retries: max_retries }
+}
+
+/// Advances `st` by one write event; returns `.Some(outcome)` when finished or failed closed.
+pub fn WriteLoopState.step(mut st: WriteLoopState, ev: WriteStep, elapsed_ns: u64, deadline_ns: u64) -> Option<WriteOutcome> {
+    if st.offset >= st.total { return .Some(.Complete { written: st.offset }) }
+    if elapsed_ns >= deadline_ns { return .Some(.Failed { reason: "write deadline exceeded", written: st.offset }) }
+    match ev {
+        .Sent { n } => {
+            if n == 0u64 { return .Some(.Failed { reason: "peer closed during write", written: st.offset }) }
+            st.offset += n
+            st.retries = 0u64
+            if st.offset >= st.total { .Some(.Complete { written: st.offset }) } else { .None }
+        }
+        .WouldBlock => {
+            st.retries += 1u64
+            if st.retries > st.max_retries { .Some(.Failed { reason: "write would-block retries exhausted", written: st.offset }) } else { .None }
+        }
+        .Failed { reason } => .Some(.Failed { reason: reason.clone(), written: st.offset }),
+    }
+}
+
+/// Writes all bytes of `data` to `fd` with bounded `WouldBlock` retry and deadline; fails closed on error.
+pub fn send_all_fd(
+    fd: std.os.Fd,
+    data: str,
+    deadline_ns: u64,
+    max_retries: u64,
+) -> WriteOutcome needs { std.sys.Net, std.sys.Clock } {
+    let tx_vec = std.bytes.of_str(data)
+    let tx = std.bytes.Bytes.from_vec(move tx_vec)
+    let st = WriteLoopState.new(tx.len(), max_retries)
+    if st.total == 0u64 { return .Complete { written: 0u64 } }
+    let start_ns = std.sys.Clock.now()
+    while st.offset < st.total {
+        if elapsed_since(start_ns) >= deadline_ns {
+            return .Failed { reason: "write deadline exceeded", written: st.offset }
+        }
+        let res = try { std.sys.Net.send_from(fd, tx, st.offset)? }
+        let ev = match res {
+            .Ok(n) => WriteStep.Sent { n: n },
+            .Err(e) => if e.kind is .WouldBlock { WriteStep.WouldBlock } else { WriteStep.Failed { reason: "${e}" } },
+        }
+        let elapsed_ns = elapsed_since(start_ns)
+        let done = st.step(ev, elapsed_ns, deadline_ns)
+        if done is .Some(o) { return o }
+        if ev is .WouldBlock { backoff_for_deadline(elapsed_ns, deadline_ns) }
+    }
+    .Complete { written: st.offset }
+}
