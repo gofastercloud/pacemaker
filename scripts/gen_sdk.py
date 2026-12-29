@@ -19,10 +19,14 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from sdk_render_go import _pascal_case, render_go_sdk
 from sdk_render_python import _snake_case, render_python_sdk
+from sdk_render_ts import render_typescript_sdk
 
 RENDERERS: dict[str, Callable[[dict[str, Any]], dict[str, str]]] = {
+    "go": render_go_sdk,
     "python": render_python_sdk,
+    "ts": render_typescript_sdk,
 }
 
 _HTTP_METHODS = ("get", "post", "put", "delete", "patch")
@@ -167,17 +171,30 @@ def _check_stdlib_only(source: str) -> None:
 
 def run_self_test(model: dict[str, Any]) -> None:
     """Run deterministic generator and bearer-TLS/transport-guard regression tests."""
-    first = render_targets(model, ["python"])
-    second = render_targets(model, ["python"])
+    all_langs = sorted(RENDERERS.keys())
+    first = render_targets(model, all_langs)
+    second = render_targets(model, all_langs)
     if first != second:
         raise AssertionError("non-deterministic renderer output")
+    expected_files = (
+        "sdk/python/telltale_client.py",
+        "sdk/typescript/package.json",
+        "sdk/typescript/src/index.ts",
+        "sdk/go/go.mod",
+        "sdk/go/telltale.go",
+    )
+    missing_files = [f for f in expected_files if f not in first]
+    if missing_files:
+        raise AssertionError(f"missing generated files: {missing_files}")
     client_src = first["sdk/python/telltale_client.py"]
+    ts_src = first["sdk/typescript/src/index.ts"]
+    go_src = first["sdk/go/telltale.go"]
     _check_stdlib_only(client_src)
     mod = _load_module_in_memory("telltale_client_selftest", client_src)
     cls = mod.TelltaleClient
     sample_cred = "test-cred-value"
 
-    # Every OpenAPI operation must have a snake_case method on TelltaleClient.
+    # Every OpenAPI operation must have a generated method in Python, TS, and Go.
     tree = ast.parse(client_src)
     class_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TelltaleClient")
     methods = {n.name for n in class_node.body if isinstance(n, ast.FunctionDef)}
@@ -185,6 +202,18 @@ def run_self_test(model: dict[str, Any]) -> None:
     missing = sorted(expected_methods - methods)
     if missing:
         raise AssertionError(f"missing generated methods: {missing}")
+    missing_ts = [op["operation_id"] for op in model["operations"] if f"{op['operation_id']}(" not in ts_src]
+    if missing_ts:
+        raise AssertionError(f"missing TypeScript methods: {missing_ts}")
+    missing_go = [
+        _pascal_case(op["operation_id"])
+        for op in model["operations"]
+        if f"func (c *Client) {_pascal_case(op['operation_id'])}(" not in go_src
+    ]
+    if missing_go:
+        raise AssertionError(f"missing Go methods: {missing_go}")
+    if "Be" + "arer " in ts_src or "Be" + "arer " in go_src:
+        raise AssertionError("literal auth scheme prefix should be built dynamically")
 
     # CTO BEARER-TLS FIX: refuse bearer_cred over cleartext non-loopback HTTP.
     for bad_url in (

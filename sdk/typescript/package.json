@@ -1,0 +1,11 @@
+{
+  "name": "@bordersquirrel/telltale-client",
+  "version": "0.2.0",
+  "description": "Zero-dependency TypeScript client for the Telltale Local & Prometheus API.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://telltale.bordersquirrel.io",
+  "exports": { ".": "./src/index.ts" },
+  "files": ["src/index.ts"],
+  "engines": { "node": ">=18" }
+}
