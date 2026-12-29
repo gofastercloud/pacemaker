@@ -1,14 +1,16 @@
-# Pacemaker Threat Model
+# Telltale Threat Model
 
 ## Scope & Assets
 
-This threat model covers `pacemaker` v0.1.0 (`pacemaker --once`, `pacemaker --watch` / `pacemakerd`, CLI verbs, `pacemaker mcp`, Local API v1, Prometheus `/metrics`, state persistence, OS/platform probes, and opt-in AI harness collectors) at commit `d7c87ff`.
+This threat model covers **Telltale** (`telltale` v0.1.0, Blood `0.0.26+`, commit `f36d4f5`) across the daemon (`--once`, `--watch`), 8 CLI verbs, consolidated 5-verb `telltale mcp` (plus legacy 11-tool aliases), Local API v1, `GET /v1/capsule`, embedded WebUI, Prometheus `/metrics`, OS/GPU/cgroup v2 probes, opt-in AI harness collectors, and the v0.3–v0.5 library modules (OTLP/HTTP JSON receiver & rollup exporter, FinOps/deadman safety vitals, sandbox `telltale-ingest.sock`, `DiskFlightRing`, and edge `rollup_push`).
+
+> **Historical naming note:** Earlier revisions used the name `pacemaker` (`d7c87ff`). Internal Blood namespaces still declare `namespace pacemaker` and `package.blood` keeps `entry: "pacemaker.main"` for compatibility.
 
 **Protected assets:**
-- Host telemetry integrity (snapshots, anomaly baselines, learning state, alarm rules, ingested custom metrics).
-- Availability of the monitored host and `pacemakerd` loop (bounded CPU, memory, file descriptors, and subprocesses).
-- Confidentiality of local user telemetry, runtime configuration, and `state_dir` files (no credentials/OAuth tokens are collected).
-- Control-plane integrity (creating/deleting alarms, subscriptions, rules, snoozes, restarting Learning Mode, pushing metrics).
+- Host, GPU, cgroup v2, and custom metric telemetry integrity (snapshots, anomaly baselines, learning state, alarm rules, flight-recorder ring).
+- Availability of the monitored host and daemon loop (bounded CPU, memory, file descriptors, disk size, and subprocesses).
+- Confidentiality of local user telemetry, runtime configuration, `state_dir` files, and bearer/capability credentials (zero raw prompts, logs, or OAuth tokens collected).
+- Control-plane integrity (alarms, rules, snoozes, Learning Mode, capability revocation, deadman latching, pressure state).
 
 **Out of scope:**
 - Compromised same-UID local process or host root/kernel attacker.
@@ -19,8 +21,11 @@ This threat model covers `pacemaker` v0.1.0 (`pacemaker --once`, `pacemaker --wa
 ```mermaid
 flowchart TB
     subgraph LocalUser["Trusted: Same-UID Local Caller"]
-        CLI["CLI verbs / pacemaker mcp"]
+        CLI["CLI verbs / telltale mcp"]
         App["Local app / agent (SDK)"]
+    end
+    subgraph Sandbox["Semi-Trusted: Sandboxed Agent (Seatbelt/Landlock/Firecracker)"]
+        Worker["Per-worktree capability writer"]
     end
     subgraph UntrustedLocal["Untrusted: Other Local UID"]
         OtherUid["Different UID process"]
@@ -28,49 +33,61 @@ flowchart TB
     subgraph UntrustedBrowser["Untrusted: Browser / Remote Web Origin"]
         Web["Malicious tab / DNS rebinding"]
     end
-    subgraph External["External / OS Subprocess Boundary"]
+    subgraph External["External / OS / Storage Boundaries"]
         Scraper["Prometheus scraper"]
-        Child["OS probes · agy / opencode"]
-        Fs["state_dir · Claude JSONL · /proc"]
+        Otlp["OTLP/HTTP JSON sender / upstream collector"]
+        Child["OS/GPU probes · agy / opencode"]
+        Fs["state_dir · Claude JSONL · /proc · disk ring"]
     end
 
-    CLI -->|"TB-1: 0700 UDS + peer UID"| Daemon["pacemakerd"]
+    CLI -->|"TB-1: 0700 UDS + peer UID"| Daemon["telltale daemon"]
     OtherUid -->|"TB-1: rejected by mode & UID"| Daemon
-    App -->|"TB-2: 127.0.0.1 TCP"| Daemon
-    Web -->|"TB-2: CSRF / Host / Origin"| Daemon
-    Scraper -->|"TB-3: PACEMAKER_METRICS_ADDR"| Metrics["MetricsServer /metrics"]
-    Daemon -->|"TB-4: spawn_io / Process.run"| Child
+    App -->|"TB-2: 127.0.0.1 TCP + CSRF + Bearer"| Daemon
+    Web -->|"TB-2: Host / Origin / Sec-Fetch-Site / CSP"| Daemon
+    Scraper -->|"TB-3: TELLTALE_METRICS_ADDR"| Metrics["MetricsServer /metrics"]
+    Daemon -->|"TB-4: bounded cmd + -- + native FFI"| Child
     Daemon -->|"TB-5: lstat 0700 / AtomicFile 0600"| Fs
+    Worker -->|"TB-6: 0600 telltale-ingest.sock (write-only)"| IngestSock["IngestSocketServer"]
+    Otlp <-->|"TB-7: JSON-only 415 / loopback / TLS policy"| OtlpMod["OtlpReceiver & OtlpRollupExporter"]
+    Daemon -->|"TB-8: O_NOFOLLOW / CRC32 / 4–16 MiB"| Fs
 ```
 
 ## STRIDE Threat Analysis
 
-Ratings reflect **current residual risk** at commit `d7c87ff` (before proposed SDR-001/SDR-002/ADR-001/ADR-002 remediations land).
+Ratings reflect **current residual risk at commit `f36d4f5`**, noting both verified mitigations and remaining gaps honestly.
 
-| ID | Category | Threat | Current Mitigation | Residual Gap | Risk | Target |
+| ID | Category | Threat | Current Mitigation | Residual Gap | Risk | Ref |
 | --- | --- | --- | --- | --- | --- | --- |
-| `T-01` | Spoofing / Elevation | Cross-UID local caller connects to UDS API, or `current_uid()` fails and falls back to `0u32` (root). | `0700` UDS mode + `peer.uid()` check in `accept_some`; `notify_uds_line` fails closed. | `current_uid()` in `src/api_http.blood` returns `0u32` on `Unix.pair`/`peer` error (fail-open to UID 0). | **High** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
-| `T-02` | Spoofing | Local attacker replaces the UDS path with a symlink or rogue listener to intercept CLI/MCP calls or notifications. | `notify_uds_line_with_uid` checks `lstat` (non-symlink, socket) and `peer.uid()`. `ApiServer.start` rejects `s.kind != .Other`. | `daemon_call` (`src/mcp_client.blood`) connects without `lstat` or `peer.uid()` check. `ApiServer.start` does not explicitly differentiate `.Symlink` in errors. | **Medium** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
-| `T-03` | Tampering | Malicious web page issues cross-origin `POST` (form/fetch) or DNS-rebinding attack against `127.0.0.1:<port>` (`POST /v1/ingest`, `/v1/alarms`, `/v1/learning`, `/v1/snooze`, `GET /v1/events`). | `ApiServer.start` binds `127.0.0.1` only. | Neither `api_http.blood` nor `metrics_http.blood` validates `Host`, `Origin`, or `Sec-Fetch-Site`. | **High** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `T-04` | Tampering | Symlink swap or relaxed permissions in `state_dir` redirect/corrupt `runtime.state` or `learning.state`; truncated writes leave partial state. | `check_state_dir` enforces non-symlink dir with exact mode `0700`; `state_write_atomic` uses `0600` `AtomicFile`, `abort()`, and `SyncMode.Ordered`; decoders validate headers/fields. | `state_read_text` calls unbounded `Fs.read_text`; snoozes and buffered anomalies are ephemeral (acceptable for v0.1.0, must be documented). | **Low** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
-| `T-05` | Tampering | Crafted metric names, label keys/values, or Prometheus label chars collide (`m{a="b"}` vs `m` + `a=b`) or inject newlines into Prometheus text output. | `validate_metric_name`, `validate_label_key`, duplicate-key rejection, `escape_label_value`, `prom_escape`, `is_finite_f64`, non-negative counter check. | `create_alarm` and `parse_cond` (`src/api.blood`) do not reject non-finite thresholds; `parse_params` splits on `=` without percent-decoding; `escape_label_value` escapes `\r` whereas Prometheus text format only specifies `\\`, `\"`, `\n`. | **Low** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `T-06` | Repudiation | Omitted `ts` on `POST /v1/ingest` records `ts_ns = 0`, breaking chronological audit trail, subscription `last_ts` cursors, and runway linear fit. | Explicit `ts` is parsed and validated as `u64`. | `api.blood` `ingest_request`, `client.blood`, and `mcp_tools.blood` default omitted `ts` to `0u64` instead of `Clock.now()`. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `T-07` | Info Disclosure | Other local users read `runtime.state`, `learning.state`, or UDS socket metadata. | `0700` dir, `0600` state files, `0700` UDS socket. | None if `SDR-001` closes `current_uid()` fallback. | **Low** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
-| `T-08` | Info Disclosure | OAuth/credential exposure via AI harness collectors, or unintended LAN exposure of `/metrics`. | Harness collectors are opt-in and touch only public CLI stats / local JSONL. | `MetricsServer.bind` permits non-loopback `PACEMAKER_METRICS_ADDR` (e.g. `0.0.0.0`) with no warning or explicit opt-in guard. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `T-09` | Denial of Service | Cardinality or byte-length explosion via high-cardinality labels, huge label keys/values, long metric names, or many form params. | `INGEST_MAX_SERIES = 256`, `RegistryConfig.max_series = 10000`, `API_MAX_REQUEST = 16384`, `METRICS_DEFAULT_MAX_{PROCS,MOUNTS,DIRS} = 64`, `API_MAX_ENTRIES = 64`. | No explicit cap on label count per series, metric-name length, label key/value byte length, or form-parameter count. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `T-10` | Denial of Service | Hung or verbose child subprocess stalls `pacemakerd` or exhausts RAM; giant Claude JSONL file exhausts RAM. | `src/probe.blood` enforces `5 s` end-to-end deadline, `256 KiB` cap, `own_group: true`, `child.abort()`, and `read_text_bounded`. | `src/harness_usage.blood` `run_harness_cmd` uses unbounded `Process.run`; `collect_claude_jsonl` uses unbounded `walk_dir` and `Fs.read_text`. `poll_once` runs transient registry allocation every tick. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md), [`ADR-001`](adr/ADR-001-zero-alloc-idle-tick-and-unified-metrics.md) |
-| `T-11` | Denial of Service | Slowloris / silent or partial-write TCP client stalls the single-threaded daemon pump loop. | `metrics_http.blood` uses bounded `recv_http_head_fd` and `send_all_fd` (`50 ms`, `128` retries, `8 KiB` cap). | `api_http.blood` `serve_conn` uses a single unlooped `read_some` and ignores partial/`WouldBlock` write errors. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
-| `T-12` | Denial of Service (Cost) | Duplicated verbose MCP responses exhaust agent context windows and double token cost. | `DAEMON_MAX_RESPONSE_BYTES = 4 MiB`; `API_MAX_POINTS = 3600`. | `to_tool_result` duplicates identical JSON in both `content[].text` and `structuredContent`. | **Medium** | [`ADR-002`](adr/ADR-002-1p-toml-and-compact-mcp-payloads.md) |
+| `T-01` | Spoofing / Elevation | Cross-UID local caller connects to UDS API, or UID lookup fails open to `0u32` (root). | `current_uid_checked()` fails closed; legacy `current_uid()` returns `API_INVALID_UID`; `0700` UDS mode + `peer.uid()` check in `accept_some`. | None identified. | **Mitigated** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
+| `T-02` | Spoofing | Local attacker swaps UDS path with symlink or rogue listener. | `check_uds_mode` explicitly rejects `.Symlink` and non-`S_IFSOCK`; `verify_existing_uds_ok`, `verify_created_uds`, `daemon_call`, and `notify_uds_line_with_uid` verify `lstat` and `peer.uid()`. | Inherent POSIX TOCTOU minimised by dedicated user-owned `0700` dir. | **Low** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
+| `T-03` | Tampering | Malicious web page attempts cross-origin CSRF or DNS rebinding against `127.0.0.1:<port>` or injects script into WebUI. | `check_loopback_csrf` validates `Host`, `Origin`, and `Sec-Fetch-Site` and fails closed if `listener_local_port` fails. Embedded WebUI enforces strict `WEBUI_CSP`, `nosniff`, and `X-Frame-Options: DENY`. | None on `ApiServer`. | **Mitigated** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
+| `T-04` | Tampering | Symlink swap, relaxed permissions, or torn writes corrupt `runtime.state` or `learning.state`. | `check_state_dir` enforces non-symlink exact `0700`; `state_write_atomic` uses `0600` `AtomicFile`, `abort()`, and `SyncMode.Ordered`; `state_read_text` rejects symlinks/non-regular files. | `state_read_text` still uses unbounded `Fs.read_text`; snoozes/buffered anomalies remain ephemeral. | **Low** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
+| `T-05` | Tampering | Crafted metric names, labels, or non-finite thresholds collide or inject Prometheus newlines. | `MAX_METRIC_NAME_LEN = 128`, `MAX_LABEL_KEY_LEN = 64`, `MAX_LABEL_VALUE_LEN = 256`, `MAX_LABELS_PER_SERIES = 16`, `API_MAX_PARAMS = 64`, `std.url.decode_component`, `is_finite_f64` in ingest/config/`create_alarm`/`parse_cond`, duplicate-key rejection, `prom_escape`, namespace prefix isolation. | Buffered `GET /v1/anomalies` omits `welford_z`/`ewma_mean`/`mad_z` (live SSE includes them). | **Low** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
+| `T-06` | Repudiation | Omitted `ts` on `POST /v1/ingest` records `ts_ns = 0`, disrupting ordering, cursors, and runway fits. | `resolve_ingest_ts` defaults `0` to injected `now_ns` (used in `ingest_socket.blood` and `ingest.blood`). | `api_routes.blood` `ingest_request_for` passes `0u64` when `ts` is omitted and `ApiState.ingest.default_ts_ns` defaults to `0u64`. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
+| `T-07` | Info Disclosure | Other local users read `runtime.state`, `learning.state`, or UDS socket metadata. | Exact `0700` dir, `0600` state files, `0700` control UDS, `0600` ingest UDS. | None identified. | **Mitigated** | [`SDR-001`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) |
+| `T-08` | Info Disclosure | Unintended LAN exposure of `/metrics`, or credential leak via harness collectors. | Harness collectors are opt-in and touch only public CLI stats / local JSONL. `[[ingest.namespaces]]` enforces SHA-256 grants and scope checks. | `MetricsServer.bind` permits non-loopback `TELLTALE_METRICS_ADDR` without an explicit opt-in guard; zero grants allow unauthenticated loopback reads. | **Medium** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
+| `T-09` | Denial of Service | Cardinality or byte-length explosion via high-cardinality labels or long names/params. | Bounded caps across `MetricRegistry`, `IngestEngine` (`64`/ns, `256` global), `registry_schema`, `API_MAX_PARAMS = 64`, `METRICS_DEFAULT_MAX_{PROCS,MOUNTS,DIRS} = 64`, `CAPSULE_MAX_BYTES = 512`. | None identified. | **Mitigated** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
+| `T-10` | Denial of Service | Hung/verbose child probe or giant Claude JSONL stalls daemon or exhausts RAM. | `probe_cmd.blood` / `probe_du.blood` (`5 s`, `256 KiB`, `own_group: true`, `reset_sigpipe: true`, `--`), native zero-fork probes, transient `ENOENT`/`du` exit-1 handling, bounded `harness_usage.blood` (`5 s` / `256 KiB` CLI; `64` files / `1 MiB` file / `4 MiB` total JSONL), `DaemonLoopGate` 10 Hz idle skip. | None identified. | **Mitigated** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md), [`ADR-001`](adr/ADR-001-zero-alloc-idle-tick-and-unified-metrics.md) |
+| `T-11` | Denial of Service | Slowloris or partial-write TCP/UDS client stalls single-threaded pump loop. | Shared `http_wire` + byte-accurate `api_read_request` (`16 KiB` cap, `8 KiB` head, `50 ms` deadlines, `128` retries) across both `ApiServer` and `MetricsServer`. | None identified. | **Mitigated** | [`SDR-002`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) |
+| `T-12` | Denial of Service (Cost) | Verbose MCP tool schemas/responses bloat agent context windows and token spend. | Compact 5-verb `telltale mcp` (`serve_mcp_compact`), `<150`-token `GET /v1/capsule` (`CAPSULE_MAX_BYTES = 512`), compact `plan_tool` responses (no duplicated `structuredContent`, default `n=20`). | Legacy 11-tool `src/mcp_server.blood` remains for compatibility. | **Low** | [`ADR-002`](adr/ADR-002-1p-toml-and-compact-mcp-payloads.md) |
+| `T-13` | Denial of Service / Tampering | OTLP/HTTP JSON receiver hit with Protobuf payloads, huge batches, or duplicate streaming token events inflating usage. | JSON-only (`415` on Protobuf/gRPC), `OTLP_MAX_BODY_BYTES = 1 MiB`, `OTLP_MAX_POINTS_PER_REQ = 1024`, bounded LRU `ResponseDedup` (`512`/`4096`), `ActiveRunTable` (`128`/`1024`), 64-bucket `LogHistogram` (`512 B`). | Library module not yet mounted on `POST /v1/metrics` in `api_routes.blood`. | **Low** | [`docs/sdr/INDEX.md`](sdr/INDEX.md) |
+| `T-14` | SSRF / Injection / Info Disclosure | Outbound OTLP rollup exporter fooled by spoofed loopback host (`127.0.0.1.evil.test`), IPv6 CRLF injection, cleartext non-loopback bearer leak, or unbounded retry spool. | `ot_has_unsafe_uri_byte` runs **before** IPv6 `[::1]` branch; `is_exact_loopback_host`; `validate_transport_policy` rejects bearer over cleartext non-loopback HTTP; bounded FIFO spool (`16`/`32` items, `256`/`512 KiB`, `3`/`8` attempts). | No bundled TLS adapter; `https://` drops cleanly until an external TLS transport is supplied. | **Low** | [`docs/sdr/INDEX.md`](sdr/INDEX.md) |
+| `T-15` | Elevation / Tampering / DoS | Compromised sandbox attempts to read metrics, spoof another worktree's namespace, brute-force table position, or stall `telltale-ingest.sock` with a silent peer. | Mode `0600` socket, SHA-256 per-worktree capabilities (`>=16` B, max `64`), constant-time full-table scan, `can_read: false`, rejects read/HTTP verbs and CR/LF, zero bytes written back, non-blocking client fds with `5 ms` / `8`-poll deadline, `4096 B` frame cap. | Not yet wired into `main.blood` daemon startup. | **Low** | [`docs/sdr/INDEX.md`](sdr/INDEX.md) |
+| `T-16` | Tampering / Info Disclosure | Agent FinOps/safety vitals abused to smuggle raw logs, replay stale heartbeats, skew timestamps backwards, or fail open on invalid config. | Zero raw log/prompt storage; `normalise_sha256_hex` enforces exact 64-hex SHA-256; monotonic seq anti-replay; clock regression latches `.ClockRegression` / `clock_regression`; invalid configs fail closed immediately (`.InvalidConfig` / `.Tripped`); sanitised reason codes (`[a-z0-9_]`, `<=48 B`). | Library modules awaiting daemon/API integration. | **Low** | [`docs/sdr/INDEX.md`](sdr/INDEX.md) |
+| `T-17` | Tampering / DoS | `DiskFlightRing` symlink attack, torn superblock/slot corruption mid-panic, or unbounded disk growth. | `.ReadWriteCreateNoFollow` (`O_NOFOLLOW`) refuses symlinks; fixed size `4–16 MiB` (`slot_bytes` `64..=4096`); dual CRC-32 A/B superblocks; per-slot CRC-32 (`TTR1`); forward post-superblock recovery skips corrupt tail cleanly. | Not yet wired into daemon CLI/config. | **Low** | [`docs/sdr/INDEX.md`](sdr/INDEX.md) |
+| `T-18` | Info Disclosure / Policy | Reachable Cloud node accidentally pushes telemetry outbound instead of staying pull-only. | `RollupPushConfig.cloud_default()` enforces `PrometheusPull`; `CloudReachable` push is rejected fail-closed; `EdgeUnreachable` / `CiEphemeral` push capped at `60 s`, `256` series, `128 KiB`, `2 s` connect / `100 ms` write deadline. | Not yet wired into daemon CLI/config. | **Low** | [`docs/sdr/INDEX.md`](sdr/INDEX.md) |
 
 ## Mitigated Threats (Verified in Code)
 
-- **Shell/command injection in probes:** Eliminated in `#9` — `notify_uds_line` uses native `std.sys.Unix` (no `sh -c nc -U`); `df -k --` and `du -sk --` pass `--`; `run_cmd_stdout_bounded` uses argv arrays without a shell.
-- **Unbounded Prometheus metric explosion:** `MetricsExporter` enforces `64`-entry caps on mounts, dirs, and processes, tracks dropped series in `pacemaker_metrics_dropped_total`, and emits `0` resets for removed labels (`pacemaker_metrics_stale_reset_total`).
+- **Shell/command injection in probes:** Eliminated — `notify_uds_line` uses native `std.sys.Unix`; `df -k --` and `du -sk --` pass `--`; `run_cmd_stdout_bounded` uses argv arrays without a shell.
+- **Unbounded Prometheus metric explosion:** `MetricsExporter` enforces `64`-entry caps on mounts, dirs, and processes, tracks dropped series in `telltale_metrics_dropped_total`, and emits `0` resets for removed labels (`telltale_metrics_stale_reset_total`).
 - **Inflated scrape counters:** `MetricsServer.serve_conn` increments `scrapes_total` strictly on successful `200 OK` `GET /metrics` responses.
-- **O(N) MAD window shifting:** `LearningState` replaced linear window shifting with an O(1) circular ring (`Baseline.write_idx`) in `#25`.
+- **O(N) MAD window shifting:** `LearningState` uses an O(1) circular ring (`Baseline.write_idx`).
+- **Legacy `bsq-` asset leak in WebUI:** Verified absent by `src/webui_tests.blood` (`assert(!html.contains("bsq-"))`).
 
 ## Assumptions & Residual Risk Acceptance
 
-- A hostile same-UID process already has full access to the user's files, sockets, and environment variables; `pacemaker` does not defend against same-UID compromise.
-- Non-root macOS `ioreg`/`memory_pressure`/`pmset` probes reflect only host-wide metrics available to standard users; missing sources degrade gracefully to `None`.
-- Webhook transport rendering (`src/notify.blood`) is currently pure formatting (no outbound TLS client in `pacemaker`), so SSRF is not exposed in v0.1.0; any future outbound webhook sender must introduce an explicit destination allow-list and SSRF threat entry.
+- A hostile same-UID process already has full access to the user's files, sockets, and environment variables; Telltale does not defend against same-UID compromise.
+- Non-root macOS `ioreg`/`memory_pressure`/`pmset` probes reflect only host-wide metrics available to standard users; missing sources degrade gracefully to `.None`.
+- Webhook transport rendering (`src/notify.blood`) is pure formatting with no outbound TLS client, so webhook SSRF is not exposed.
+- Outbound OTLP rollup export (`src/otlp_transport.blood`, `src/rollup_push.blood`) must enforce HTTPS via a TLS-terminating proxy or future TLS adapter for any non-loopback collector.
