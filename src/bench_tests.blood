@@ -1,0 +1,151 @@
+/// Deterministic unit tests for `pacemaker bench` (zero wall-clock sleeps).
+namespace pacemaker
+
+fn bench_argv(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+fn bench_args_fail(parts: [str]) -> bool {
+    let r = try { parse_bench_args(bench_argv(parts).view_of())? }
+    r is .Err(_)
+}
+
+test "parse_bench_args handles defaults, flags, and rejects invalid input" {
+    let def = parse_bench_args(bench_argv(["bench"]).view_of())?
+    assert(def.iters == 1024u64 && def.series == 256u64 && def.e2e_iters == 200u64 && def.scrape_iters == 5u64)
+    assert(!def.skip_e2e && !def.skip_micro && !def.json && !def.help)
+
+    let custom = parse_bench_args(bench_argv(["bench", "--iters", "64", "--series", "16", "--e2e-iters", "10", "--scrape-iters", "2", "--micro-only", "--json"]).view_of())?
+    assert(custom.iters == 64u64 && custom.series == 16u64 && custom.e2e_iters == 10u64 && custom.scrape_iters == 2u64)
+    assert(custom.skip_e2e && !custom.skip_micro && custom.json)
+
+    let help = parse_bench_args(bench_argv(["bench", "--help"]).view_of())?
+    assert(help.help)
+
+    assert(bench_args_fail(["bench", "--iters", "0"]))
+    assert(bench_args_fail(["bench", "--series", "abc"]))
+    assert(bench_args_fail(["bench", "--e2e-iters"]))
+    assert(bench_args_fail(["bench", "--unknown"]))
+    assert(bench_args_fail(["bench", "--micro-only", "--e2e-only"]))
+}
+
+test "make_bench_result computes exact percentiles from sorted ok samples only" {
+    let empty = make_bench_result("x", "e2e", 5u64, [], 0u64, 123u64, "none")
+    assert(empty.attempted == 5u64 && empty.ok == 0u64 && empty.ops_per_sec == 0.0)
+    assert(empty.min_ns == 0u64 && empty.p50_ns == 0u64 && empty.p99_ns == 0u64 && empty.max_ns == 0u64)
+    assert(bench_incomplete(empty))
+
+    let unsorted: Vec<u64> = [500u64, 100u64, 400u64, 200u64, 300u64]
+    let r = make_bench_result("y", "in-process", 5u64, unsorted.view_of(), 1_500u64, 2048u64, "ok")
+    assert(!bench_incomplete(r))
+    assert(r.min_ns == 100u64 && r.p50_ns == 300u64 && r.p95_ns == 500u64 && r.p99_ns == 500u64 && r.max_ns == 500u64)
+    assert(r.ops_per_sec > 3_000_000.0)
+}
+
+test "HTTP 200 ok filters exclude errors and malformed replies from e2e populations" {
+    assert(is_ingest_http_200_ok("HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}"))
+    assert(!is_ingest_http_200_ok("HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"accepted\":false}"))
+    assert(!is_ingest_http_200_ok("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\n\r\n{}"))
+    assert(!is_ingest_http_200_ok("HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}"))
+    assert(!is_ingest_http_200_ok("garbage"))
+
+    assert(is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\npacemaker_load_1m 1.5"))
+    assert(!is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"))
+    assert(!is_http_200_metrics_ok("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"))
+
+    let mixed_replies: Vec<str> = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}",
+        "not-http",
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}",
+    ]
+    let ok_ns: Vec<u64> = []
+    let ok_total = 0u64
+    for i in 0..mixed_replies.len() {
+        let dt = (i + 1u64) * 1000u64
+        if is_ingest_http_200_ok(mixed_replies[i]) {
+            ok_ns.push(dt)
+            ok_total += dt
+        }
+    }
+    let res = make_bench_result("uds_post_ingest_4", "e2e", mixed_replies.len(), ok_ns.view_of(), ok_total, 4096u64, "mixed")
+    assert(res.attempted == 5u64 && res.ok == 2u64 && res.total_ns == 4000u64)
+    assert(res.min_ns == 1000u64 && res.max_ns == 3000u64)
+    assert(bench_has_failure([res.clone()]))
+    let txt = format_bench_text([res.clone()], BenchConfig.defaults(), 4096u64, "test")
+    assert(txt.contains("ok=2/5") && txt.contains("[INCOMPLETE: 3 non-200/failed]") && txt.contains("ERROR:"))
+    let js = format_bench_json([res], BenchConfig.defaults(), 4096u64, "test")
+    assert(js.contains("\"attempted\":5,\"ok\":2,\"incomplete\":true") && js.contains("\"incomplete_count\":1"))
+}
+
+test "RSS parsers read Linux VmHWM with VmRSS fallback and macOS ps output" {
+    let linux_status = "Name:\tpacemaker\nVmPeak:\t   12345 kB\nVmHWM:\t    8192 kB\nVmRSS:\t    4096 kB\n"
+    assert(parse_proc_vmhwm_kib(linux_status) == 8192u64)
+    assert(parse_proc_vmhwm_kib("VmRSS:\t    4096 kB\n") == 4096u64)
+    assert(parse_proc_vmhwm_kib("empty\n") == 0u64)
+    assert(parse_ps_rss_kib("  16384\n") == 16384u64)
+    assert(parse_ps_rss_kib("bad") == 0u64)
+}
+
+test "formatters clearly separate in-process and e2e sections with caveats" {
+    let micro = make_bench_result("ring_push", "in-process", 2u64, [100u64, 120u64], 220u64, 0u64, "ring")
+    let e2e = make_bench_result("uds_post_ingest_4", "e2e", 2u64, [5000u64, 6000u64], 11000u64, 2048u64, "uds")
+    let txt = format_bench_text([micro.clone(), e2e.clone()], BenchConfig.defaults(), 2048u64, "test")
+    assert(txt.contains("In-Process Microbenchmarks"))
+    assert(txt.contains("End-to-End Benchmarks"))
+    assert(txt.contains("Caveats:"))
+    assert(txt.contains("ONLY HTTP 200 ok"))
+    assert(!txt.contains("[INCOMPLETE:") && !txt.contains("ERROR:"))
+    assert(!bench_has_failure([micro.clone(), e2e.clone()]))
+    let js = format_bench_json([micro, e2e], BenchConfig.defaults(), 2048u64, "test")
+    assert(js.contains("\"incomplete_count\":0") && js.contains("\"caveat\":"))
+}
+
+test "run_micro_benchmarks executes all four honest microbenchmarks deterministically" {
+    provide { std.sys.Host } {
+        let cfg = BenchConfig.defaults()
+        cfg.iters = 32u64
+        cfg.series = 8u64
+        let rs = run_micro_benchmarks(cfg)
+        assert(rs.len() == 4u64)
+        assert(rs[0].name == "ring_push" && rs[0].ok == 32u64)
+        assert(rs[1].name == "welford_ewma" && rs[1].ok == 32u64)
+        assert(rs[2].name == "registry_record_8" && rs[2].ok == 32u64)
+        assert(rs[3].name == "ingest_mad_8" && rs[3].ok == 32u64)
+        assert(!bench_has_failure(rs.view_of()))
+    }
+}
+
+test "run_uds_ingest_e2e completes live 0700 UDS HTTP/1.1 round-trips with zero drops" {
+    provide { std.sys.Host } {
+        let cfg = BenchConfig.defaults()
+        cfg.e2e_iters = 8u64
+        cfg.series = 4u64
+        let r = run_uds_ingest_e2e(cfg)
+        assert(r.name == "uds_post_ingest_4" && r.category == "e2e")
+        assert(r.attempted == 8u64 && r.ok == 8u64 && !bench_incomplete(r))
+    }
+}
+
+layer BenchMockProbe: ProbeBackend {
+    fn collect(_cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+        bench_snap(now_ns, 1.25)
+    }
+}
+
+test "run_host_step_scrape_e2e and sample_peak_rss_kib succeed deterministically with mock probe" {
+    provide { std.sys.Host, BenchMockProbe } {
+        let (rss, src) = sample_peak_rss_kib(0u64)
+        assert(rss > 0u64 && !src.is_empty())
+        let cfg = BenchConfig.defaults()
+        cfg.scrape_iters = 2u64
+        let r = run_host_step_scrape_e2e(cfg)
+        assert(r.name == "host_step_metrics_scrape" && r.category == "e2e")
+        assert(r.attempted == 2u64 && r.ok == 2u64 && !bench_incomplete(r))
+    }
+}

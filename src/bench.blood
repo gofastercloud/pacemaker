@@ -1,0 +1,282 @@
+/// Reproducible `pacemaker bench` CLI parsing, stats helpers, honest formatters, and entrypoint.
+namespace pacemaker
+
+/// Configuration for `pacemaker bench`.
+@derive(Eq, Show)
+pub struct BenchConfig {
+    pub iters: u64,
+    pub series: u64,
+    pub e2e_iters: u64,
+    pub scrape_iters: u64,
+    pub skip_e2e: bool,
+    pub skip_micro: bool,
+    pub json: bool,
+    pub help: bool,
+}
+
+/// Default benchmark configuration (fast, reproducible, 256-series workloads).
+pub fn BenchConfig.defaults() -> BenchConfig {
+    BenchConfig { iters: 1024u64, series: 256u64, e2e_iters: 200u64, scrape_iters: 5u64, skip_e2e: false, skip_micro: false, json: false, help: false }
+}
+
+/// Aggregated result for a single microbenchmark or end-to-end benchmark.
+@derive(Eq, Show)
+pub struct BenchSampleResult {
+    pub name: str,
+    pub category: str,
+    pub attempted: u64,
+    pub ok: u64,
+    pub total_ns: u64,
+    pub min_ns: u64,
+    pub p50_ns: u64,
+    pub p95_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+    pub ops_per_sec: f64,
+    pub peak_rss_kib: u64,
+    pub note: str,
+}
+
+/// CLI usage text for `pacemaker bench`.
+pub fn bench_usage_text() -> str {
+    "Usage: pacemaker bench [OPTIONS]\n  --iters N          In-process iterations per microbenchmark (default 1024)\n  --series N         Distinct metric series for registry/ingest/UDS benches (default 256)\n  --e2e-iters N      Live 0700 UDS POST /v1/ingest round-trips (default 200)\n  --scrape-iters N   Live host PacemakerEngine.step + /metrics scrapes (default 5)\n  --micro-only       Run only in-process microbenchmarks\n  --e2e-only         Run only end-to-end UDS/HTTP and host scrape benchmarks\n  --json             Emit structured JSON output\n  --help, -h         Show this help text\n"
+}
+
+fn bench_pos_u64(flag: str, raw: str) -> u64 fails { ToolError } {
+    let v = std.num.parse_u64(raw) catch { _ => fail ToolError { message: "invalid ${flag} '${raw}' (expected positive integer)" } }
+    if v == 0u64 { fail ToolError { message: "${flag} must be >= 1" } }
+    v
+}
+
+/// Parses `pacemaker bench ...` arguments (`argv[0]` is `"bench"`).
+pub fn parse_bench_args(argv: [str]) -> BenchConfig fails { ToolError } {
+    let cfg = BenchConfig.defaults()
+    let i = 1u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--help" || a == "-h" { cfg.help = true; return cfg }
+        else if a == "--micro-only" { cfg.skip_e2e = true }
+        else if a == "--e2e-only" { cfg.skip_micro = true }
+        else if a == "--json" { cfg.json = true }
+        else if a == "--iters" || a == "--series" || a == "--e2e-iters" || a == "--scrape-iters" {
+            if i + 1u64 >= argv.len() { fail ToolError { message: "missing value for ${a}" } }
+            i += 1u64
+            let v = bench_pos_u64(a, argv[i])?
+            if a == "--iters" { cfg.iters = v }
+            else if a == "--series" { cfg.series = v }
+            else if a == "--e2e-iters" { cfg.e2e_iters = v }
+            else { cfg.scrape_iters = v }
+        } else {
+            fail ToolError { message: "unknown bench flag '${a}'" }
+        }
+        i += 1u64
+    }
+    if cfg.skip_e2e && cfg.skip_micro { fail ToolError { message: "--micro-only and --e2e-only cannot both be set" } }
+    cfg
+}
+
+/// Non-recursive shell sort for `u64` latency samples (fast and bounded stack).
+pub fn sort_u64_copy(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..xs.len() { out.push(xs[i]) }
+    let n = out.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = out[i]
+            let j = i
+            while j >= gap && out[j - gap] > tmp {
+                out[j] = out[j - gap]
+                j -= gap
+            }
+            out[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+    out
+}
+
+/// Nearest-rank percentile from an ascending-sorted `u64` slice (`p` in 0..=100).
+fn pct_sorted_u64(sorted: [u64], p: f64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let raw = p / 100.0 * n.to_f64()
+    let rank = raw.to_u64()
+    if rank.to_f64() < raw { rank += 1u64 }
+    if rank < 1u64 { rank = 1u64 }
+    if rank > n { rank = n }
+    sorted[rank - 1u64]
+}
+
+/// Builds a `BenchSampleResult` strictly from `ok` timed observations.
+/// Any failed or non-200 attempts MUST be excluded from `ok_samples_ns` and `ok_total_ns`.
+pub fn make_bench_result(
+    name: str,
+    category: str,
+    attempted: u64,
+    ok_samples_ns: [u64],
+    ok_total_ns: u64,
+    peak_rss_kib: u64,
+    note: str,
+) -> BenchSampleResult {
+    let ok = ok_samples_ns.len()
+    let sorted = sort_u64_copy(ok_samples_ns)
+    let min_ns = if ok == 0u64 { 0u64 } else { sorted[0u64] }
+    let max_ns = if ok == 0u64 { 0u64 } else { sorted[ok - 1u64] }
+    let ops = if ok == 0u64 || ok_total_ns == 0u64 { 0.0 } else { ok.to_f64() * 1_000_000_000.0 / ok_total_ns.to_f64() }
+    BenchSampleResult {
+        name: name.clone(),
+        category: category.clone(),
+        attempted: attempted,
+        ok: ok,
+        total_ns: ok_total_ns,
+        min_ns: min_ns,
+        p50_ns: pct_sorted_u64(sorted.view_of(), 50.0),
+        p95_ns: pct_sorted_u64(sorted.view_of(), 95.0),
+        p99_ns: pct_sorted_u64(sorted.view_of(), 99.0),
+        max_ns: max_ns,
+        ops_per_sec: ops,
+        peak_rss_kib: peak_rss_kib,
+        note: note.clone(),
+    }
+}
+
+/// True when fewer responses succeeded than were attempted.
+pub fn bench_incomplete(r: BenchSampleResult) -> bool {
+    r.ok < r.attempted
+}
+
+/// True when any benchmark result had fewer ok responses than attempted.
+pub fn bench_has_failure(results: [BenchSampleResult]) -> bool {
+    for i in 0..results.len() {
+        if bench_incomplete(results[i]) { return true }
+    }
+    false
+}
+
+/// Parses Linux `/proc/self/status` for `VmHWM:` (peak RSS KiB), falling back to `VmRSS:`.
+pub fn parse_proc_vmhwm_kib(status_text: str) -> u64 {
+    let lines = status_text.lines()
+    let rss_fallback = 0u64
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("VmHWM:") || t.starts_with("VmRSS:") {
+            let parts = split_ws(t)
+            if parts.len() >= 2u64 {
+                let v = std.num.parse_u64(parts[1]) catch { _ => 0u64 }
+                if t.starts_with("VmHWM:") { return v }
+                rss_fallback = v
+            }
+        }
+    }
+    rss_fallback
+}
+
+/// Parses `ps -o rss= -p <pid>` output into KiB (`0` on invalid input).
+pub fn parse_ps_rss_kib(ps_out: str) -> u64 {
+    std.num.parse_u64(ps_out.trim()) catch { _ => 0u64 }
+}
+
+fn fmt_us(ns: u64) -> str {
+    "${ns / 1000u64}.${(ns % 1000u64) / 100u64}us"
+}
+
+fn fmt_row_text(r: BenchSampleResult) -> str {
+    let flag = if bench_incomplete(r) { "  [INCOMPLETE: ${r.attempted - r.ok} non-200/failed]" } else { "" }
+    "  ${r.name}  ok=${r.ok}/${r.attempted}  ops/s=${r.ops_per_sec.to_u64()}  min=${fmt_us(r.min_ns)}  p50=${fmt_us(r.p50_ns)}  p95=${fmt_us(r.p95_ns)}  p99=${fmt_us(r.p99_ns)}  max=${fmt_us(r.max_ns)}${flag}\n    note: ${r.note}\n"
+}
+
+fn append_section(mut out: str, title: str, results: [BenchSampleResult], cat: str) {
+    out.push("${title}\n")
+    let count = 0u64
+    for i in 0..results.len() {
+        if results[i].category == cat {
+            out.push(fmt_row_text(results[i]))
+            count += 1u64
+        }
+    }
+    if count == 0u64 { out.push("  (skipped)\n") }
+}
+
+/// Formats benchmark results as clear human-readable text separating in-process and e2e sections.
+pub fn format_bench_text(results: [BenchSampleResult], cfg: BenchConfig, peak_rss_kib: u64, rss_source: str) -> str {
+    let os = if std.os.target() == .Linux { "linux" } else { "macos" }
+    let out = "pacemaker bench (os=${os}, iters=${cfg.iters}, series=${cfg.series}, e2e_iters=${cfg.e2e_iters}, scrape_iters=${cfg.scrape_iters})\n"
+    out.push("peak_rss_kib=${peak_rss_kib} (${rss_source})\n\n")
+    append_section(mut out, "== In-Process Microbenchmarks (memory-only; NO UDS/HTTP/IPC/probe I/O) ==", results, "in-process")
+    out.push("\n")
+    append_section(mut out, "== End-to-End Benchmarks (live 0700 UDS HTTP/1.1 & host probe + /metrics scrape) ==", results, "e2e")
+    out.push("\nCaveats:\n")
+    out.push("  - In-process timings exclude socket connect/close, UID peer-cred checks, HTTP/1.1 parsing, and OS probe subprocesses.\n")
+    out.push("  - E2E UDS benchmark uses a live 0700 socket with synchronous same-process pump() and Connection: close (excludes cross-process scheduler wake-up).\n")
+    out.push("  - Throughput and latency percentiles include ONLY HTTP 200 ok responses; any ok < attempted marks the run INCOMPLETE and exits non-zero.\n")
+    if bench_has_failure(results) {
+        out.push("\nERROR: one or more benchmarks completed fewer ok responses than attempted.\n")
+    }
+    out
+}
+
+/// Formats benchmark results as structured JSON.
+pub fn format_bench_json(results: [BenchSampleResult], cfg: BenchConfig, peak_rss_kib: u64, rss_source: str) -> str {
+    let os = if std.os.target() == .Linux { "linux" } else { "macos" }
+    let incomplete_n = 0u64
+    let items = "["
+    for i in 0..results.len() {
+        if i > 0u64 { items.push(",") }
+        let r = results[i]
+        let inc = bench_incomplete(r)
+        if inc { incomplete_n += 1u64 }
+        items.push("{\"name\":${std.json.encode(r.name)},\"category\":${std.json.encode(r.category)},\"attempted\":${r.attempted},\"ok\":${r.ok},\"incomplete\":${inc},\"total_ns\":${r.total_ns},\"min_ns\":${r.min_ns},\"p50_ns\":${r.p50_ns},\"p95_ns\":${r.p95_ns},\"p99_ns\":${r.p99_ns},\"max_ns\":${r.max_ns},\"ops_per_sec\":${r.ops_per_sec},\"peak_rss_kib\":${r.peak_rss_kib},\"note\":${std.json.encode(r.note)}}")
+    }
+    items.push("]")
+    let caveat = "In-process microbenchmarks exclude UDS/HTTP/IPC/probe I/O. E2E UDS uses live 0700 socket with same-process pump and Connection: close. Only HTTP 200 ok responses enter timed throughput/percentile populations."
+    "{\"os\":${std.json.encode(os)},\"iters\":${cfg.iters},\"series\":${cfg.series},\"e2e_iters\":${cfg.e2e_iters},\"scrape_iters\":${cfg.scrape_iters},\"peak_rss_kib\":${peak_rss_kib},\"rss_source\":${std.json.encode(rss_source)},\"incomplete_count\":${incomplete_n},\"caveat\":${std.json.encode(caveat)},\"results\":${items}}\n"
+}
+
+/// Entrypoint for `pacemaker bench`. Returns 0 on success, 1 on incomplete/failed e2e run, 2 on bad CLI args.
+pub fn bench_main(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, ProbeBackend } {
+    let cfg = parse_bench_args(argv) catch {
+        e => {
+            std.sys.Stdio.eprintln("pacemaker bench: ${e.message}\n${bench_usage_text()}")
+            return 2u8
+        }
+    }
+    if cfg.help {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(bench_usage_text()).view_of())? }
+        return 0u8
+    }
+    let results: Vec<BenchSampleResult> = []
+    let peak_rss = 0u64
+    let rss_src = ""
+    if !cfg.skip_micro {
+        let micro = run_micro_benchmarks(cfg)
+        for i in 0..micro.len() { results.push(micro[i].clone()) }
+        let (r1, src1) = sample_peak_rss_kib(peak_rss)
+        peak_rss = r1
+        rss_src = src1
+    }
+    if !cfg.skip_e2e {
+        let uds_res = run_uds_ingest_e2e(cfg)
+        let (r2, src2) = sample_peak_rss_kib(peak_rss)
+        peak_rss = r2
+        rss_src = src2
+        uds_res.peak_rss_kib = peak_rss
+        results.push(uds_res)
+        let scrape_res = run_host_step_scrape_e2e(cfg)
+        let (r3, src3) = sample_peak_rss_kib(peak_rss)
+        peak_rss = r3
+        rss_src = src3
+        scrape_res.peak_rss_kib = peak_rss
+        results.push(scrape_res)
+    }
+    let out = if cfg.json {
+        format_bench_json(results.view_of(), cfg, peak_rss, rss_src)
+    } else {
+        format_bench_text(results.view_of(), cfg, peak_rss, rss_src)
+    }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())? }
+    if bench_has_failure(results.view_of()) { return 1u8 }
+    0u8
+}

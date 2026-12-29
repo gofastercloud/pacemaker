@@ -3,6 +3,9 @@ namespace pacemaker
 
 pub fn main() -> u8 {
     let argv = provide { std.sys.Host } { std.os.args() }
+    if argv.len() > 0u64 && argv[0] == "bench" {
+        return provide { std.sys.Host, SystemProbe } { bench_main(argv) }
+    }
     if argv.len() > 0u64 && is_cli_verb(argv[0]) {
         return provide { std.sys.Host } { cli_main(argv) }
     }

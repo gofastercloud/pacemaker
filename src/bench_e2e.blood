@@ -1,0 +1,305 @@
+/// Benchmark runners: honest in-process microbenchmarks and live 0700 UDS / host `/metrics` e2e runners.
+namespace pacemaker
+
+/// Silent event sink so live `PacemakerEngine.step` benchmarks do not emit lines to stdout.
+layer BenchNullSink: EventSink {
+    fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
+        ()
+    }
+}
+
+/// Samples current or kernel peak RSS in KiB.
+/// Linux reads kernel `VmHWM` from `/proc/self/status`; macOS tracks high-water mark via `ps -o rss=`.
+pub fn sample_peak_rss_kib(prev_kib: u64) -> (u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.os.target() == .Linux {
+        let raw = read_text_bounded("/proc/self/status", 65536u64) catch { _ => "" }
+        let cur = parse_proc_vmhwm_kib(raw)
+        let peak = if cur > prev_kib { cur } else { prev_kib }
+        return (peak, "linux:/proc/self/status:VmHWM")
+    }
+    let pid = "${std.sys.Process.pid()}"
+    let raw = run_cmd_stdout("ps", ["-o", "rss=", "-p", pid]) catch { _ => "" }
+    let cur = parse_ps_rss_kib(raw)
+    let peak = if cur > prev_kib { cur } else { prev_kib }
+    (peak, "macos:ps_rss_highwater")
+}
+
+/// Returns true ONLY for a valid HTTP/1.1 200 OK `/v1/ingest` response confirming `"accepted":true`.
+pub fn is_ingest_http_200_ok(raw: str) -> bool {
+    match parse_response(raw) {
+        .Some(resp) => resp.status == 200u16 && resp.body.contains("\"accepted\":true"),
+        .None => false,
+    }
+}
+
+/// Returns true ONLY for a valid HTTP/1.1 200 OK Prometheus `/metrics` scrape response.
+pub fn is_http_200_metrics_ok(raw: str) -> bool {
+    match parse_response(raw) {
+        .Some(resp) => resp.status == 200u16 && resp.body.contains("pacemaker_load_1m"),
+        .None => false,
+    }
+}
+
+fn bench_snap(ts_ns: u64, load: f64) -> SystemSnapshot {
+    SystemSnapshot {
+        ts_ns: ts_ns,
+        os_name: "bench",
+        cpu_cores: 4u64,
+        load_1m: load,
+        load_5m: load,
+        load_15m: load,
+        cpu_busy_pct: 25.0,
+        mem_total_mib: 16384u64,
+        mem_avail_mib: 8192u64,
+        mem_free_pct: 50.0,
+        swap_used_pct: 5.0,
+        psi_mem_some_avg10: 0.0,
+        mounts: [],
+        dirs: [],
+        procs: [],
+    }
+}
+
+fn bench_reg_cfg(series: u64) -> RegistryConfig {
+    let max_s = if series < 64u64 { 64u64 } else { series + 16u64 }
+    RegistryConfig { retention_secs: 64u64, sample_interval_ms: 1000u64, max_series: max_s }
+}
+
+fn bench_series_labels(idx: u64) -> Vec<MetricLabel> {
+    [MetricLabel { key: "s", value: "${idx}" }]
+}
+
+fn bench_ring_push(iters: u64) -> BenchSampleResult needs { std.sys.Clock } {
+    let ring = HistoryRing.new(256u64)
+    let snap = bench_snap(1u64, 1.0)
+    let samples: Vec<u64> = []
+    let t_all = std.sys.Clock.now()
+    for i in 0..iters {
+        snap.ts_ns = i + 1u64
+        let t0 = std.sys.Clock.now()
+        ring.push(snap.clone())
+        samples.push(std.sys.Clock.now() - t0)
+    }
+    let total_ns = std.sys.Clock.now() - t_all
+    make_bench_result("ring_push", "in-process", iters, samples.view_of(), total_ns, 0u64, "cap=256 wrap-around HistoryRing.push")
+}
+
+fn bench_welford_ewma(iters: u64) -> BenchSampleResult needs { std.sys.Clock } {
+    let w = OnlineSeries.new()
+    let e = Ewma.new(INGEST_EWMA_ALPHA)
+    let samples: Vec<u64> = []
+    let t_all = std.sys.Clock.now()
+    for i in 0..iters {
+        let v = 10.0 + (i % 7u64).to_f64() * 0.1
+        let t0 = std.sys.Clock.now()
+        let _ = w.observe(v, INGEST_WARMUP_SAMPLES, INGEST_Z_THRESHOLD, INGEST_COOLDOWN_SAMPLES, true)
+        e.update(v)
+        samples.push(std.sys.Clock.now() - t0)
+    }
+    let total_ns = std.sys.Clock.now() - t_all
+    make_bench_result("welford_ewma", "in-process", iters, samples.view_of(), total_ns, 0u64, "OnlineSeries.observe + Ewma.update")
+}
+
+fn bench_registry_record(iters: u64, series: u64) -> BenchSampleResult needs { std.sys.Clock } {
+    let reg = MetricRegistry.new(bench_reg_cfg(series))
+    let label_pool: Vec<Vec<MetricLabel>> = []
+    for k in 0..series {
+        let ls = bench_series_labels(k)
+        let _ = reg.record("bench_metric", ls.view_of(), 1u64, 10.0) catch { _ => () }
+        label_pool.push(ls)
+    }
+    let samples: Vec<u64> = []
+    let t_all = std.sys.Clock.now()
+    for i in 0..iters {
+        let slot = i % series
+        let val = 10.0 + (i % 5u64).to_f64() * 0.1
+        let t0 = std.sys.Clock.now()
+        let res = try { reg.record("bench_metric", label_pool[slot].view_of(), i + 2u64, val)? }
+        let dt = std.sys.Clock.now() - t0
+        if res is .Ok(_) {
+            samples.push(dt)
+        }
+    }
+    let total_ns = std.sys.Clock.now() - t_all
+    make_bench_result("registry_record_${series}", "in-process", iters, samples.view_of(), total_ns, 0u64, "steady-state hot path across ${series} pre-warmed series")
+}
+
+fn bench_ingest_mad(iters: u64, series: u64) -> BenchSampleResult needs { std.sys.Clock } {
+    let reg = MetricRegistry.new(bench_reg_cfg(series))
+    let eng = IngestEngine.new(series)
+    let label_pool: Vec<Vec<MetricLabel>> = []
+    for k in 0..series {
+        let ls = bench_series_labels(k)
+        // Pre-warm past INGEST_WARMUP_SAMPLES so MAD window scoring runs on every timed call.
+        for w in 0..(INGEST_WARMUP_SAMPLES + 2u64) {
+            let s = IngestSample { name: "bench_ext", labels: ls.clone(), kind: .Gauge, value: 10.0 + (w % 3u64).to_f64() * 0.1, ts_ns: w + 1u64 }
+            let _ = eng.ingest(mut reg, s)
+        }
+        label_pool.push(ls)
+    }
+    let samples: Vec<u64> = []
+    let t_all = std.sys.Clock.now()
+    for i in 0..iters {
+        let slot = i % series
+        let s = IngestSample { name: "bench_ext", labels: label_pool[slot].clone(), kind: .Gauge, value: 10.0 + (i % 5u64).to_f64() * 0.05, ts_ns: i + 100u64 }
+        let t0 = std.sys.Clock.now()
+        let r = eng.ingest(mut reg, s)
+        let dt = std.sys.Clock.now() - t0
+        if r.accepted && r.status == 200u16 {
+            samples.push(dt)
+        }
+    }
+    let total_ns = std.sys.Clock.now() - t_all
+    make_bench_result("ingest_mad_${series}", "in-process", iters, samples.view_of(), total_ns, 0u64, "full IngestEngine.ingest + Welford/EWMA/MAD across ${series} pre-warmed series")
+}
+
+/// Runs all four honest in-process microbenchmarks.
+pub fn run_micro_benchmarks(cfg: BenchConfig) -> Vec<BenchSampleResult> needs { std.sys.Clock } {
+    [
+        bench_ring_push(cfg.iters),
+        bench_welford_ewma(cfg.iters),
+        bench_registry_record(cfg.iters, cfg.series),
+        bench_ingest_mad(cfg.iters, cfg.series),
+    ]
+}
+
+fn close_bench_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.close(move fd) catch { _ => () }
+}
+
+fn drain_fd_response(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while buf.len() < max_bytes {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch { _ => 0u64 }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_range(0u64, n))
+    }
+    buf.into_str_lossy()
+}
+
+fn drain_tcp_response(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    while buf.len() < max_bytes {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 8192u64) catch { _ => 0u64 }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_range(0u64, n))
+    }
+    buf.into_str_lossy()
+}
+
+/// Live 0700 UDS `POST /v1/ingest` HTTP/1.1 round-trip benchmark across `cfg.series` series.
+/// Counts ONLY HTTP 200 accepted responses in timed throughput/percentile population.
+pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = std.sys.Process.pid()
+    let sock_path = "/tmp/pacemaker-bench-${pid}-${std.sys.Clock.now()}.sock"
+    let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+    let srv = ApiServer.start(.Some(sock_path.clone()), .None) catch {
+        e => return make_bench_result("uds_post_ingest_${cfg.series}", "e2e", cfg.e2e_iters, [], 0u64, 0u64, "UDS start failed: ${e}")
+    }
+    let stt = std.sys.Fs.stat(sock_path) catch {
+        _ => {
+            if srv.uds >= 0 { close_bench_fd(std.os.from_raw(srv.uds)) }
+            let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+            return make_bench_result("uds_post_ingest_${cfg.series}", "e2e", cfg.e2e_iters, [], 0u64, 0u64, "UDS stat failed")
+        }
+    }
+    if (stt.mode & 511u16) != 448u16 {
+        if srv.uds >= 0 { close_bench_fd(std.os.from_raw(srv.uds)) }
+        let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+        return make_bench_result("uds_post_ingest_${cfg.series}", "e2e", cfg.e2e_iters, [], 0u64, 0u64, "UDS mode expected 0700")
+    }
+    let st = ApiState.new(MetricRegistry.new(bench_reg_cfg(cfg.series)))
+    st.ingest = IngestEngine.new(cfg.series)
+    let my_uid = current_uid()
+    let payloads: Vec<str> = []
+    for k in 0..cfg.series {
+        let req = client_push_gauge("bench_uds", bench_series_labels(k), 10.0 + (k % 5u64).to_f64() * 0.1, k + 1u64) ?? client_metrics()
+        payloads.push(req.to_http())
+    }
+    let ok_samples: Vec<u64> = []
+    let ok_total_ns = 0u64
+    let non_ok = 0u64
+    for i in 0..cfg.e2e_iters {
+        let wire = payloads[i % cfg.series]
+        let t0 = std.sys.Clock.now()
+        let cl = std.sys.Unix.connect(sock_path) catch {
+            _ => {
+                non_ok += 1u64
+                continue
+            }
+        }
+        let wr = try { std.sys.Fs.write_all(cl, std.bytes.of_str(wire).view_of())? }
+        srv.pump(mut st, my_uid)
+        let raw = if wr is .Ok(_) { drain_fd_response(cl, 16384u64) } else { "" }
+        close_bench_fd(move cl)
+        let dt = std.sys.Clock.now() - t0
+        if is_ingest_http_200_ok(raw) {
+            ok_samples.push(dt)
+            ok_total_ns += dt
+        } else {
+            non_ok += 1u64
+        }
+    }
+    if srv.uds >= 0 {
+        close_bench_fd(std.os.from_raw(srv.uds))
+    }
+    let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
+    let note = "live 0700 UDS HTTP/1.1 POST /v1/ingest across ${cfg.series} series (same-process pump, Connection: close, dropped=${non_ok})"
+    make_bench_result("uds_post_ingest_${cfg.series}", "e2e", cfg.e2e_iters, ok_samples.view_of(), ok_total_ns, 0u64, note)
+}
+
+/// Live `PacemakerEngine.step` host probe + loopback HTTP/1.1 `GET /metrics` scrape benchmark.
+/// Counts ONLY HTTP 200 ok scrapes in timed throughput/percentile population.
+pub fn run_host_step_scrape_e2e(cfg: BenchConfig) -> BenchSampleResult needs { ProbeBackend, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let pcfg = PacemakerConfig.defaults()
+    pcfg.anomalies_only = true
+    let engine = PacemakerEngine.new(pcfg)
+    engine.metrics_init = true
+    let srv = MetricsServer.bind("127.0.0.1:0") catch {
+        e => return make_bench_result("host_step_metrics_scrape", "e2e", cfg.scrape_iters, [], 0u64, 0u64, "metrics bind failed: ${e}")
+    }
+    let addr = std.sys.SocketAddr.localhost(srv.port)
+    let scrape_reg = MetricRegistry.new(bench_reg_cfg(64u64))
+    let scrape_req = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let ok_samples: Vec<u64> = []
+    let ok_total_ns = 0u64
+    let last_bytes = 0u64
+    let non_ok = 0u64
+    provide { BenchNullSink } {
+        for _i in 0..cfg.scrape_iters {
+            let t0 = std.sys.Clock.now()
+            let step_res = try { engine.step(t0)? }
+            if step_res is .Err(_) {
+                non_ok += 1u64
+                continue
+            }
+            let c = std.sys.Net.connect(addr, .None) catch {
+                _ => {
+                    non_ok += 1u64
+                    continue
+                }
+            }
+            let _ = send_all_fd(c, scrape_req, METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+            let _ = srv.poll_once_into(engine.metrics_exporter, mut scrape_reg)
+            let raw = drain_tcp_response(c, 262144u64)
+            std.sys.Net.close_quiet(move c)
+            let dt = std.sys.Clock.now() - t0
+            if is_http_200_metrics_ok(raw) {
+                ok_samples.push(dt)
+                ok_total_ns += dt
+                last_bytes = raw.len()
+            } else {
+                non_ok += 1u64
+            }
+        }
+    }
+    srv.close()
+    let note = "live PacemakerEngine.step host probe + loopback /metrics scrape (last_bytes=${last_bytes}, dropped=${non_ok})"
+    make_bench_result("host_step_metrics_scrape", "e2e", cfg.scrape_iters, ok_samples.view_of(), ok_total_ns, 0u64, note)
+}
