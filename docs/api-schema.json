@@ -2,92 +2,262 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pacemaker.local/api-schema.json",
   "title": "pacemakerd local API v1",
-  "description": "Transport: HTTP/1.1 over UID-scoped 0700 UDS or 127.0.0.1 TCP. Request params are form-encoded (query string or body); labels as l.<key>=<value>.",
+  "description": "Transport: HTTP/1.1 over UID-scoped 0700 UDS (fail-closed peer UID; target per SDR-001) or 127.0.0.1 TCP (loopback Host/Origin/Sec-Fetch-Site CSRF checks returning 403; target per SDR-002). Request params are form-encoded (query string or body); labels as l.<key>=<value>. Metric names match ^[a-zA-Z_:][a-zA-Z0-9_:]*$, label keys match ^[a-zA-Z_][a-zA-Z0-9_]*$ (no duplicates); target length/cardinality caps defined in SDR-002.",
   "$defs": {
-    "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "labels": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
     "error": {
-      "type": "object", "required": ["error"], "additionalProperties": false,
+      "type": "object",
+      "required": ["error"],
+      "additionalProperties": false,
       "properties": { "error": { "type": "string" } }
     },
     "id": {
-      "type": "object", "required": ["id"], "additionalProperties": false,
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
       "properties": { "id": { "type": "integer", "minimum": 1 } }
     },
     "deleted": {
-      "type": "object", "required": ["deleted"], "additionalProperties": false,
+      "type": "object",
+      "required": ["deleted"],
+      "additionalProperties": false,
       "properties": { "deleted": { "type": "integer", "minimum": 1 } }
     },
+    "learning_status": {
+      "type": "object",
+      "required": ["learning_enabled", "learning_ready", "samples", "remaining_s"],
+      "additionalProperties": false,
+      "properties": {
+        "learning_enabled": { "type": "boolean" },
+        "learning_ready": { "type": "boolean" },
+        "samples": { "type": "integer", "minimum": 0 },
+        "remaining_s": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "learning_accepted": {
+      "type": "object",
+      "required": ["accepted", "secs"],
+      "additionalProperties": false,
+      "properties": {
+        "accepted": { "const": true },
+        "secs": { "type": "integer", "minimum": 1, "maximum": 2592000 }
+      }
+    },
+    "status": {
+      "type": "object",
+      "required": ["metrics", "subscriptions", "alarms", "rules", "anomalies", "learning"],
+      "additionalProperties": false,
+      "properties": {
+        "metrics": { "type": "integer", "minimum": 0 },
+        "subscriptions": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "alarms": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "rules": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "anomalies": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "learning": { "$ref": "#/$defs/learning_status" }
+      }
+    },
     "metrics": {
-      "type": "object", "required": ["metrics"], "additionalProperties": false,
-      "properties": { "metrics": { "type": "array", "items": {
-        "type": "object", "required": ["name", "series", "label_keys"],
-        "properties": {
-          "name": { "type": "string", "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]*$" },
-          "series": { "type": "integer", "minimum": 0 },
-          "label_keys": { "type": "array", "items": { "type": "string" } }
+      "type": "object",
+      "required": ["metrics"],
+      "additionalProperties": false,
+      "properties": {
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "series", "label_keys"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]*$" },
+              "series": { "type": "integer", "minimum": 0 },
+              "label_keys": { "type": "array", "items": { "type": "string" } }
+            }
+          }
         }
-      } } }
+      }
     },
     "query": {
-      "type": "object", "required": ["name", "labels", "points"],
+      "type": "object",
+      "required": ["name", "labels", "points"],
       "properties": {
         "name": { "type": "string" },
         "labels": { "$ref": "#/$defs/labels" },
-        "points": { "type": "array", "maxItems": 3600, "items": {
-          "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "number" }], "minItems": 2, "maxItems": 2
-        } }
+        "points": {
+          "type": "array",
+          "maxItems": 3600,
+          "items": {
+            "type": "array",
+            "prefixItems": [{ "type": "integer" }, { "type": "number" }],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
       }
     },
     "subscriptions": {
-      "type": "object", "required": ["subscriptions"],
-      "properties": { "subscriptions": { "type": "array", "maxItems": 64, "items": {
-        "type": "object", "required": ["id", "name", "labels"],
-        "properties": { "id": { "type": "integer" }, "name": { "type": "string" }, "labels": { "$ref": "#/$defs/labels" } }
-      } } }
+      "type": "object",
+      "required": ["subscriptions"],
+      "properties": {
+        "subscriptions": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "labels"],
+            "properties": {
+              "id": { "type": "integer" },
+              "name": { "type": "string" },
+              "labels": { "$ref": "#/$defs/labels" }
+            }
+          }
+        }
+      }
     },
     "alarms": {
-      "type": "object", "required": ["alarms"],
-      "properties": { "alarms": { "type": "array", "maxItems": 64, "items": {
-        "type": "object", "required": ["id", "name", "labels", "op", "threshold", "firing"],
-        "properties": {
-          "id": { "type": "integer" }, "name": { "type": "string" }, "labels": { "$ref": "#/$defs/labels" },
-          "op": { "enum": ["gt", "lt"] }, "threshold": { "type": "number" }, "firing": { "type": "boolean" }
+      "type": "object",
+      "required": ["alarms"],
+      "properties": {
+        "alarms": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "labels", "op", "threshold", "firing"],
+            "properties": {
+              "id": { "type": "integer" },
+              "name": { "type": "string" },
+              "labels": { "$ref": "#/$defs/labels" },
+              "op": { "enum": ["gt", "lt"] },
+              "threshold": { "type": "number" },
+              "firing": { "type": "boolean" }
+            }
+          }
         }
-      } } }
+      }
     },
     "rules": {
-      "type": "object", "required": ["rules"],
-      "properties": { "rules": { "type": "array", "maxItems": 64, "items": {
-        "type": "object", "required": ["id", "name", "combine", "for_s", "conditions", "fingerprint", "firing", "snoozed"],
-        "properties": {
-          "id": { "type": "integer" }, "name": { "type": "string" }, "combine": { "enum": ["and", "or"] },
-          "for_s": { "type": "integer", "minimum": 0 }, "fingerprint": { "type": "string" },
-          "firing": { "type": "boolean" }, "snoozed": { "type": "boolean" },
-          "conditions": { "type": "array", "minItems": 1, "maxItems": 8, "items": {
-            "type": "object", "required": ["name", "labels", "op", "threshold", "horizon_s"],
+      "type": "object",
+      "required": ["rules"],
+      "properties": {
+        "rules": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "combine", "for_s", "conditions", "fingerprint", "firing", "snoozed"],
             "properties": {
-              "name": { "type": "string" }, "labels": { "$ref": "#/$defs/labels" },
-              "op": { "enum": ["gt", "lt", "runway", "runway_lt"] }, "threshold": { "type": "number" },
-              "horizon_s": { "type": "integer", "minimum": 0 }
+              "id": { "type": "integer" },
+              "name": { "type": "string" },
+              "combine": { "enum": ["and", "or"] },
+              "for_s": { "type": "integer", "minimum": 0, "maximum": 2592000 },
+              "fingerprint": { "type": "string" },
+              "firing": { "type": "boolean" },
+              "snoozed": { "type": "boolean" },
+              "conditions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "required": ["name", "labels", "op", "threshold", "horizon_s"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "labels": { "$ref": "#/$defs/labels" },
+                    "op": { "enum": ["gt", "lt", "runway", "runway_lt"] },
+                    "threshold": { "type": "number" },
+                    "horizon_s": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
             }
-          } }
+          }
         }
-      } } }
+      }
     },
     "snooze": {
-      "type": "object", "required": ["fingerprint", "until"],
-      "properties": { "fingerprint": { "type": "string" }, "until": { "type": "integer", "description": "mute-until ns" } }
+      "type": "object",
+      "required": ["fingerprint", "until"],
+      "properties": {
+        "fingerprint": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "until": { "type": "integer", "description": "mute-until ns" }
+      }
     },
     "snoozes": {
-      "type": "object", "required": ["snoozes"],
-      "properties": { "snoozes": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/snooze" } } }
+      "type": "object",
+      "required": ["snoozes"],
+      "properties": {
+        "snoozes": {
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/snooze" }
+        }
+      }
     },
     "rule_event": {
-      "type": "object", "required": ["type", "rule", "name", "fingerprint", "ts"],
-      "properties": { "type": { "enum": ["rule_fired", "rule_cleared"] }, "rule": { "type": "integer" }, "name": { "type": "string" }, "fingerprint": { "type": "string" }, "ts": { "type": "integer" } }
+      "type": "object",
+      "required": ["type", "rule", "name", "fingerprint", "ts"],
+      "properties": {
+        "type": { "enum": ["rule_fired", "rule_cleared"] },
+        "rule": { "type": "integer" },
+        "name": { "type": "string" },
+        "fingerprint": { "type": "string" },
+        "ts": { "type": "integer" }
+      }
+    },
+    "anomaly_event": {
+      "type": "object",
+      "required": ["event_type", "ts_ns", "metric", "kind", "severity", "target", "value", "baseline", "score", "summary"],
+      "properties": {
+        "event_type": { "type": "string" },
+        "ts_ns": { "type": "integer", "minimum": 0 },
+        "metric": { "enum": ["CpuLoadPerCore", "CpuBusyPct", "MemFreePct", "SwapUsedPct", "DiskFreePct", "DirUsageMiB"] },
+        "kind": { "enum": ["StatisticalZScore", "DriftSlope", "EmergencyBackstop"] },
+        "severity": { "enum": ["Warning", "Critical"] },
+        "target": { "type": "string" },
+        "value": { "type": "number" },
+        "baseline": { "type": "number" },
+        "score": { "type": "number" },
+        "summary": { "type": "string" }
+      }
+    },
+    "ingest_anomaly": {
+      "description": "SSE payload emitted by IngestEngine. Current src/api.blood push_anomaly omits welford_z/ewma_mean/mad_z and includes labels; ADR-002 aligns both emitters to this canonical shape.",
+      "type": "object",
+      "required": ["type", "name", "ts", "value", "welford_z", "ewma_mean", "mad_z"],
+      "properties": {
+        "type": { "const": "ingest_anomaly" },
+        "name": { "type": "string" },
+        "labels": { "$ref": "#/$defs/labels" },
+        "ts": { "type": "integer", "minimum": 0 },
+        "value": { "type": "number" },
+        "welford_z": { "type": ["number", "null"] },
+        "ewma_mean": { "type": "number" },
+        "mad_z": { "type": ["number", "null"] }
+      }
+    },
+    "anomalies": {
+      "type": "object",
+      "required": ["anomalies"],
+      "additionalProperties": false,
+      "properties": {
+        "anomalies": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/anomaly_event" },
+              { "$ref": "#/$defs/ingest_anomaly" }
+            ]
+          }
+        }
+      }
     },
     "ingest_result": {
-      "type": "object", "required": ["accepted", "name", "type", "value", "ts", "anomaly"], "additionalProperties": false,
+      "type": "object",
+      "required": ["accepted", "name", "type", "value", "ts", "anomaly"],
+      "additionalProperties": false,
       "properties": {
         "accepted": { "const": true },
         "name": { "type": "string", "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]*$" },
@@ -100,33 +270,152 @@
     "event": {
       "description": "One SSE `data:` payload from GET /v1/events.",
       "oneOf": [
-        { "type": "object", "required": ["type", "sub", "name", "ts", "value"],
-          "properties": { "type": { "const": "sample" }, "sub": { "type": "integer" }, "name": { "type": "string" }, "ts": { "type": "integer" }, "value": { "type": "number" } } },
-        { "type": "object", "required": ["type", "alarm", "name", "value", "threshold"],
-          "properties": { "type": { "enum": ["alarm_fired", "alarm_cleared"] }, "alarm": { "type": "integer" }, "name": { "type": "string" }, "value": { "type": "number" }, "threshold": { "type": "number" } } },
-        { "type": "object", "required": ["type", "name", "ts", "value", "welford_z", "ewma_mean", "mad_z"],
-          "properties": { "type": { "const": "ingest_anomaly" }, "name": { "type": "string" }, "ts": { "type": "integer" }, "value": { "type": "number" }, "welford_z": { "type": ["number", "null"] }, "ewma_mean": { "type": "number" }, "mad_z": { "type": ["number", "null"] } } }
-        , { "$ref": "#/$defs/rule_event" }
+        {
+          "type": "object",
+          "required": ["type", "sub", "name", "ts", "value"],
+          "properties": {
+            "type": { "const": "sample" },
+            "sub": { "type": "integer" },
+            "name": { "type": "string" },
+            "ts": { "type": "integer" },
+            "value": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "alarm", "name", "value", "threshold"],
+          "properties": {
+            "type": { "enum": ["alarm_fired", "alarm_cleared"] },
+            "alarm": { "type": "integer" },
+            "name": { "type": "string" },
+            "value": { "type": "number" },
+            "threshold": { "type": "number" }
+          }
+        },
+        { "$ref": "#/$defs/ingest_anomaly" },
+        { "$ref": "#/$defs/rule_event" }
       ]
     }
   },
   "routes": {
-    "GET /metrics": { "200": "text/plain (Prometheus exposition format 0.0.4)" },
-    "POST /v1/ingest": { "params": "name (required), value (required finite number), type=gauge|counter (default gauge), ts (optional integer ns, default 0), l.<key>", "200": "#/$defs/ingest_result", "400": "#/$defs/error", "429": "#/$defs/error" },
-    "GET /v1/metrics": { "200": "#/$defs/metrics" },
-    "GET /v1/query": { "params": "name (required), n (default 60, max 3600), l.<key>", "200": "#/$defs/query", "400": "#/$defs/error", "404": "#/$defs/error" },
-    "GET /v1/subscriptions": { "200": "#/$defs/subscriptions" },
-    "POST /v1/subscriptions": { "params": "name, l.<key>", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
-    "DELETE /v1/subscriptions/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
-    "GET /v1/alarms": { "200": "#/$defs/alarms" },
-    "POST /v1/alarms": { "params": "name, op=gt|lt, threshold, l.<key>", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
-    "DELETE /v1/alarms/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
-    "GET /v1/alarms/rules": { "200": "#/$defs/rules" },
-    "POST /v1/alarms/rules": { "params": "name, c0..c7 = 'metric,op,threshold[,horizon_s]' (op gt|lt|runway|runway_lt; runway = linear fit predicts reaching threshold within horizon_s, horizon_s > 0), combine=and|or (default and), for_s (sustained seconds before firing, 0..2592000, default 0), l.<key> (applied to every condition)", "201": "#/$defs/id", "400": "#/$defs/error", "429": "#/$defs/error" },
-    "DELETE /v1/alarms/rules/{id}": { "200": "#/$defs/deleted", "400": "#/$defs/error", "404": "#/$defs/error" },
-    "GET /v1/snooze": { "200": "#/$defs/snoozes" },
-    "POST /v1/snooze": { "params": "fingerprint or id (rule id), ttl_s (1..2592000), now (optional ns override, <= 2^63-1)", "201": "#/$defs/snooze", "400": "#/$defs/error", "404": "#/$defs/error" },
-    "DELETE /v1/snooze/{fingerprint}": { "200": "#/$defs/deleted", "404": "#/$defs/error" },
-    "GET /v1/events": { "200": "text/event-stream of #/$defs/event" }
+    "GET /metrics": {
+      "description": "Prometheus text exposition 0.0.4. Currently split between Local API (IngestEngine + pacemaker_ingest_*) and MetricsServer (host + GPU/cgroup/thermal + pacemaker_scrapes_total). Target per ADR-001: unified exposition including host, GPU, cgroup v2, thermal, and ingest series.",
+      "200": "text/plain (Prometheus exposition format 0.0.4)",
+      "403": "#/$defs/error"
+    },
+    "GET /healthz": {
+      "description": "Served by MetricsServer; does not increment pacemaker_scrapes_total.",
+      "200": "text/plain (ok\\n)"
+    },
+    "GET /v1/status": {
+      "200": "#/$defs/status",
+      "403": "#/$defs/error"
+    },
+    "GET /v1/anomalies": {
+      "description": "Buffered anomaly events (max 64, oldest dropped first).",
+      "200": "#/$defs/anomalies",
+      "403": "#/$defs/error"
+    },
+    "GET /v1/learning": {
+      "200": "#/$defs/learning_status",
+      "403": "#/$defs/error"
+    },
+    "POST /v1/learning": {
+      "params": "secs (required integer, 1..2592000; applied on the next daemon tick)",
+      "202": "#/$defs/learning_accepted",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error"
+    },
+    "POST /v1/ingest": {
+      "params": "name (required), value (required finite number), type=gauge|counter (default gauge; counters must be >= 0), ts (optional integer ns; currently defaults to 0 in d7c87ff, target contract per SDR-002 defaults omitted ts to Clock.now()), l.<key> (bounded cardinality; target length/count caps per SDR-002)",
+      "200": "#/$defs/ingest_result",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "429": "#/$defs/error"
+    },
+    "GET /v1/metrics": {
+      "description": "Discovered MetricRegistry series. Target per ADR-001 includes unified GPU, cgroup v2, thermal, host, and ingest series.",
+      "200": "#/$defs/metrics",
+      "403": "#/$defs/error"
+    },
+    "GET /v1/query": {
+      "params": "name (required), n (default 60, max 3600), l.<key>",
+      "200": "#/$defs/query",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "404": "#/$defs/error"
+    },
+    "GET /v1/subscriptions": {
+      "200": "#/$defs/subscriptions",
+      "403": "#/$defs/error"
+    },
+    "POST /v1/subscriptions": {
+      "params": "name, l.<key>",
+      "201": "#/$defs/id",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "429": "#/$defs/error"
+    },
+    "DELETE /v1/subscriptions/{id}": {
+      "200": "#/$defs/deleted",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "404": "#/$defs/error"
+    },
+    "GET /v1/alarms": {
+      "200": "#/$defs/alarms",
+      "403": "#/$defs/error"
+    },
+    "POST /v1/alarms": {
+      "params": "name, op=gt|lt, threshold (finite number), l.<key>",
+      "201": "#/$defs/id",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "429": "#/$defs/error"
+    },
+    "DELETE /v1/alarms/{id}": {
+      "200": "#/$defs/deleted",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "404": "#/$defs/error"
+    },
+    "GET /v1/alarms/rules": {
+      "200": "#/$defs/rules",
+      "403": "#/$defs/error"
+    },
+    "POST /v1/alarms/rules": {
+      "params": "name, c0..c7 = 'metric,op,threshold[,horizon_s]' (op gt|lt|runway|runway_lt; runway requires horizon_s > 0), combine=and|or (default and), for_s (sustained seconds before firing, 0..2592000, default 0), l.<key> (applied to every condition)",
+      "201": "#/$defs/id",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "429": "#/$defs/error"
+    },
+    "DELETE /v1/alarms/rules/{id}": {
+      "200": "#/$defs/deleted",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "404": "#/$defs/error"
+    },
+    "GET /v1/snooze": {
+      "200": "#/$defs/snoozes",
+      "403": "#/$defs/error"
+    },
+    "POST /v1/snooze": {
+      "params": "fingerprint (1..256 bytes) or id (rule id), ttl_s (1..2592000), now (optional ns override, <= 2^63-1)",
+      "201": "#/$defs/snooze",
+      "400": "#/$defs/error",
+      "403": "#/$defs/error",
+      "404": "#/$defs/error"
+    },
+    "DELETE /v1/snooze/{fingerprint}": {
+      "200": "#/$defs/deleted",
+      "403": "#/$defs/error",
+      "404": "#/$defs/error"
+    },
+    "GET /v1/events": {
+      "200": "text/event-stream of #/$defs/event",
+      "403": "#/$defs/error",
+      "429": "#/$defs/error"
+    }
   }
 }
