@@ -2,6 +2,10 @@
 namespace pacemaker
 
 pub fn main() -> u8 {
+    let argv = provide { std.sys.Host } { std.os.args() }
+    if argv.len() > 0u64 && is_cli_verb(argv[0]) {
+        return provide { std.sys.Host } { cli_main(argv) }
+    }
     let fcfg = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [] }
     let parsed = provide { std.sys.Host } {
         let raw_args = std.os.args()
@@ -60,13 +64,17 @@ pub fn main() -> u8 {
                 if rr is .Err(e) {
                     std.sys.Stdio.eprintln("pacemaker runtime state error: ${e}")
                 }
+                state.learn = engine.learning_status(std.sys.Clock.now())
                 let saved = runtime_encode(state, fcfg)
                 let my_uid = current_uid()
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
                 let slice = std.time.millis(100i64)
                 while true {
+                    apply_learn_request(mut engine, mut state, std.sys.Clock.now())
                     let res = try { engine.step(std.sys.Clock.now())? }
                     if res is .Ok(step) {
+                        record_anomalies(mut state, step.anomalies)
+                        state.learn = engine.learning_status(std.sys.Clock.now())
                         record_snapshot(mut state, step.snapshot)
                         saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                     } else if res is .Err(e) {
@@ -103,6 +111,24 @@ fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.
         port = .Some(v.to_u16())
     }
     ApiServer.start(uds, port)?
+}
+
+/// Buffers this tick's anomaly events for `GET /v1/anomalies`.
+fn record_anomalies(mut st: ApiState, evs: Vec<AnomalyEvent>) {
+    for i in 0..evs.len() {
+        push_anomaly(mut st, std.json.encode(evs[i]))
+    }
+}
+
+/// Applies a pending `POST /v1/learning` by restarting Learning Mode at `now_ns` (takes effect on the next tick).
+fn apply_learn_request(mut engine: PacemakerEngine, mut st: ApiState, now_ns: u64) {
+    if st.learn_req_secs == 0u64 {
+        return
+    }
+    engine.learning = LearningState.new(st.learn_req_secs, engine.cfg.warmup_samples, engine.cfg.learn_mute_backstops)
+    engine.learning_persisted = 0u64
+    st.learn_req_secs = 0u64
+    st.learn = engine.learning_status(now_ns)
 }
 
 /// Feeds the latest snapshot into the API metric registry.

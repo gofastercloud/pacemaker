@@ -1,0 +1,80 @@
+/// CLI verb tests: argument parsing and tool-call mapping, checked end to end against the in-process router.
+namespace pacemaker
+
+fn argv_of(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// True when the verb rejects these arguments, either while parsing or while mapping to a call.
+fn verb_fails(verb: str, parts: [str]) -> bool {
+    let parsed = parse_verb_args(argv_of(parts)) catch { _ => return true }
+    let r = try { verb_call(verb, parsed)? }
+    r is .Err(_)
+}
+
+test "verbs are recognised and everything else is not" {
+    for v in ["status", "query", "ingest", "alarms", "snooze", "learn", "mcp"] {
+        assert(is_cli_verb(v))
+    }
+    assert(!is_cli_verb("--watch") && !is_cli_verb("statu"))
+}
+
+test "query verb maps to pacemaker_query_series with labels and N" {
+    let argv = argv_of(["query", "cpu", "5", "core=0"])
+    let call = verb_call("query", parse_verb_args(argv)?)?
+    assert(call.tool == "pacemaker_query_series")
+    assert(call.args.contains("\"name\":\"cpu\"") && call.args.contains("\"n\":5") && call.args.contains("\"core=0\""))
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let _ = run_local(mut st, "pacemaker_ingest_metric", "{\"name\":\"cpu\",\"value\":0.25,\"labels\":[\"core=0\"]}")
+    let out = run_local(mut st, call.tool, call.args)
+    assert(out.ok && out.body.contains("[0,0.25]"))
+}
+
+test "ingest verb builds counter samples with explicit timestamp" {
+    let argv = argv_of(["ingest", "reqs", "7", "--counter", "--ts", "42", "svc=api"])
+    let call = verb_call("ingest", parse_verb_args(argv)?)?
+    assert(call.tool == "pacemaker_ingest_metric")
+    assert(call.args.contains("\"kind\":\"counter\"") && call.args.contains("\"ts_ns\":42") && call.args.contains("\"value\":7"))
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let out = run_local(mut st, call.tool, call.args)
+    assert(out.ok && out.body.contains("\"type\":\"counter\""))
+}
+
+test "ingest verb rejects a non-numeric value" {
+    assert(verb_fails("ingest", ["ingest", "reqs", "lots"]))
+}
+
+test "alarms verb lists by default and deletes with rm" {
+    let list = verb_call("alarms", parse_verb_args(argv_of(["alarms"]))?)?
+    assert(list.tool == "pacemaker_list_alarms")
+    let rm = verb_call("alarms", parse_verb_args(argv_of(["alarms", "rm", "3", "--rule"]))?)?
+    assert(rm.tool == "pacemaker_delete_alarm" && rm.args == "{\"id\":3,\"kind\":\"rule\"}")
+    assert(verb_fails("alarms", ["alarms", "frob"]))
+}
+
+test "snooze verb takes a fingerprint or an id and needs one of them" {
+    let by_fp = verb_call("snooze", parse_verb_args(argv_of(["snooze", "2h", "--fp", "abc|1"]))?)?
+    assert(by_fp.tool == "pacemaker_snooze_alarm" && by_fp.args.contains("\"fingerprint\":\"abc|1\""))
+    let by_id = verb_call("snooze", parse_verb_args(argv_of(["snooze", "30m", "--id", "9"]))?)?
+    assert(by_id.args == "{\"duration\":\"30m\",\"id\":9}")
+    assert(verb_fails("snooze", ["snooze", "30m"]))
+}
+
+test "learn verb shows status without a duration and starts a window with one" {
+    let status = verb_call("learn", parse_verb_args(argv_of(["learn"]))?)?
+    assert(status.tool == "pacemaker_learning_status")
+    let start = verb_call("learn", parse_verb_args(argv_of(["learn", "24h"]))?)?
+    assert(start.tool == "pacemaker_start_learning" && start.args == "{\"duration\":\"24h\"}")
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    assert(run_local(mut st, start.tool, start.args).ok && st.learn_req_secs == 86400u64)
+}
+
+test "unknown verbs and missing values are usage errors" {
+    assert(verb_fails("nope", ["nope"]))
+    assert(verb_fails("query", ["query", "cpu", "--uds"]))
+    assert(verb_fails("query", ["query"]))
+}

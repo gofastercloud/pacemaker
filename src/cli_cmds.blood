@@ -1,0 +1,175 @@
+/// pacemaker CLI verbs: `status | query | ingest | alarms | snooze | learn | mcp`.
+/// Each verb is a thin wrapper that builds the same tool call the MCP server exposes, then prints the JSON reply.
+namespace pacemaker
+
+/// Verb names recognised as the first argument (anything else falls through to the daemon flags).
+pub fn is_cli_verb(s: str) -> bool {
+    s == "status" || s == "query" || s == "ingest" || s == "alarms" || s == "snooze" || s == "learn" || s == "mcp"
+}
+
+/// Tokens after the verb: positionals, `key=value` labels, and `--option value` pairs (boolean flags store "1").
+@derive(Eq, Show)
+pub struct VerbArgs {
+    pub pos: Vec<str>,
+    pub labels: Vec<str>,
+    pub opts: Vec<(str, str)>,
+}
+
+/// A resolved tool call for one verb.
+@derive(Eq, Show)
+pub struct VerbCall {
+    pub tool: str,
+    pub args: str,
+}
+
+fn usage_error(msg: str) -> ToolError {
+    ToolError { message: "${msg}\nusage: pacemaker status | query NAME [N] [k=v..] | ingest NAME VALUE [--counter] [--ts NS] [k=v..] | alarms [rm ID [--rule]] | snooze DURATION (--fp FINGERPRINT | --id N) | learn [DURATION] | mcp  (all but mcp accept --uds PATH)" }
+}
+
+fn parse_verb_args(argv: [str]) -> VerbArgs fails { ToolError } {
+    let out = VerbArgs { pos: [], labels: [], opts: [] }
+    let i = 1u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--counter" || a == "--rule" {
+            out.opts.push((a, "1"))
+        } else if a.starts_with("--") {
+            if i + 1u64 >= argv.len() {
+                fail usage_error("missing value for ${a}")
+            }
+            out.opts.push((a, argv[i + 1u64].clone()))
+            i += 1u64
+        } else if a.contains("=") {
+            out.labels.push(a)
+        } else {
+            out.pos.push(a)
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn opt_of(o: VerbArgs, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..o.opts.len() {
+        if o.opts[i].0 == key {
+            found = .Some(o.opts[i].1.clone())
+        }
+    }
+    found
+}
+
+fn str_array(items: Vec<str>) -> str {
+    let s = "["
+    for i in 0..items.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        s.push(std.json.encode(items[i]))
+    }
+    s.push("]")
+    s
+}
+
+fn u64_arg(raw: str, what: str) -> u64 fails { ToolError } {
+    std.num.parse_u64(raw) catch { _ => fail usage_error("${what} must be a non-negative integer, got '${raw}'") }
+}
+
+fn pos_at(o: VerbArgs, i: u64, what: str) -> str fails { ToolError } {
+    if i >= o.pos.len() {
+        fail usage_error("missing ${what}")
+    }
+    o.pos[i].clone()
+}
+
+/// Maps a verb and its arguments onto a tool call (`mcp` is handled by the caller).
+pub fn verb_call(verb: str, o: VerbArgs) -> VerbCall fails { ToolError } {
+    if verb == "status" {
+        return VerbCall { tool: "pacemaker_status", args: "{}" }
+    }
+    if verb == "query" {
+        let name = pos_at(o, 0u64, "metric NAME")?
+        let n = if o.pos.len() > 1u64 { u64_arg(o.pos[1].clone(), "N")? } else { 60u64 }
+        let args = "{\"name\":${std.json.encode(name)},\"n\":${n},\"labels\":${str_array(o.labels)}}"
+        return VerbCall { tool: "pacemaker_query_series", args: args }
+    }
+    if verb == "ingest" {
+        let name = pos_at(o, 0u64, "metric NAME")?
+        let raw = pos_at(o, 1u64, "VALUE")?
+        let value = std.num.parse_f64(raw) catch { _ => fail usage_error("VALUE must be a number, got '${raw}'") }
+        let kind = if opt_of(o, "--counter").is_some() { "counter" } else { "gauge" }
+        let ts = match opt_of(o, "--ts") {
+            .Some(t) => u64_arg(t, "--ts")?,
+            .None => 0u64,
+        }
+        let args = "{\"name\":${std.json.encode(name)},\"value\":${value},\"kind\":\"${kind}\",\"ts_ns\":${ts},\"labels\":${str_array(o.labels)}}"
+        return VerbCall { tool: "pacemaker_ingest_metric", args: args }
+    }
+    if verb == "alarms" {
+        if o.pos.len() == 0u64 {
+            return VerbCall { tool: "pacemaker_list_alarms", args: "{}" }
+        }
+        if o.pos[0] != "rm" {
+            fail usage_error("alarms takes no argument or 'rm ID [--rule]'")
+        }
+        let id = u64_arg(pos_at(o, 1u64, "rule or alarm ID")?, "ID")?
+        let kind = if opt_of(o, "--rule").is_some() { "rule" } else { "threshold" }
+        return VerbCall { tool: "pacemaker_delete_alarm", args: "{\"id\":${id},\"kind\":\"${kind}\"}" }
+    }
+    if verb == "snooze" {
+        let dur = pos_at(o, 0u64, "DURATION")?
+        if opt_of(o, "--fp") is .Some(fp) {
+            return VerbCall { tool: "pacemaker_snooze_alarm", args: "{\"duration\":${std.json.encode(dur)},\"fingerprint\":${std.json.encode(fp)}}" }
+        }
+        if opt_of(o, "--id") is .Some(raw) {
+            let id = u64_arg(raw, "--id")?
+            return VerbCall { tool: "pacemaker_snooze_alarm", args: "{\"duration\":${std.json.encode(dur)},\"id\":${id}}" }
+        }
+        fail usage_error("snooze needs --fp FINGERPRINT or --id N")
+    }
+    if verb == "learn" {
+        if o.pos.len() == 0u64 {
+            return VerbCall { tool: "pacemaker_learning_status", args: "{}" }
+        }
+        return VerbCall { tool: "pacemaker_start_learning", args: "{\"duration\":${std.json.encode(o.pos[0])}}" }
+    }
+    fail usage_error("unknown verb '${verb}'")
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of())? }
+}
+
+/// Runs one CLI verb (`argv` excludes the program name; `argv[0]` is the verb) and returns the exit code.
+pub fn cli_main(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
+    let verb = argv[0].clone()
+    let parsed = parse_verb_args(argv) catch {
+        e => {
+            std.sys.Stdio.eprintln("pacemaker: ${e.message}")
+            return 2u8
+        }
+    }
+    let uds = match resolve_uds(opt_of(parsed, "--uds")) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("pacemaker: set PACEMAKER_API_UDS or pass --uds PATH")
+            return 2u8
+        }
+    }
+    if verb == "mcp" {
+        return serve_mcp(uds)
+    }
+    let call = verb_call(verb, parsed) catch {
+        e => {
+            std.sys.Stdio.eprintln("pacemaker: ${e.message}")
+            return 2u8
+        }
+    }
+    let out = run_remote(uds, call.tool, call.args)
+    if !out.ok {
+        std.sys.Stdio.eprintln("pacemaker: ${out.body}")
+        return 1u8
+    }
+    print_line(out.body)
+    0u8
+}

@@ -1,0 +1,127 @@
+/// Deterministic MCP tool tests: every tool runs in-process against the real API router (no sockets, no sleeps).
+namespace pacemaker
+
+fn fresh_state() -> ApiState {
+    ApiState.new(MetricRegistry.with_defaults())
+}
+
+/// Extracts the numeric `id` from a `{"id":N}` reply.
+fn id_in(body: str) -> u64 {
+    let raw = body.split(":")[1].split("}")[0].trim()
+    std.num.parse_u64(raw) catch { _ => 0u64 }
+}
+
+test "catalog exposes the 11 pacemaker tools with unique names" {
+    let tools = pacemaker_tools()?
+    assert(tools.len() == 11u64)
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        assert(!names.contains(tools[i].name))
+        names.push(tools[i].name.clone())
+    }
+    assert(names.contains("pacemaker_snooze_alarm") && names.contains("pacemaker_start_learning"))
+}
+
+test "ingest then query and list metrics" {
+    let st = fresh_state()
+    let ing = run_local(mut st, "pacemaker_ingest_metric", "{\"name\":\"qdepth\",\"value\":3.5,\"labels\":[\"q=a\"]}")
+    assert(ing.ok && ing.body.contains("\"accepted\":true"))
+    let q = run_local(mut st, "pacemaker_query_series", "{\"name\":\"qdepth\",\"labels\":[\"q=a\"],\"n\":5}")
+    assert(q.ok && q.body.contains("[0,3.5]"))
+    let lm = run_local(mut st, "pacemaker_list_metrics", "{}")
+    assert(lm.ok && lm.body.contains("\"name\":\"qdepth\""))
+    let miss = run_local(mut st, "pacemaker_query_series", "{\"name\":\"nope\"}")
+    assert(!miss.ok && miss.body.contains("unknown series"))
+}
+
+test "status summarises the daemon" {
+    let st = fresh_state()
+    let s = run_local(mut st, "pacemaker_status", "{}")
+    assert(s.ok && s.body.contains("\"metrics\":") && s.body.contains("\"learning\":{"))
+    let anoms = run_local(mut st, "pacemaker_list_anomalies", "{}")
+    assert(anoms.ok && anoms.body == "{\"anomalies\":[]}")
+}
+
+test "threshold alarm create, list, delete" {
+    let st = fresh_state()
+    let c = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"threshold\",\"name\":\"qdepth\",\"op\":\"gt\",\"threshold\":9}")
+    assert(c.ok && id_in(c.body) > 0u64)
+    let l = run_local(mut st, "pacemaker_list_alarms", "{}")
+    assert(l.ok && l.body.starts_with("{\"alarms\":{") && l.body.contains("\"rules\":{"))
+    let id = id_in(c.body)
+    let d = run_local(mut st, "pacemaker_delete_alarm", "{\"id\":${id}}")
+    assert(d.ok && d.body == "{\"deleted\":${id}}")
+    assert(!run_local(mut st, "pacemaker_delete_alarm", "{\"id\":${id}}").ok)
+}
+
+test "composite and runway rules, snooze by id, delete rule" {
+    let st = fresh_state()
+    let comp = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"composite\",\"name\":\"qdepth\",\"conditions\":[\"qdepth,gt,1\",\"cpu,lt,5\"],\"combine\":\"or\",\"for_s\":5}")
+    assert(comp.ok)
+    let rid = id_in(comp.body)
+    let sn = run_local(mut st, "pacemaker_snooze_alarm", "{\"duration\":\"30m\",\"id\":${rid}}")
+    assert(sn.ok && sn.body.contains("\"until\":"))
+    let run = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"runway\",\"name\":\"disk_free_pct\",\"conditions\":[\"disk_free_pct,runway_lt,10,3600\"]}")
+    assert(run.ok)
+    assert(run_local(mut st, "pacemaker_delete_alarm", "{\"id\":${rid},\"kind\":\"rule\"}").ok)
+}
+
+test "invalid alarm requests are rejected before reaching the daemon" {
+    let st = fresh_state()
+    assert(!run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"threshold\",\"name\":\"x\",\"op\":\"eq\",\"threshold\":1}").ok)
+    assert(!run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"runway\",\"name\":\"x\",\"conditions\":[\"x,gt,1,60\"]}").ok)
+    assert(!run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"composite\",\"name\":\"x\",\"conditions\":[\"x, gt, 1\"]}").ok)
+    assert(!run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"composite\",\"name\":\"x\"}").ok)
+    assert(!run_local(mut st, "pacemaker_snooze_alarm", "{\"duration\":\"30m\"}").ok)
+    assert(!run_local(mut st, "pacemaker_snooze_alarm", "{\"duration\":\"soon\",\"id\":1}").ok)
+}
+
+test "composite and runway names cannot inject extra form parameters" {
+    let st = fresh_state()
+    let inj = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"composite\",\"name\":\"zz_inj&combine=or\",\"conditions\":[\"zz_inj,gt,1\"]}")
+    assert(!inj.ok && inj.body.contains("invalid metric name"))
+    let rinj = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"runway\",\"name\":\"zz_inj&for_s=0\",\"conditions\":[\"zz_inj,runway_lt,10,3600\"]}")
+    assert(!rinj.ok && rinj.body.contains("invalid metric name"))
+    let eq = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"composite\",\"name\":\"zz_inj=1\",\"conditions\":[\"zz_inj,gt,1\"]}")
+    assert(!eq.ok)
+    let cond = run_local(mut st, "pacemaker_create_alarm", "{\"kind\":\"composite\",\"name\":\"zz_ok\",\"conditions\":[\"zz&inj,gt,1\"]}")
+    assert(!cond.ok)
+    let listed = run_local(mut st, "pacemaker_list_alarms", "{}")
+    assert(listed.ok && !listed.body.contains("zz_inj") && !listed.body.contains("zz&inj"))
+}
+
+test "learning status and start schedule a window" {
+    let st = fresh_state()
+    let ls = run_local(mut st, "pacemaker_learning_status", "{}")
+    assert(ls.ok && ls.body.contains("\"learning_enabled\":false"))
+    let start = run_local(mut st, "pacemaker_start_learning", "{\"duration\":\"2h\"}")
+    assert(start.ok && start.body == "{\"accepted\":true,\"secs\":7200}")
+    assert(st.learn_req_secs == 7200u64)
+    assert(!run_local(mut st, "pacemaker_start_learning", "{\"duration\":\"0s\"}").ok)
+}
+
+test "argument and tool errors come back as tool errors" {
+    let st = fresh_state()
+    let no_name = run_local(mut st, "pacemaker_query_series", "{}")
+    assert(!no_name.ok && no_name.body.contains("missing required argument 'name'"))
+    assert(!run_local(mut st, "pacemaker_status", "{not json").ok)
+    let unk = run_local(mut st, "pacemaker_reboot", "{}")
+    assert(!unk.ok && unk.body.contains("unknown tool"))
+    assert(!run_local(mut st, "pacemaker_ingest_metric", "{\"name\":\"x\",\"value\":1,\"kind\":\"histogram\"}").ok)
+}
+
+test "anomaly buffer is bounded and drops the oldest" {
+    let st = fresh_state()
+    for i in 0..(API_MAX_ANOMALIES + 5u64) {
+        push_anomaly(mut st, "{\"n\":${i}}")
+    }
+    assert(st.anomalies.len() == API_MAX_ANOMALIES)
+    assert(st.anomalies[0] == "{\"n\":5}")
+}
+
+test "tool results mark errors and expose JSON objects as structured content" {
+    let ok = to_tool_result(ToolOutcome { ok: true, body: "{\"a\":1}" })
+    assert(!mcp.Tool.Result.is_error(ok) && ok.structured.is_some())
+    let bad = to_tool_result(ToolOutcome { ok: false, body: "nope" })
+    assert(mcp.Tool.Result.is_error(bad))
+}

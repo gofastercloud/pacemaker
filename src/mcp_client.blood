@@ -1,0 +1,48 @@
+/// pacemaker.mcp_client: one-shot HTTP/1.1 calls over the local UDS API, shared by `pacemaker mcp` and CLI verbs.
+namespace pacemaker
+
+/// Upper bound on one daemon response (bounds memory; a 3600-point query is far smaller).
+pub const DAEMON_MAX_RESPONSE_BYTES: u64 = 4194304u64
+
+/// Read chunk used when draining a daemon response (the server closes after each reply).
+pub const DAEMON_READ_CHUNK_BYTES: u64 = 65536u64
+
+/// Transport-level failure talking to the daemon (connect, I/O, or malformed reply).
+@derive(Eq, Show)
+pub struct DaemonError {
+    pub message: str,
+}
+
+/// Resolves the API socket: an explicit `--uds PATH` wins, else `PACEMAKER_API_UDS`.
+pub fn resolve_uds(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if explicit is .Some(p) {
+        return .Some(p.clone())
+    }
+    std.sys.Env.var_non_empty("PACEMAKER_API_UDS")
+}
+
+/// Writes `wire` to `fd` and drains the reply until EOF; `.None` on any I/O failure or oversize reply.
+fn exchange(fd: std.os.Fd, wire: str) -> Option<str> needs { std.sys.Fs } {
+    std.sys.Fs.write_all(fd, std.bytes.of_str(wire).view_of()) catch { _ => return .None }
+    let buf = std.bytes.Bytes.with_capacity(DAEMON_READ_CHUNK_BYTES)
+    while true {
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { _ => return .None }
+        if n == 0u64 {
+            break
+        }
+        if buf.len() > DAEMON_MAX_RESPONSE_BYTES {
+            return .None
+        }
+    }
+    .Some(buf.into_str_lossy())
+}
+
+/// Sends `req` to the daemon listening on UDS `uds` and returns its parsed response (status may be 4xx/5xx).
+pub fn daemon_call(uds: str, req: ClientRequest) -> ClientResponse needs { std.sys.Unix, std.sys.Fs } fails { DaemonError } {
+    let fd = std.sys.Unix.connect(uds) catch { _ => fail DaemonError { message: "cannot connect to pacemaker API at ${uds} (is `pacemaker --watch` running?)" } }
+    let raw = exchange(fd, req.to_http())
+    let _ = std.sys.Fs.close(move fd) catch { _ => () }
+    let .Some(text) = raw else { fail DaemonError { message: "pacemaker API I/O failed at ${uds}" } }
+    let .Some(resp) = parse_response(text) else { fail DaemonError { message: "malformed reply from pacemaker API" } }
+    resp
+}

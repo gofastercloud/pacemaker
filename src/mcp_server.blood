@@ -1,0 +1,37 @@
+/// pacemaker.mcp_server: stdio Model Context Protocol server (`pacemaker mcp`) that bridges tool calls to the daemon UDS API.
+namespace pacemaker
+
+/// Builds the MCP session that advertises the 11 pacemaker tools.
+fn new_session() -> mcp.Session fails { mcp.Error } {
+    let tools = pacemaker_tools()?
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
+    mcp.Session.new(mcp.Session.Config.new("pacemaker", "0.1.0"), catalog)?
+}
+
+/// Reads requests until stdin EOF; each `tools/call` runs against the daemon at `uds` and gets exactly one reply.
+fn pump_session(mut session: mcp.Session, uds: str) needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { mcp.stdio.Error } {
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if event is .CallTool { call } {
+            let outcome = run_remote(uds, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, to_tool_result(outcome))
+        }
+    }
+}
+
+/// Entry for `pacemaker mcp`: serves MCP over stdin/stdout and returns the process exit code.
+pub fn serve_mcp(uds: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
+    let session = new_session() catch {
+        e => {
+            std.sys.Stdio.eprintln("pacemaker mcp: ${e.message}")
+            return 1u8
+        }
+    }
+    pump_session(mut session, uds) catch {
+        e => {
+            std.sys.Stdio.eprintln("pacemaker mcp: ${e.message}")
+            return 1u8
+        }
+    }
+    0u8
+}
