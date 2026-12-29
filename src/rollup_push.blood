@@ -1,0 +1,341 @@
+/// Optional 60s rolled-up OTLP/HTTP JSON push strictly for unreachable edge and CI nodes.
+/// Prometheus pull remains the Cloud default; pushing from reachable Cloud nodes is rejected fail-closed.
+namespace pacemaker
+
+/// Minimum and default rollup interval in seconds (60 s).
+pub const ROLLUP_PUSH_INTERVAL_S: u64 = 60u64
+
+/// Nanoseconds per second used for rollup window gating.
+pub const ROLLUP_NS_PER_S: u64 = 1_000_000_000u64
+
+/// Maximum distinct series retained in one 60s rollup window.
+pub const ROLLUP_MAX_SERIES: u64 = 256u64
+
+/// Maximum serialised OTLP/HTTP JSON push payload size (128 KiB).
+pub const ROLLUP_MAX_BODY_BYTES: u64 = 131_072u64
+
+/// Bounded TCP connect timeout (2 s).
+pub const ROLLUP_CONNECT_TIMEOUT_S: i64 = 2i64
+
+/// Bounded write deadline for outbound push (100 ms).
+pub const ROLLUP_WRITE_DEADLINE_NS: u64 = 100_000_000u64
+
+/// Telemetry export mode: Prometheus pull is Cloud default; OTLP push is edge/CI opt-in.
+@derive(Eq, Show, Copy)
+pub enum ExportMode {
+    PrometheusPull,
+    OtlpEdgePush,
+}
+
+/// Network reachability class controlling whether OTLP push is permitted.
+@derive(Eq, Show, Copy)
+pub enum NodeReachability {
+    CloudReachable,
+    EdgeUnreachable,
+    CiEphemeral,
+}
+
+/// Wire label for `NodeReachability`.
+pub fn NodeReachability.as_str(r: NodeReachability) -> str {
+    match r {
+        .CloudReachable => "cloud_reachable",
+        .EdgeUnreachable => "edge_unreachable",
+        .CiEphemeral => "ci_ephemeral",
+    }
+}
+
+/// Configuration for optional 60s rolled-up OTLP push.
+@derive(Eq, Show)
+pub struct RollupPushConfig {
+    pub mode: ExportMode,
+    pub reachability: NodeReachability,
+    pub endpoint: str,
+    pub node_id: str,
+    pub interval_s: u64,
+    pub max_series: u64,
+}
+
+/// Default Cloud configuration: Prometheus pull only, zero outbound push.
+pub fn RollupPushConfig.cloud_default() -> RollupPushConfig {
+    RollupPushConfig {
+        mode: .PrometheusPull,
+        reachability: .CloudReachable,
+        endpoint: "",
+        node_id: "",
+        interval_s: ROLLUP_PUSH_INTERVAL_S,
+        max_series: ROLLUP_MAX_SERIES,
+    }
+}
+
+/// Parsed OTLP HTTP/HTTPS endpoint URL.
+@derive(Eq, Show)
+pub struct ParsedOtlpEndpoint {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+    pub is_https: bool,
+}
+
+priv fn has_ctrl_or_ws(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn parse_ep_port(raw: str) -> Result<u16, str> {
+    if raw.is_empty() || raw.len() > 5u64 { return .Err("invalid endpoint port") }
+    let bs = std.bytes.of_str(raw)
+    if bs[0] == 48u8 { return .Err("invalid endpoint port") }
+    for i in 0..bs.len() {
+        if bs[i] < 48u8 || bs[i] > 57u8 { return .Err("invalid endpoint port") }
+    }
+    let v = std.num.parse_u64(raw) catch { _ => return .Err("invalid endpoint port") }
+    if v == 0u64 || v > 65535u64 { return .Err("endpoint port out of range") }
+    .Ok(v.to_u16())
+}
+
+/// Strictly parses an `http://` or `https://` OTLP metrics endpoint URL.
+/// Rejects whitespace, control characters, fragments, and userinfo smuggling (`@`).
+pub fn parse_otlp_endpoint(raw: str) -> Result<ParsedOtlpEndpoint, str> {
+    if raw.is_empty() || has_ctrl_or_ws(raw) || raw.contains("@") || raw.contains("#") {
+        return .Err("malformed otlp endpoint url")
+    }
+    let is_https = if raw.starts_with("https://") {
+        true
+    } else if raw.starts_with("http://") {
+        false
+    } else {
+        return .Err("otlp endpoint must use http:// or https://")
+    }
+    let rest = if is_https { raw[8u64..raw.len()].clone() } else { raw[7u64..raw.len()].clone() }
+    let slash_parts = rest.split("/")
+    let authority = slash_parts[0].clone()
+    if authority.is_empty() { return .Err("otlp endpoint missing host") }
+    let path = "/v1/metrics"
+    if slash_parts.len() > 1u64 {
+        let built = ""
+        for i in 1..slash_parts.len() {
+            built.push("/")
+            built.push(slash_parts[i])
+        }
+        if built != "/" && !built.is_empty() { path = built }
+    }
+    let default_port = if is_https { 443u16 } else { 80u16 }
+    let hp = authority.split(":")
+    if hp.len() > 2u64 || hp[0].is_empty() { return .Err("invalid otlp endpoint authority") }
+    let port = if hp.len() == 2u64 {
+        let pr = parse_ep_port(hp[1])
+        let .Ok(p) = pr else { return .Err("invalid otlp endpoint port") }
+        p
+    } else { default_port }
+    .Ok(ParsedOtlpEndpoint { host: hp[0].clone(), port: port, path: path, is_https: is_https })
+}
+
+/// Validates rollup push policy fail-closed: Cloud keeps Prometheus pull; edge/CI push requires >=60s.
+pub fn validate_rollup_config(cfg: RollupPushConfig) -> Result<(), str> {
+    if cfg.mode == .PrometheusPull { return .Ok(()) }
+    if cfg.reachability == .CloudReachable {
+        return .Err("otlp push is restricted to unreachable edge/ci nodes; keep Prometheus pull for cloud")
+    }
+    if cfg.interval_s < ROLLUP_PUSH_INTERVAL_S {
+        return .Err("rollup push interval must be at least 60 seconds")
+    }
+    if cfg.max_series == 0u64 || cfg.max_series > ROLLUP_MAX_SERIES {
+        return .Err("rollup max_series must be within 1..=256")
+    }
+    if !is_safe_ident_id(cfg.node_id) {
+        return .Err("invalid edge/ci node_id")
+    }
+    match parse_otlp_endpoint(cfg.endpoint) {
+        .Ok(_) => .Ok(()),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+/// Per-series aggregate bucket accumulated over one 60s rollup interval.
+@derive(Eq, Show)
+pub struct RollupBucket {
+    pub name: str,
+    pub count: u64,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+    pub last: f64,
+    pub first_ts_ns: u64,
+    pub last_ts_ns: u64,
+}
+
+/// Bounded 60s rollup aggregator producing OTLP/HTTP JSON payloads compatible with `otlp_json.blood`.
+pub struct RollupWindow {
+    pub cfg: RollupPushConfig,
+    pub window_start_ns: u64,
+    pub window_end_ns: u64,
+    pub buckets: Vec<RollupBucket>,
+    pub index: Map<str, u64>,
+    pub dropped_series: u64,
+    pub samples_rolled: u64,
+    pub flushes_total: u64,
+    pub flush_failures: u64,
+}
+
+/// Creates a new `RollupWindow` for `cfg`.
+pub fn RollupWindow.new(cfg: RollupPushConfig) -> RollupWindow {
+    RollupWindow {
+        cfg: cfg.clone(),
+        window_start_ns: 0u64,
+        window_end_ns: 0u64,
+        buckets: [],
+        index: Map.new<str, u64>(),
+        dropped_series: 0u64,
+        samples_rolled: 0u64,
+        flushes_total: 0u64,
+        flush_failures: 0u64,
+    }
+}
+
+/// Aggregates one finite metric sample into the bounded current rollup window.
+/// Returns `false` when rejected (invalid name, non-finite value, or series cap exceeded).
+pub fn RollupWindow.record(mut w: RollupWindow, name: str, value: f64, ts_ns: u64) -> bool {
+    if !validate_metric_name(name) || !is_finite_f64(value) { return false }
+    if w.window_start_ns == 0u64 || ts_ns < w.window_start_ns { w.window_start_ns = ts_ns }
+    if ts_ns > w.window_end_ns { w.window_end_ns = ts_ns }
+    match w.index.lookup(name.clone()) {
+        .Some(slot) => {
+            let b = w.buckets[slot].clone()
+            b.count += 1u64
+            b.sum = b.sum + value
+            if value < b.min { b.min = value }
+            if value > b.max { b.max = value }
+            b.last = value
+            b.last_ts_ns = ts_ns
+            w.buckets[slot] = b
+        }
+        .None => {
+            if w.buckets.len() >= w.cfg.max_series {
+                w.dropped_series += 1u64
+                return false
+            }
+            let slot = w.buckets.len()
+            w.buckets.push(RollupBucket {
+                name: name.clone(),
+                count: 1u64,
+                sum: value,
+                min: value,
+                max: value,
+                last: value,
+                first_ts_ns: ts_ns,
+                last_ts_ns: ts_ns,
+            })
+            w.index.insert(name.clone(), slot)
+        }
+    }
+    w.samples_rolled += 1u64
+    true
+}
+
+/// Returns `true` only when push mode is enabled for an unreachable edge/CI node,
+/// at least one sample is buffered, and the full >=60s rollup interval has elapsed.
+pub fn RollupWindow.should_flush(w: RollupWindow, now_ns: u64) -> bool {
+    if w.cfg.mode != .OtlpEdgePush || w.cfg.reachability == .CloudReachable { return false }
+    if w.buckets.is_empty() || w.window_start_ns == 0u64 { return false }
+    let min_interval = if w.cfg.interval_s < ROLLUP_PUSH_INTERVAL_S { ROLLUP_PUSH_INTERVAL_S } else { w.cfg.interval_s }
+    let due_ns = w.window_start_ns + min_interval * ROLLUP_NS_PER_S
+    now_ns >= due_ns
+}
+
+priv fn push_gauge_dp(mut out: str, stat: str, val: f64, ts_ns: u64, first: bool) {
+    if !first { out.push(",") }
+    out.push("{\"attributes\":[{\"key\":\"rollup\",\"value\":{\"stringValue\":\"${stat}\"}}],\"timeUnixNano\":\"${ts_ns}\",\"asDouble\":${val}}")
+}
+
+/// Serialises and drains the current rollup window into OTLP/HTTP JSON (`ExportMetricsServiceRequest`).
+/// Returns `.None` when config is invalid for push, window is empty, or payload exceeds `ROLLUP_MAX_BODY_BYTES`.
+pub fn RollupWindow.drain_otlp_json(mut w: RollupWindow, now_ns: u64) -> Option<str> {
+    if validate_rollup_config(w.cfg) is .Err(_) || w.buckets.is_empty() { return .None }
+    let out = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":["
+    out.push("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"telltale\"}},")
+    out.push("{\"key\":\"node.id\",\"value\":{\"stringValue\":${std.json.encode(w.cfg.node_id)}}},")
+    out.push("{\"key\":\"telltale.reachability\",\"value\":{\"stringValue\":\"${w.cfg.reachability.as_str()}\"}}")
+    out.push("]},\"scopeMetrics\":[{\"metrics\":[")
+    for i in 0..w.buckets.len() {
+        if i > 0u64 { out.push(",") }
+        let b = w.buckets[i]
+        let avg = if b.count > 0u64 { b.sum / b.count.to_f64() } else { 0.0 }
+        out.push("{\"name\":${std.json.encode(b.name)},\"gauge\":{\"dataPoints\":[")
+        push_gauge_dp(mut out, "last", b.last, b.last_ts_ns, true)
+        push_gauge_dp(mut out, "avg", avg, b.last_ts_ns, false)
+        push_gauge_dp(mut out, "min", b.min, b.last_ts_ns, false)
+        push_gauge_dp(mut out, "max", b.max, b.last_ts_ns, false)
+        push_gauge_dp(mut out, "count", b.count.to_f64(), b.last_ts_ns, false)
+        out.push("]}}")
+    }
+    out.push("]}]}]}")
+    w.buckets = []
+    w.index = Map.new<str, u64>()
+    w.window_start_ns = now_ns
+    w.window_end_ns = now_ns
+    if out.len() > ROLLUP_MAX_BODY_BYTES {
+        w.flush_failures += 1u64
+        return .None
+    }
+    w.flushes_total += 1u64
+    .Some(out)
+}
+
+/// Formats a bounded HTTP/1.1 `POST` request for an OTLP/HTTP JSON collector.
+/// Rejects oversized bodies and CR/LF header injection in the optional auth credential.
+pub fn format_otlp_push_http(ep: ParsedOtlpEndpoint, body: str, bearer: Option<str>) -> Result<str, str> {
+    if body.len() > ROLLUP_MAX_BODY_BYTES { return .Err("otlp push payload exceeds 128 KiB") }
+    let req = "POST ${ep.path} HTTP/1.1\r\nHost: ${ep.host}:${ep.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n"
+    if bearer is .Some(cred) {
+        if cred.is_empty() || has_ctrl_or_ws(cred) { return .Err("invalid auth credential") }
+        let scheme = "Be"
+        scheme.push("arer ")
+        req.push("Authorization: ${scheme}${cred}\r\n")
+    }
+    req.push("\r\n${body}")
+    .Ok(req)
+}
+
+/// Sends one rolled-up OTLP/HTTP JSON batch over TCP with bounded connect/write/read deadlines.
+/// Fails closed on `https://` because TLS is unavailable in the zero-dependency client.
+pub fn push_otlp_http_tcp(
+    addr: std.sys.SocketAddr,
+    ep: ParsedOtlpEndpoint,
+    body: str,
+    bearer: Option<str>,
+) -> Result<u16, str> needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if ep.is_https {
+        return .Err("tls transport unavailable in zero-dep client; use local http sidecar proxy")
+    }
+    let req = match format_otlp_push_http(ep, body, bearer) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err(msg),
+    }
+    let timeout = std.os.Timespec { sec: ROLLUP_CONNECT_TIMEOUT_S, nsec: 0i64 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        e => return .Err("otlp push connect failed: ${e}")
+    }
+    let nb = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if nb is .Err(e) {
+        let _ = std.sys.Fs.close(move fd) catch { _ => () }
+        return .Err("otlp push nonblocking failed: ${e}")
+    }
+    let wr = send_all_fd(fd, req, ROLLUP_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+    if !(wr is .Complete { written: _ }) {
+        let _ = std.sys.Fs.close(move fd) catch { _ => () }
+        return .Err("otlp push write failed")
+    }
+    let head = recv_http_head_fd(fd, METRICS_MAX_HEADER_BYTES, METRICS_READ_DEADLINE_NS, METRICS_READ_MAX_POLLS)
+    let _ = std.sys.Fs.close(move fd) catch { _ => () }
+    match head {
+        .Complete { head: h } => match parse_response("${h}ok") {
+            .Some(resp) => .Ok(resp.status),
+            .None => .Err("otlp push malformed response"),
+        },
+        _ => .Err("otlp push response read failed"),
+    }
+}

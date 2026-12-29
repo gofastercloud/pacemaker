@@ -1,0 +1,319 @@
+/// Deterministic unit tests for v0.5 ingest socket, circular disk flight-recorder ring,
+/// and 60s rolled-up OTLP push for unreachable edge/CI nodes.
+/// Zero wall-clock sleeps, zero timing assertions, zero `pub` items.
+namespace pacemaker
+
+const V05_NS_S: u64 = 1_000_000_000u64
+
+fn v05_cap_fixture(tag: str) -> str {
+    "wt-cap-fixture-${tag}-0123456789"
+}
+
+fn v05_setup_ring_path(label: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let pid = std.sys.Process.pid()
+    let p = "/tmp/telltale-v05-${label}-${pid}.bin"
+    let _ = std.sys.Fs.remove(p) catch { _ => () }
+    p
+}
+
+test "ingest capability table stores digest only and enforces write-only scope" {
+    let tbl = IngestCapabilityTable.with_defaults()
+    let raw = v05_cap_fixture("alpha")
+    let minted = tbl.mint("wt-alpha", "app", raw, .Seatbelt, 1000u64)
+    assert(minted is .Some(_))
+    let entry = minted ?? WorktreeCapability { worktree_id: "", ns: "", cap_sha256: "", sandbox: .Seatbelt, revoked: true, expires_ns: 0u64 }
+    assert(entry.cap_sha256 != raw && is_valid_sha256_hex(entry.cap_sha256))
+    let principal = entry.to_auth_principal()
+    assert(principal.authenticated && principal.can_write && !principal.can_read && !principal.all_access)
+    assert(tbl.mint("wt-alpha", "app", v05_cap_fixture("dup"), .Landlock, 0u64) is .None)
+    assert(tbl.mint("wt-bad", "host", raw, .Firecracker, 0u64) is .None)
+    assert(tbl.mint("wt-short", "app", "short", .Seatbelt, 0u64) is .None)
+    assert(tbl.verify(raw, "app", 500u64) is .Some(_))
+    assert(tbl.verify(raw, "other", 500u64) is .None)
+    assert(tbl.verify(raw, "app", 1000u64) is .None)
+    assert(tbl.revoke("wt-alpha"))
+    assert(tbl.verify(raw, "app", 500u64) is .None)
+}
+
+test "ingest wire protocol parses writes and blocks read verbs and injection" {
+    let cap = v05_cap_fixture("wire")
+    let line = format_ingest_wire_line(cap, "app_jobs_done", .Counter, 42.0, 99u64, [MetricLabel { key: "env", value: "ci" }])
+    assert(line is .Some(_))
+    let parsed = parse_ingest_wire_line(line ?? "")
+    assert(parsed is .Ok(_))
+    let f = match parsed {
+        .Ok(v) => v,
+        .Err(_) => IngestWireFrame { cap: "", name: "", kind: .Gauge, value: 0.0, ts_ns: 0u64, labels: [] },
+    }
+    assert(f.name == "app_jobs_done" && f.kind == .Counter && f.value == 42.0 && f.labels.len() == 1u64)
+    assert(parse_ingest_wire_line("GET /v1/metrics HTTP/1.1\n") is .Err(_))
+    assert(parse_ingest_wire_line("QUERY name=app_x\n") is .Err(_))
+    assert(parse_ingest_wire_line("cap=${cap}&op=read&name=app_x&type=gauge&value=1\n") is .Err(_))
+    assert(parse_ingest_wire_line("cap=${cap}&name=app_x&type=counter&value=-1\n") is .Err(_))
+    assert(parse_ingest_wire_line("cap=${cap}&name=app_x\r\n&type=gauge&value=1\n") is .Err(_))
+    assert(parse_ingest_wire_line("cap=${cap}&name=app_x&type=gauge&value=nan\n") is .Err(_))
+}
+
+test "ingest socket mode checks and sandbox profile helpers are write-only" {
+    let sock_path = default_ingest_socket_path("/run/telltale/")
+    assert(sock_path == "/run/telltale/telltale-ingest.sock")
+    let ok_mode = try { check_ingest_uds_mode(.Other, 49152u16 | 384u16, sock_path)? }
+    let bad_perm = try { check_ingest_uds_mode(.Other, 49152u16 | 448u16, sock_path)? }
+    let bad_sym = try { check_ingest_uds_mode(.Symlink, 49152u16 | 384u16, sock_path)? }
+    let bad_reg = try { check_ingest_uds_mode(.File, 49152u16 | 384u16, sock_path)? }
+    assert(ok_mode is .Ok(_))
+    assert(bad_perm is .Err(_))
+    assert(bad_sym is .Err(_))
+    assert(bad_reg is .Err(_))
+    let sb = render_seatbelt_ingest_profile(sock_path)
+    let ll = render_landlock_ingest_hint(sock_path)
+    let fc = render_firecracker_vsock_hint(sock_path, "wt-1")
+    assert(sb.contains("deny network-inbound") && sb.contains("telltale-ingest.sock"))
+    assert(ll.contains("connect_write_only") && ll.contains("landlock"))
+    assert(fc.contains("write_only") && fc.contains("firecracker"))
+    assert(SandboxKind.Seatbelt.as_str() == "seatbelt")
+    assert(SandboxKind.Landlock.as_str() == "landlock")
+    assert(SandboxKind.Firecracker.as_str() == "firecracker")
+}
+
+test "read_ingest_frame_bounded times out on silent non-blocking peer" {
+    provide { std.sys.Host } {
+        let pair = try { std.sys.Unix.pair()? }
+        assert(pair is .Ok(_))
+        let .Ok((writer, reader)) = pair else { return }
+        let res = read_ingest_frame_bounded(reader, 256u64, 5_000_000u64, 2u64)
+        let _ = std.sys.Fs.close(move writer) catch { _ => () }
+        let _ = std.sys.Fs.close(move reader) catch { _ => () }
+        assert(res == .Timeout)
+    }
+}
+
+test "IngestSocketServer.pump_once survives silent peer and ingests subsequent valid frame" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/telltale-v05-ingest-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let caps = IngestCapabilityTable.with_defaults()
+        let raw_cap = v05_cap_fixture("live")
+        let minted = caps.mint("wt-live", "app", raw_cap, .Landlock, 0u64)
+        assert(minted is .Some(_))
+        let srv_res = try { IngestSocketServer.start(path, caps)? }
+        assert(srv_res is .Ok(_))
+        let .Ok(srv) = srv_res else { return }
+        srv.read_deadline_ns = 2_000_000u64
+        srv.max_read_polls = 2u64
+        let eng = IngestEngine.with_defaults()
+        let reg = MetricRegistry.new(RegistryConfig.defaults())
+        let silent = std.sys.Unix.connect(path) catch { _ => { srv.stop(); assert(false); return } }
+        let good = std.sys.Unix.connect(path) catch { _ => { let _ = std.sys.Fs.close(move silent) catch { _ => () }; srv.stop(); assert(false); return } }
+        let frame = format_ingest_wire_line(raw_cap, "app_sandbox_hits", .Counter, 7.0, 500u64, []) ?? ""
+        let wr = try { std.sys.Fs.write_all(good, std.bytes.of_str(frame).view_of())? }
+        assert(wr is .Ok(_))
+        let rep = srv.pump_once(mut eng, mut reg, 600u64)
+        let _ = std.sys.Fs.close(move silent) catch { _ => () }
+        let _ = std.sys.Fs.close(move good) catch { _ => () }
+        srv.stop()
+        assert(rep.timed_out >= 1u64)
+        assert(rep.accepted == 1u64)
+        assert(eng.accepted_total == 1u64)
+        let pts = reg.recent("app_sandbox_hits", [], 1u64)
+        assert(pts.len() == 1u64 && pts[0].value == 7.0)
+    }
+}
+
+test "disk ring size validation, CRC32, superblock, and slot codec detect corruption" {
+    assert(validate_disk_ring_size(DISK_RING_MIN_BYTES - 1u64) is .Err(_))
+    assert(validate_disk_ring_size(DISK_RING_MAX_BYTES + 1u64) is .Err(_))
+    assert(validate_disk_ring_size(DISK_RING_MIN_BYTES) is .Ok(_))
+    assert(validate_disk_ring_size(DISK_RING_MAX_BYTES) is .Ok(_))
+    assert(validate_disk_ring_slot_size(32u64) is .Err(_))
+    assert(validate_disk_ring_slot_size(256u64) is .Ok(_))
+    let c1 = crc32_bytes(std.bytes.of_str("123456789").view_of())
+    assert(c1 == 0xCBF43926u32)
+    let sb = RingSuperblock {
+        version: DISK_RING_VERSION,
+        slot_bytes: 256u32,
+        file_bytes: DISK_RING_MIN_BYTES,
+        slot_count: disk_ring_slot_count(DISK_RING_MIN_BYTES, 256u64),
+        next_seq: 5u64,
+        wrapped_total: 0u64,
+    }
+    let sb_bytes = encode_superblock(sb)
+    let decoded_sb = decode_superblock(sb_bytes.view_of())
+    assert(decoded_sb == .Some(sb))
+    sb_bytes[18u64] = sb_bytes[18u64] ^ 1u8
+    assert(decode_superblock(sb_bytes.view_of()) is .None)
+    let rec = FlightRecord { seq: 3u64, ts_ns: 12345u64, kind: .Anomaly, payload: "{\"k\":\"mem\"}" }
+    let encoded = encode_ring_slot(rec, 256u64)
+    assert(encoded is .Ok(_))
+    let slot = match encoded { .Ok(v) => v, .Err(_) => [] }
+    assert(decode_ring_slot(slot.view_of(), 256u64) == .Some(rec))
+    slot[32u64] = slot[32u64] ^ 255u8
+    assert(decode_ring_slot(slot.view_of(), 256u64) is .None)
+    assert(flight_kind_from_tag(FlightRecordKind.Pressure.tag()) == .Some(.Pressure))
+}
+
+test "DiskFlightRing persists across reopen, recovers stale superblock, and skips corrupt slot" {
+    provide { std.sys.Host } {
+        let path = v05_setup_ring_path("recover")
+        let ring_res = try { DiskFlightRing.open(path, DISK_RING_MIN_BYTES, 256u64, false)? }
+        assert(ring_res is .Ok(_))
+        let .Ok(ring) = ring_res else { return }
+        let s1 = try { ring.append(.Snapshot, 100u64, "snap-1")? }
+        let s2 = try { ring.append(.Anomaly, 200u64, "anom-2")? }
+        let s3 = try { ring.append(.FinOps, 300u64, "fin-3")? }
+        let synced = try { ring.sync(.Ordered)? }
+        let st = std.sys.Fs.stat(path) catch { _ => { ring.close(); assert(false); return } }
+        ring.close()
+        assert(s1 == .Ok(1u64) && s2 == .Ok(2u64) && s3 == .Ok(3u64) && synced is .Ok(_))
+        assert(st.len == DISK_RING_MIN_BYTES)
+
+        // Simulate kernel panic: write seq=4 slot directly WITHOUT advancing superblock,
+        // and flip one byte inside seq=2 payload to simulate a torn/corrupted slot.
+        let raw_fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch { _ => { assert(false); return } }
+        let rec4 = FlightRecord { seq: 4u64, ts_ns: 400u64, kind: .Pressure, payload: "panic-4" }
+        let slot4 = match encode_ring_slot(rec4, 256u64) { .Ok(v) => v, .Err(_) => [] }
+        let off4 = DISK_RING_DATA_OFFSET + disk_ring_slot_index(4u64, disk_ring_slot_count(DISK_RING_MIN_BYTES, 256u64)) * 256u64
+        let w4 = try { std.sys.Fs.write_at(raw_fd, off4, slot4.view_of())? }
+        let off2_payload = DISK_RING_DATA_OFFSET + 256u64 + DISK_RING_SLOT_HDR_BYTES
+        let bad_byte = std.bytes.of_str("X")
+        let wb = try { std.sys.Fs.write_at(raw_fd, off2_payload, bad_byte.view_of())? }
+        let _ = std.sys.Fs.close(move raw_fd) catch { _ => () }
+        assert(w4 is .Ok(_) && wb is .Ok(_))
+
+        let reopen_res = try { DiskFlightRing.open(path, DISK_RING_MIN_BYTES, 256u64, false)? }
+        assert(reopen_res is .Ok(_))
+        let .Ok(reopened) = reopen_res else { let _ = std.sys.Fs.remove(path) catch { _ => () }; return }
+        let lag = reopened.recovery.superblock_lag_recovered
+        let recent = reopened.read_recent(10u64)
+        let skipped = reopened.recovery.corrupt_skipped
+        reopened.close()
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        assert(lag >= 1u64)
+        assert(skipped >= 1u64)
+        assert(recent.len() == 3u64)
+        assert(recent[0].payload == "snap-1" && recent[1].payload == "fin-3" && recent[2].payload == "panic-4")
+    }
+}
+
+test "DiskFlightRing refuses symlink paths fail-closed" {
+    provide { std.sys.Host } {
+        let target = v05_setup_ring_path("symtarget")
+        let link = v05_setup_ring_path("symlink")
+        let wr = try { std.sys.Fs.write(target, std.bytes.of_str("sentinel"))? }
+        let sl = try { std.sys.Fs.symlink(target, link)? }
+        let res = try { DiskFlightRing.open(link, DISK_RING_MIN_BYTES, 256u64, false)? }
+        let _ = std.sys.Fs.remove(link) catch { _ => () }
+        let _ = std.sys.Fs.remove(target) catch { _ => () }
+        assert(wr is .Ok(_) && sl is .Ok(_))
+        assert(res is .Err(_))
+    }
+}
+
+test "DiskFlightRing wraps circularly without exceeding fixed file size" {
+    provide { std.sys.Host } {
+        let path = v05_setup_ring_path("wrap")
+        let slot_sz = 4096u64
+        let count = disk_ring_slot_count(DISK_RING_MIN_BYTES, slot_sz)
+        let ring_res = try { DiskFlightRing.open(path, DISK_RING_MIN_BYTES, slot_sz, false)? }
+        assert(ring_res is .Ok(_))
+        let .Ok(ring) = ring_res else { return }
+        let last_seq = 0u64
+        for i in 0..(count + 5u64) {
+            let s = ring.append(.Custom, i + 1u64, "r-${i}") catch { _ => 0u64 }
+            last_seq = s
+        }
+        let wrapped = ring.sb.wrapped_total
+        let recent = ring.read_recent(3u64)
+        let st = std.sys.Fs.stat(path) catch { _ => { ring.close(); assert(false); return } }
+        ring.close()
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        assert(last_seq == count + 5u64)
+        assert(wrapped == 5u64)
+        assert(st.len == DISK_RING_MIN_BYTES)
+        assert(recent.len() == 3u64 && recent[2].seq == count + 5u64)
+    }
+}
+
+test "rollup push preserves Prometheus pull as Cloud default and enforces edge/CI + 60s gate" {
+    let cloud = RollupPushConfig.cloud_default()
+    assert(cloud.mode == .PrometheusPull && cloud.reachability == .CloudReachable)
+    assert(validate_rollup_config(cloud) is .Ok(_))
+
+    let bad_cloud_push = RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .CloudReachable,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        node_id: "cloud-1",
+        interval_s: 60u64,
+        max_series: 64u64,
+    }
+    assert(validate_rollup_config(bad_cloud_push) is .Err(_))
+
+    let bad_fast = RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .EdgeUnreachable,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        node_id: "edge-1",
+        interval_s: 15u64,
+        max_series: 64u64,
+    }
+    assert(validate_rollup_config(bad_fast) is .Err(_))
+
+    let good_edge = RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .EdgeUnreachable,
+        endpoint: "http://collector.internal:4318",
+        node_id: "edge-node-7",
+        interval_s: 60u64,
+        max_series: 2u64,
+    }
+    assert(validate_rollup_config(good_edge) is .Ok(_))
+    assert(NodeReachability.CiEphemeral.as_str() == "ci_ephemeral")
+}
+
+test "rollup endpoint parsing and HTTP formatting fail closed on smuggling" {
+    let ok_http = parse_otlp_endpoint("http://collector.local:4318/v1/metrics")
+    let ok_https = parse_otlp_endpoint("https://otlp.example.com")
+    assert(ok_http == .Ok(ParsedOtlpEndpoint { host: "collector.local", port: 4318u16, path: "/v1/metrics", is_https: false }))
+    assert(ok_https == .Ok(ParsedOtlpEndpoint { host: "otlp.example.com", port: 443u16, path: "/v1/metrics", is_https: true }))
+    assert(parse_otlp_endpoint("ftp://bad.local/v1/metrics") is .Err(_))
+    assert(parse_otlp_endpoint("http://user@evil.local/v1/metrics") is .Err(_))
+    assert(parse_otlp_endpoint("http://bad.local:99999/v1/metrics") is .Err(_))
+    assert(parse_otlp_endpoint("http://bad.local/v1/metrics\r\nX-Inject: 1") is .Err(_))
+
+    let ep = ParsedOtlpEndpoint { host: "collector.local", port: 4318u16, path: "/v1/metrics", is_https: false }
+    let req_ok = format_otlp_push_http(ep, "{}", .Some("opaque-cred-xyz"))
+    let req_bad = format_otlp_push_http(ep, "{}", .Some("bad\r\ncred"))
+    assert(req_ok is .Ok(_))
+    assert(req_bad is .Err(_))
+    let req_text = match req_ok { .Ok(s) => s, .Err(_) => "" }
+    assert(req_text.starts_with("POST /v1/metrics HTTP/1.1\r\n") && req_text.contains("application/json"))
+}
+
+test "RollupWindow aggregates 60s window and emits valid OTLP JSON decodable by otlp_json" {
+    let cfg = RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .CiEphemeral,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        node_id: "ci-runner-42",
+        interval_s: 60u64,
+        max_series: 2u64,
+    }
+    let w = RollupWindow.new(cfg)
+    assert(w.record("app_cpu_pct", 20.0, 10u64 * V05_NS_S))
+    assert(w.record("app_cpu_pct", 40.0, 20u64 * V05_NS_S))
+    assert(w.record("app_mem_pct", 55.0, 25u64 * V05_NS_S))
+    assert(!w.record("app_dropped_metric", 1.0, 30u64 * V05_NS_S))
+    assert(w.dropped_series == 1u64)
+    assert(!w.should_flush(69u64 * V05_NS_S))
+    assert(w.should_flush(70u64 * V05_NS_S))
+
+    let payload = w.drain_otlp_json(70u64 * V05_NS_S)
+    assert(payload is .Some(_))
+    let json = payload ?? ""
+    assert(json.contains("ci-runner-42") && json.contains("ci_ephemeral") && json.contains("app_cpu_pct"))
+    let decoded = try { std.json.decode<OtlpMetricsRequest>(json)? }
+    assert(decoded is .Ok(_))
+    assert(w.flushes_total == 1u64 && w.buckets.is_empty())
+}

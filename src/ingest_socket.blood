@@ -1,0 +1,442 @@
+/// Least-privilege write-only ingest socket (`telltale-ingest.sock`) with per-worktree
+/// capability tokens for Seatbelt, Landlock, and Firecracker sandboxes.
+/// Stores SHA-256 digests only (never plaintext credentials) and rejects all read verbs.
+namespace pacemaker
+
+pub const INGEST_SOCKET_NAME: str = "telltale-ingest.sock"
+pub const INGEST_SOCKET_MODE: u32 = 384u32 // 0600 owner-only read/write
+pub const INGEST_SOCK_MAX_FRAME_BYTES: u64 = 4096u64
+pub const INGEST_SOCK_MAX_TOKENS: u64 = 64u64
+pub const INGEST_SOCK_MIN_CAP_LEN: u64 = 16u64
+pub const INGEST_SOCK_MAX_LABELS: u64 = 16u64
+pub const INGEST_SOCK_READ_DEADLINE_NS: u64 = 5_000_000u64 // 5 ms bounded deadline
+pub const INGEST_SOCK_MAX_READ_POLLS: u64 = 8u64
+pub const INGEST_SOCK_MAX_ACCEPT_PER_PUMP: u64 = 8u64
+
+const SOCK_S_IFMT: u16 = 61440u16
+const SOCK_S_IFSOCK: u16 = 49152u16
+const SOCK_PERM_MASK: u16 = 511u16
+const SOCK_MODE_0600: u16 = 384u16
+
+@derive(Eq, Show, Copy)
+pub enum SandboxKind { Seatbelt, Landlock, Firecracker }
+
+pub fn SandboxKind.as_str(k: SandboxKind) -> str {
+    match k { .Seatbelt => "seatbelt", .Landlock => "landlock", .Firecracker => "firecracker" }
+}
+
+/// Digest-only per-worktree write capability scoped to a single custom namespace.
+@derive(Eq, Show)
+pub struct WorktreeCapability {
+    pub worktree_id: str,
+    pub ns: str,
+    pub cap_sha256: str,
+    pub sandbox: SandboxKind,
+    pub revoked: bool,
+    pub expires_ns: u64,
+}
+
+/// Converts a verified worktree capability into a strictly write-only `AuthPrincipal`.
+pub fn WorktreeCapability.to_auth_principal(entry: WorktreeCapability) -> AuthPrincipal {
+    AuthPrincipal { authenticated: !entry.revoked, all_access: false, can_read: false, can_write: !entry.revoked, namespaces: [entry.ns.clone()], is_owner_uds: false }
+}
+
+/// Bounded table of hashed per-worktree ingest capabilities.
+@derive(Eq, Show)
+pub struct IngestCapabilityTable {
+    pub entries: Vec<WorktreeCapability>,
+    pub max_entries: u64,
+    pub accepted_total: u64,
+    pub denied_total: u64,
+    pub read_attempts_blocked: u64,
+}
+
+pub fn IngestCapabilityTable.new(max_entries: u64) -> IngestCapabilityTable {
+    let cap = if max_entries == 0u64 { 1u64 } else if max_entries > INGEST_SOCK_MAX_TOKENS { INGEST_SOCK_MAX_TOKENS } else { max_entries }
+    IngestCapabilityTable { entries: [], max_entries: cap, accepted_total: 0u64, denied_total: 0u64, read_attempts_blocked: 0u64 }
+}
+
+pub fn IngestCapabilityTable.with_defaults() -> IngestCapabilityTable { IngestCapabilityTable.new(INGEST_SOCK_MAX_TOKENS) }
+
+/// True when `id` is 1..=64 ASCII identifier bytes (`[A-Za-z0-9._-]`).
+pub fn is_safe_ident_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    let bs = std.bytes.of_str(id)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Registers a new per-worktree capability by storing only its SHA-256 hex digest.
+/// Fails closed on invalid worktree ID, reserved/invalid namespace, short credential,
+/// duplicate active worktree ID, or table exhaustion.
+pub fn IngestCapabilityTable.mint(
+    mut tbl: IngestCapabilityTable,
+    worktree_id: str,
+    ns: str,
+    raw_cap: str,
+    sandbox: SandboxKind,
+    expires_ns: u64,
+) -> Option<WorktreeCapability> {
+    if !is_safe_ident_id(worktree_id) || !is_valid_namespace_name(ns) { return .None }
+    if raw_cap.len() < INGEST_SOCK_MIN_CAP_LEN || tbl.entries.len() >= tbl.max_entries { return .None }
+    for i in 0..tbl.entries.len() { if tbl.entries[i].worktree_id == worktree_id && !tbl.entries[i].revoked { return .None } }
+    let entry = WorktreeCapability { worktree_id: worktree_id.clone(), ns: ns.clone(), cap_sha256: sha256_hex(raw_cap), sandbox: sandbox, revoked: false, expires_ns: expires_ns }
+    tbl.entries.push(entry.clone())
+    .Some(entry)
+}
+
+/// Revokes all entries matching `worktree_id`; returns `true` if at least one was active.
+pub fn IngestCapabilityTable.revoke(mut tbl: IngestCapabilityTable, worktree_id: str) -> bool {
+    let found = false
+    for i in 0..tbl.entries.len() {
+        if tbl.entries[i].worktree_id == worktree_id && !tbl.entries[i].revoked {
+            let e = tbl.entries[i].clone()
+            e.revoked = true
+            tbl.entries[i] = e
+            found = true
+        }
+    }
+    found
+}
+
+/// Constant-time verification of a capability credential against a target custom namespace.
+/// Scans every entry without early return on mismatch to avoid leaking table position.
+pub fn IngestCapabilityTable.verify(
+    mut tbl: IngestCapabilityTable,
+    raw_cap: str,
+    ns: str,
+    now_ns: u64,
+) -> Option<WorktreeCapability> {
+    if raw_cap.len() < INGEST_SOCK_MIN_CAP_LEN || !is_valid_namespace_name(ns) {
+        tbl.denied_total += 1u64
+        return .None
+    }
+    let digest = sha256_hex(raw_cap)
+    let matched: Option<WorktreeCapability> = .None
+    for i in 0..tbl.entries.len() {
+        let e = tbl.entries[i]
+        let eq = const_time_eq_str(e.cap_sha256, digest)
+        let alive = !e.revoked && (e.expires_ns == 0u64 || now_ns < e.expires_ns)
+        if eq && alive && e.ns == ns { matched = .Some(e.clone()) }
+    }
+    if matched is .Some(_) { tbl.accepted_total += 1u64 } else { tbl.denied_total += 1u64 }
+    matched
+}
+
+/// Returns `<runtime_dir>/telltale-ingest.sock` without double slashes.
+pub fn default_ingest_socket_path(runtime_dir: str) -> str {
+    let dir = runtime_dir.trim()
+    if dir.is_empty() || dir == "/" { return "/${INGEST_SOCKET_NAME}" }
+    if dir.ends_with("/") { return "${dir}${INGEST_SOCKET_NAME}" }
+    "${dir}/${INGEST_SOCKET_NAME}"
+}
+
+/// Renders a minimal macOS Seatbelt SBPL snippet allowing outbound write-only connect
+/// to `socket_path` while denying control-socket access.
+pub fn render_seatbelt_ingest_profile(socket_path: str) -> str {
+    "(deny network-inbound)\n(allow network-outbound (literal \"${socket_path}\"))\n"
+}
+
+/// Renders a declarative Linux Landlock rule granting connect-only access to `socket_path`.
+pub fn render_landlock_ingest_hint(socket_path: str) -> str {
+    "{\"backend\":\"landlock\",\"socket\":${std.json.encode(socket_path)},\"access\":[\"connect_write_only\"]}"
+}
+
+/// Renders a declarative Firecracker guest-to-host write-only channel mapping for `worktree_id`.
+pub fn render_firecracker_vsock_hint(socket_path: str, worktree_id: str) -> str {
+    "{\"backend\":\"firecracker\",\"worktree\":${std.json.encode(worktree_id)},\"host_uds\":${std.json.encode(socket_path)},\"direction\":\"write_only\"}"
+}
+
+/// Validates that the ingest socket inode is a non-symlink `S_IFSOCK` with exact mode `0600`.
+pub fn check_ingest_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { PacemakerError } {
+    if kind == .Symlink { fail .SinkFailed { reason: "ingest uds '${path}' is a symlink" } }
+    if kind != .Other { fail .SinkFailed { reason: "ingest uds '${path}' is not a socket" } }
+    if (mode & SOCK_S_IFMT) != SOCK_S_IFSOCK { fail .SinkFailed { reason: "ingest uds '${path}' is not a unix socket" } }
+    if (mode & SOCK_PERM_MASK) != SOCK_MODE_0600 { fail .SinkFailed { reason: "ingest uds '${path}' must have mode 0600" } }
+}
+/// Parsed single-line write-only ingest frame.
+@derive(Eq, Show)
+pub struct IngestWireFrame { pub cap: str, pub name: str, pub kind: IngestKind, pub value: f64, pub ts_ns: u64, pub labels: Vec<MetricLabel> }
+
+priv fn is_forbidden_read_prefix(trimmed: str) -> bool {
+    let up = trimmed.upper()
+    up.starts_with("GET ") || up.starts_with("HEAD ") || up.starts_with("DELETE ")
+        || up.starts_with("OPTIONS ") || up.starts_with("QUERY")
+        || up.starts_with("READ") || up.starts_with("LIST") || up.starts_with("DUMP")
+}
+
+priv fn apply_wire_kv(mut f: IngestWireFrame, key: str, val: str, mut got_type: bool, mut got_val: bool) -> Result<(), str> {
+    if key == "op" {
+        if val.lower() != "write" && val.lower() != "ingest" {
+            return .Err("write-only socket rejects read operations")
+        }
+        return .Ok(())
+    }
+    if key == "cap" { f.cap = val.clone(); return .Ok(()) }
+    if key == "name" { f.name = val.clone(); return .Ok(()) }
+    if key == "type" {
+        let .Some(k) = parse_ingest_kind(val) else { return .Err("invalid metric type") }
+        f.kind = k; got_type = true; return .Ok(())
+    }
+    if key == "value" {
+        let v = std.num.parse_f64(val) catch { _ => return .Err("invalid metric value") }
+        if !is_finite_f64(v) { return .Err("non-finite value") }
+        f.value = v; got_val = true; return .Ok(())
+    }
+    if key == "ts" {
+        let ts = std.num.parse_u64(val) catch { _ => return .Err("invalid timestamp") }
+        f.ts_ns = ts; return .Ok(())
+    }
+    if key.starts_with("l.") {
+        if f.labels.len() >= INGEST_SOCK_MAX_LABELS { return .Err("too many labels") }
+        f.labels.push(MetricLabel { key: key[2u64..key.len()].clone(), value: val.clone() })
+        return .Ok(())
+    }
+    .Err("unknown field '${key}'")
+}
+
+/// Parses one newline-delimited write-only form frame (`cap=...&name=...&type=...&value=...`).
+/// Explicitly rejects HTTP/read verbs, control-character injection, and oversized frames.
+pub fn parse_ingest_wire_line(line: str) -> Result<IngestWireFrame, str> {
+    if line.len() > INGEST_SOCK_MAX_FRAME_BYTES { return .Err("frame too large") }
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .Err("empty frame") }
+    if trimmed.contains("\r") || trimmed.contains("\n") { return .Err("embedded newline rejected") }
+    if is_forbidden_read_prefix(trimmed) { return .Err("write-only socket rejects read operations") }
+    let frame = IngestWireFrame { cap: "", name: "", kind: .Gauge, value: 0.0, ts_ns: 0u64, labels: [] }
+    let got_type = false
+    let got_val = false
+    let parts = trimmed.split("&")
+    if parts.len() > 32u64 { return .Err("too many fields") }
+    for i in 0..parts.len() {
+        let kv = parts[i].split("=")
+        if kv.len() != 2u64 { return .Err("malformed key=value field") }
+        let k = kv[0].trim()
+        let v = kv[1].trim()
+        if k.is_empty() || v.is_empty() { return .Err("empty key or value") }
+        let res = apply_wire_kv(mut frame, k, v, mut got_type, mut got_val)
+        if res is .Err(msg) { return .Err(msg) }
+    }
+    if frame.cap.len() < INGEST_SOCK_MIN_CAP_LEN { return .Err("missing or short capability") }
+    if frame.name.is_empty() || !got_type || !got_val { return .Err("missing required frame field") }
+    if frame.kind == .Counter && frame.value < 0.0 { return .Err("counter value must be non-negative") }
+    .Ok(frame)
+}
+
+/// Formats one validated write-only wire frame terminated with `\n`.
+pub fn format_ingest_wire_line(
+    cap: str,
+    name: str,
+    kind: IngestKind,
+    value: f64,
+    ts_ns: u64,
+    labels: Vec<MetricLabel>,
+) -> Option<str> {
+    if !client_value_ok(cap) || cap.len() < INGEST_SOCK_MIN_CAP_LEN { return .None }
+    if !validate_metric_name(name) || !is_finite_f64(value) { return .None }
+    if kind == .Counter && value < 0.0 { return .None }
+    if labels.len() > INGEST_SOCK_MAX_LABELS { return .None }
+    let out = "cap=${cap}&name=${name}&type=${kind.as_str()}&value=${value}&ts=${ts_ns}"
+    for i in 0..labels.len() {
+        if !validate_metric_name(labels[i].key) || !client_value_ok(labels[i].value) { return .None }
+        out.push("&l.${labels[i].key}=${labels[i].value}")
+    }
+    out.push("\n")
+    if out.len() > INGEST_SOCK_MAX_FRAME_BYTES { return .None }
+    .Some(out)
+}
+
+/// Outcome of reading a bounded write-only wire frame from a non-blocking socket.
+@derive(Eq, Show)
+pub enum FrameReadResult {
+    Complete { line: str },
+    Timeout,
+    TooLarge,
+    Closed,
+    Error { reason: str },
+}
+
+priv fn step_frame_buf(mut buf_str: str, ev: ReadStep, max_bytes: u64, mut polls: u64, max_polls: u64, elapsed_ns: u64, deadline_ns: u64) -> Option<FrameReadResult> {
+    if elapsed_ns >= deadline_ns { return .Some(.Timeout) }
+    match ev {
+        .Bytes { data } => {
+            if data.is_empty() { return .Some(.Closed) }
+            if buf_str.len() + data.len() > max_bytes { return .Some(.TooLarge) }
+            buf_str.push(data)
+            if buf_str.contains("\n") {
+                let first = buf_str.split("\n")[0].clone()
+                return .Some(.Complete { line: first })
+            }
+            if buf_str.len() >= max_bytes { return .Some(.TooLarge) }
+            .None
+        }
+        .WouldBlock => {
+            polls += 1u64
+            if polls >= max_polls { .Some(.Timeout) } else { .None }
+        }
+        .Eof => if buf_str.is_empty() { .Some(.Closed) } else { .Some(.Complete { line: buf_str.clone() }) },
+        .Failed { reason } => .Some(.Error { reason: reason.clone() }),
+    }
+}
+
+/// Reads one newline-terminated frame from a non-blocking `fd` with strict byte, poll, and deadline bounds.
+/// Sets non-blocking mode explicitly before reading and fails closed if that fails.
+pub fn read_ingest_frame_bounded(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    deadline_ns: u64,
+    max_polls: u64,
+) -> FrameReadResult needs { std.sys.Net, std.sys.Clock } {
+    let nb = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if nb is .Err(e) { return .Error { reason: "set_nonblocking failed: ${e}" } }
+    let acc = ""
+    let polls = 0u64
+    let start_ns = std.sys.Clock.now()
+    while true {
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= deadline_ns { return .Timeout }
+        let rem = max_bytes - acc.len()
+        if rem == 0u64 { return .TooLarge }
+        let chunk = std.bytes.Bytes.with_capacity(rem)
+        let res = try { std.sys.Net.recv_upto(fd, mut chunk, rem)? }
+        let ev = match res {
+            .Ok(n) => if n == 0u64 { ReadStep.Eof } else { ReadStep.Bytes { data: std.text.from_utf8_lossy(chunk.view_of()) } },
+            .Err(e) => if e.kind is .WouldBlock { ReadStep.WouldBlock } else { ReadStep.Failed { reason: "${e}" } },
+        }
+        let after_ns = std.sys.Clock.now()
+        let after_elapsed = if after_ns >= start_ns { after_ns - start_ns } else { 0u64 }
+        let done = step_frame_buf(mut acc, ev, max_bytes, mut polls, max_polls, after_elapsed, deadline_ns)
+        if done is .Some(r) { return r }
+    }
+    .Timeout
+}
+
+/// Summary counters returned by `IngestSocketServer.pump_once`.
+@derive(Eq, Show)
+pub struct IngestPumpReport {
+    pub accepted: u64,
+    pub rejected: u64,
+    pub timed_out: u64,
+    pub read_blocked: u64,
+}
+
+/// Non-blocking write-only UDS server (`telltale-ingest.sock`) for sandboxed workers.
+pub struct IngestSocketServer {
+    pub listener_fd: i32,
+    pub path: str,
+    pub caps: IngestCapabilityTable,
+    pub read_deadline_ns: u64,
+    pub max_read_polls: u64,
+}
+
+priv fn close_ingest_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.close(move fd) catch { _ => () }
+}
+
+/// Binds a mode `0600` non-blocking Unix socket at `path` for write-only sandbox ingestion.
+pub fn IngestSocketServer.start(
+    path: str,
+    caps: IngestCapabilityTable,
+) -> IngestSocketServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
+    let fd = std.sys.Unix.listen_with_mode(path, 16, INGEST_SOCKET_MODE) catch {
+        e => fail .SinkFailed { reason: "ingest uds listen '${path}': ${e}" }
+    }
+    let st_res = try { std.sys.Fs.lstat(path)? }
+    match st_res {
+        .Ok(s) => {
+            let chk = try { check_ingest_uds_mode(s.kind, s.mode, path)? }
+            if chk is .Err(e) {
+                close_ingest_fd(move fd)
+                let _ = std.sys.Fs.remove(path) catch { _ => () }
+                fail e
+            }
+        }
+        .Err(e) => {
+            close_ingest_fd(move fd)
+            let _ = std.sys.Fs.remove(path) catch { _ => () }
+            fail .SinkFailed { reason: "ingest uds lstat '${path}': ${e}" }
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => {
+            close_ingest_fd(move fd)
+            let _ = std.sys.Fs.remove(path) catch { _ => () }
+            fail .SinkFailed { reason: "ingest uds nonblocking: ${e}" }
+        }
+    }
+    IngestSocketServer {
+        listener_fd: std.os.into_raw(move fd),
+        path: path.clone(),
+        caps: caps.clone(),
+        read_deadline_ns: INGEST_SOCK_READ_DEADLINE_NS,
+        max_read_polls: INGEST_SOCK_MAX_READ_POLLS,
+    }
+}
+
+/// Closes the listener fd and removes the socket path.
+pub fn IngestSocketServer.stop(mut srv: IngestSocketServer) needs { std.sys.Fs } {
+    if srv.listener_fd >= 0 {
+        close_ingest_fd(std.os.from_raw(srv.listener_fd))
+        srv.listener_fd = -1
+    }
+    if !srv.path.is_empty() {
+        let _ = std.sys.Fs.remove(srv.path) catch { _ => () }
+    }
+}
+
+priv fn process_ingest_line(
+    mut srv: IngestSocketServer,
+    mut eng: IngestEngine,
+    mut reg: MetricRegistry,
+    line: str,
+    now_ns: u64,
+    mut rep: IngestPumpReport,
+) {
+    let parsed = parse_ingest_wire_line(line)
+    let .Ok(frame) = parsed else {
+        if parsed is .Err(msg) && msg.contains("read operations") { srv.caps.read_attempts_blocked += 1u64; rep.read_blocked += 1u64 }
+        rep.rejected += 1u64; return
+    }
+    let .Some(ns) = extract_custom_namespace(frame.name) else { rep.rejected += 1u64; return }
+    let .Some(cap_entry) = srv.caps.verify(frame.cap, ns, now_ns) else { rep.rejected += 1u64; return }
+    let principal = cap_entry.to_auth_principal()
+    let sample = IngestSample { name: frame.name.clone(), labels: frame.labels.clone(), kind: frame.kind, value: frame.value, ts_ns: resolve_ingest_ts(frame.ts_ns, now_ns) }
+    let res = eng.ingest_with_auth(mut reg, sample, principal, true)
+    if res.accepted { rep.accepted += 1u64 } else { rep.rejected += 1u64 }
+}
+
+/// Services up to `INGEST_SOCK_MAX_ACCEPT_PER_PUMP` pending write-only clients without blocking.
+/// Every accepted client is forced into non-blocking mode and read under a bounded deadline
+/// before being unconditionally closed (zero response data written back).
+pub fn IngestSocketServer.pump_once(
+    mut srv: IngestSocketServer,
+    mut eng: IngestEngine,
+    mut reg: MetricRegistry,
+    now_ns: u64,
+) -> IngestPumpReport needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let rep = IngestPumpReport { accepted: 0u64, rejected: 0u64, timed_out: 0u64, read_blocked: 0u64 }
+    if srv.listener_fd < 0 { return rep }
+    let listener = std.os.from_raw(srv.listener_fd)
+    for _i in 0..INGEST_SOCK_MAX_ACCEPT_PER_PUMP {
+        let client = std.sys.Net.accept_nonblocking(listener) catch { _ => { srv.listener_fd = std.os.into_raw(move listener); return rep } }
+        let nb = try { std.sys.Net.set_nonblocking(client, true)? }
+        if nb is .Err(_) { close_ingest_fd(move client); rep.rejected += 1u64; continue }
+        let rd = read_ingest_frame_bounded(client, INGEST_SOCK_MAX_FRAME_BYTES, srv.read_deadline_ns, srv.max_read_polls)
+        close_ingest_fd(move client)
+        match rd {
+            .Complete { line } => process_ingest_line(mut srv, mut eng, mut reg, line, now_ns, mut rep),
+            .Timeout => { rep.timed_out += 1u64 },
+            .TooLarge => { rep.rejected += 1u64 },
+            .Closed => { rep.rejected += 1u64 },
+            .Error { reason: _ } => { rep.rejected += 1u64 },
+        }
+    }
+    srv.listener_fd = std.os.into_raw(move listener)
+    rep
+}
