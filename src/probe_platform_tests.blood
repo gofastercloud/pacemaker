@@ -285,17 +285,17 @@ test "load_per_core and proc capacity parsers handle macOS and Linux fixtures cl
 }
 
 test "parse_ps_uid_and_filtered preserves per-UID scope parity and rejects missing UID" {
-    let ps_raw = "  UID   PID  %CPU   RSS COMM\n    0     1   0.3 20176 /sbin/launchd\n  501   306   1.5 51200 /usr/bin/jugular\n  501   307   0.0  1024 /bin/sleep\n  502   400   0.0  2048 /usr/bin/other\n"
-    let (procs, count_501) = parse_ps_uid_and_filtered(ps_raw, ["jugular"], .Some(501u32))
+    let ps_raw = "  UID   PID  %CPU   RSS COMM\n    0     1   0.3 20176 /sbin/launchd\n  501   306   1.5 51200 /usr/bin/worker\n  501   307   0.0  1024 /bin/sleep\n  502   400   0.0  2048 /usr/bin/other\n"
+    let (procs, count_501) = parse_ps_uid_and_filtered(ps_raw, ["worker"], .Some(501u32))
     assert(procs.len() == 1u64 && procs[0].pid == 306u64 && procs[0].rss_kib == 51200u64)
     // Counts only UID 501 processes (2), NOT system-wide (4).
     assert(count_501 == .Some(2u64))
 
-    let (procs_none, count_none) = parse_ps_uid_and_filtered(ps_raw, ["jugular"], .None)
+    let (procs_none, count_none) = parse_ps_uid_and_filtered(ps_raw, ["worker"], .None)
     assert(procs_none.len() == 1u64)
     assert(count_none is .None)
 
-    let (empty_procs, empty_count) = parse_ps_uid_and_filtered("  UID   PID  %CPU   RSS COMM\n", ["jugular"], .Some(501u32))
+    let (empty_procs, empty_count) = parse_ps_uid_and_filtered("  UID   PID  %CPU   RSS COMM\n", ["worker"], .Some(501u32))
     assert(empty_procs.is_empty() && empty_count is .None)
 }
 

@@ -72,8 +72,8 @@ test "macOS sysctl, vm_stat, df -k, du -sk, and ps parsers work on real fixtures
 
     assert(parse_du_sk_mib("4096\t/Users/dave/.blood/worktree-dbs\n") == 4u64)
 
-    let ps_raw = "  PID  %CPU   RSS COMM\n 1001  12.5 51200 jugular\n 1002   0.0  1024 sleep\n"
-    let procs = parse_ps_filtered(ps_raw, ["jugular"])
+    let ps_raw = "  PID  %CPU   RSS COMM\n 1001  12.5 51200 worker\n 1002   0.0  1024 sleep\n"
+    let procs = parse_ps_filtered(ps_raw, ["worker"])
     assert(procs.len() == 1u64 && procs[0].pid == 1001u64 && procs[0].rss_kib == 51200u64)
 }
 
