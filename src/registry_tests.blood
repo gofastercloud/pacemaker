@@ -88,3 +88,30 @@ fn rec_ok(mut reg: MetricRegistry, name: str, labels: [MetricLabel], ts_ns: u64,
     reg.record(name, labels, ts_ns, value) catch { _ => return false }
     true
 }
+
+fn repeat_char(ch: str, n: u64) -> str {
+    let s = ""
+    for _i in 0..n {
+        s.push(ch)
+    }
+    s
+}
+
+test "metric name, label key, label value, and label count bounds are enforced" {
+    assert(validate_metric_name(repeat_char("a", MAX_METRIC_NAME_LEN)))
+    assert(!validate_metric_name(repeat_char("a", MAX_METRIC_NAME_LEN + 1u64)))
+    assert(validate_label_key(repeat_char("k", MAX_LABEL_KEY_LEN)))
+    assert(!validate_label_key(repeat_char("k", MAX_LABEL_KEY_LEN + 1u64)))
+
+    let reg = MetricRegistry.with_defaults()
+    assert(rec_ok(mut reg, "m", [lbl("k", repeat_char("v", MAX_LABEL_VALUE_LEN))], 1u64, 1.0))
+    assert(!rec_ok(mut reg, "m", [lbl("k", repeat_char("v", MAX_LABEL_VALUE_LEN + 1u64))], 2u64, 1.0))
+
+    let ok_labels: Vec<MetricLabel> = []
+    for i in 0..MAX_LABELS_PER_SERIES {
+        ok_labels.push(lbl("k${i}", "v"))
+    }
+    assert(rec_ok(mut reg, "m", ok_labels.view_of(), 3u64, 1.0))
+    ok_labels.push(lbl("extra", "v"))
+    assert(!rec_ok(mut reg, "m", ok_labels.view_of(), 4u64, 1.0))
+}

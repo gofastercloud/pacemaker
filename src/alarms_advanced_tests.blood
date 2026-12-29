@@ -125,3 +125,26 @@ test "full snooze table prunes expired entries" {
     assert(e.snooze("extra", 10u64, 5u64 * 1000000000u64) is .Some(_))
     assert(e.snoozes.len() == 1u64)
 }
+
+test "linear fit guards against out-of-order timestamps" {
+    let rev: Vec<SeriesPoint> = [
+        SeriesPoint { ts_ns: 10u64 * S, value: 60.0 },
+        SeriesPoint { ts_ns: 5u64 * S, value: 50.0 },
+    ]
+    assert(linear_fit(rev) is .None)
+    assert(predict_time_to_limit(rev, 100.0, true) is .None)
+
+    let dip: Vec<SeriesPoint> = [
+        SeriesPoint { ts_ns: 1u64 * S, value: 50.0 },
+        SeriesPoint { ts_ns: 10u64 * S, value: 60.0 },
+        SeriesPoint { ts_ns: 5u64 * S, value: 55.0 },
+    ]
+    assert(linear_fit(dip) is .None)
+
+    let dup: Vec<SeriesPoint> = [
+        SeriesPoint { ts_ns: 1u64 * S, value: 50.0 },
+        SeriesPoint { ts_ns: 1u64 * S, value: 50.0 },
+        SeriesPoint { ts_ns: 2u64 * S, value: 52.0 },
+    ]
+    assert(linear_fit(dup) is .Some(_))
+}

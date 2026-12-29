@@ -140,3 +140,29 @@ test "uds listener is 0700 and same-uid clients are served" {
         let _ = std.sys.Fs.remove(path) catch { _ => () }
     }
 }
+
+test "param decoding, bounds, and finite threshold checks" {
+    let ps = parse_params("name=cpu&l.tag=a%3Db%26c&l.plus=hi+there&l.eq=x=y=z&l.once=%2520")
+    assert(ps.len() == 5u64)
+    assert(ps[1].1 == "a=b&c")
+    assert(ps[2].1 == "hi there")
+    assert(ps[3].1 == "x=y=z")
+    assert(ps[4].1 == "%20")
+
+    let st = new_state()
+    st.registry.record("cpu", [MetricLabel { key: "tag", value: "a=b&c" }], 2u64, 0.8) catch { _ => assert(false) }
+    let q = handle_request(mut st, "GET", "/v1/query?name=cpu&l.tag=a%3Db%26c&n=1", "")
+    assert(q.status == 200u16 && q.body.contains("[2,0.8]"))
+    assert(handle_request(mut st, "GET", "/v1/query?name=cpu&l.tag=%ZZ", "").status == 400u16)
+    assert(handle_request(mut st, "GET", "/v1/query?name=cpu&l.tag=abc%", "").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=nan").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=inf").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/alarms/rules", "name=r&c0=cpu,gt,nan").status == 400u16)
+    assert(handle_request(mut st, "POST", "/v1/subscriptions", "name=cpu&l.bad%20key=1").status == 400u16)
+
+    let many = "name=cpu"
+    for i in 0..API_MAX_PARAMS {
+        many.push("&k${i}=${i}")
+    }
+    assert(handle_request(mut st, "GET", "/v1/query?${many}", "").status == 400u16)
+}
