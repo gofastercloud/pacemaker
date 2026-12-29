@@ -1,0 +1,10 @@
+[package]
+name = "telltale-client"
+version = "0.2.0"
+edition = "2021"
+description = "Zero-dependency Rust client for the Telltale Local & Prometheus API."
+license = "MIT"
+homepage = "https://telltale.bordersquirrel.io"
+readme = "../README.md"
+
+[dependencies]

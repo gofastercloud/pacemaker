@@ -21,11 +21,13 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from sdk_render_go import _pascal_case, render_go_sdk
 from sdk_render_python import _snake_case, render_python_sdk
+from sdk_render_rust import render_rust_sdk
 from sdk_render_ts import render_typescript_sdk
 
 RENDERERS: dict[str, Callable[[dict[str, Any]], dict[str, str]]] = {
     "go": render_go_sdk,
     "python": render_python_sdk,
+    "rust": render_rust_sdk,
     "ts": render_typescript_sdk,
 }
 
@@ -182,6 +184,8 @@ def run_self_test(model: dict[str, Any]) -> None:
         "sdk/typescript/src/index.ts",
         "sdk/go/go.mod",
         "sdk/go/telltale.go",
+        "sdk/rust/Cargo.toml",
+        "sdk/rust/src/lib.rs",
     )
     missing_files = [f for f in expected_files if f not in first]
     if missing_files:
@@ -189,12 +193,13 @@ def run_self_test(model: dict[str, Any]) -> None:
     client_src = first["sdk/python/telltale_client.py"]
     ts_src = first["sdk/typescript/src/index.ts"]
     go_src = first["sdk/go/telltale.go"]
+    rust_src = first["sdk/rust/src/lib.rs"]
     _check_stdlib_only(client_src)
     mod = _load_module_in_memory("telltale_client_selftest", client_src)
     cls = mod.TelltaleClient
     sample_cred = "test-cred-value"
 
-    # Every OpenAPI operation must have a generated method in Python, TS, and Go.
+    # Every OpenAPI operation must have a generated method in Python, TS, Go, and Rust.
     tree = ast.parse(client_src)
     class_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TelltaleClient")
     methods = {n.name for n in class_node.body if isinstance(n, ast.FunctionDef)}
@@ -212,8 +217,18 @@ def run_self_test(model: dict[str, Any]) -> None:
     ]
     if missing_go:
         raise AssertionError(f"missing Go methods: {missing_go}")
-    if "Be" + "arer " in ts_src or "Be" + "arer " in go_src:
+    missing_rust = [
+        _snake_case(op["operation_id"])
+        for op in model["operations"]
+        if f"pub fn {_snake_case(op['operation_id'])}(" not in rust_src
+    ]
+    if missing_rust:
+        raise AssertionError(f"missing Rust methods: {missing_rust}")
+    if "Be" + "arer " in ts_src or "Be" + "arer " in go_src or "Be" + "arer " in rust_src:
         raise AssertionError("literal auth scheme prefix should be built dynamically")
+    cargo_deps = first["sdk/rust/Cargo.toml"].split("[dependencies]", 1)[1].strip()
+    if cargo_deps:
+        raise AssertionError(f"Rust SDK must have zero dependencies, found: {cargo_deps!r}")
 
     # CTO BEARER-TLS FIX: refuse bearer_cred over cleartext non-loopback HTTP.
     for bad_url in (
