@@ -1,0 +1,285 @@
+/// Deterministic tests for GET /v1/capsule, `telltale capsule`, 5-verb MCP consolidation,
+/// and domain-neutral PressureTracker / SSE pressure state wiring (no sleeps, no pub items).
+namespace pacemaker
+
+const T_NS_S: u64 = 1000000000u64
+
+fn cap_state() -> ApiState {
+    ApiState.new_at(MetricRegistry.with_defaults(), 100u64 * T_NS_S)
+}
+
+fn cap_http_get(target: str, port: u16) -> str {
+    "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n"
+}
+
+fn read_all_once(fd: std.os.Fd, cap: u64) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let n = std.sys.Fs.read_some(fd, mut buf) catch { _ => 0u64 }
+    if n == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn assert_domain_neutral(payload: str) {
+    let lower = payload.lower()
+    assert(!lower.contains("jugular"))
+    assert(!lower.contains("orchestrator"))
+    assert(!lower.contains("worktree"))
+    assert(!lower.contains("gemini"))
+    assert(!lower.contains("claude"))
+}
+
+fn mcp_catalog_bytes(tools: Vec<mcp.Tool>) -> u64 {
+    let total = 0u64
+    for i in 0..tools.len() {
+        total += tools[i].name.len()
+        if tools[i].description is .Some(d) {
+            total += d.len()
+        }
+        total += mcp.Schema.as_str(tools[i].input_schema).len()
+    }
+    total
+}
+
+test "capsule digest is under 150 tokens across idle and worst-case states" {
+    let st = cap_state()
+    let empty_r = handle_request(mut st, "GET", "/v1/capsule", "")
+    assert(empty_r.status == 200u16)
+    assert(empty_r.body.contains("\"state\":\"NOMINAL\""))
+    assert(empty_r.body.contains("\"runway_s\":null"))
+    assert(empty_r.body.contains("\"bottleneck\":\"none\""))
+    assert(empty_r.body.contains("\"reason\":\"ok\""))
+    assert(empty_r.body.len() <= CAPSULE_MAX_BYTES)
+    assert(estimate_capsule_tokens(empty_r.body) < 150u64)
+    assert_domain_neutral(empty_r.body)
+
+    // Populate vitals + 4 firing alarms with very long metric names + anomalies.
+    let ts = 110u64 * T_NS_S
+    st.record_clock(ts)
+    st.registry.record("host_cpu_busy_pct", [], ts, 84.567) catch { _ => assert(false) }
+    st.registry.record("host_mem_free_pct", [], ts, 12.34) catch { _ => assert(false) }
+    st.registry.record("host_swap_used_pct", [], ts, 31.25) catch { _ => assert(false) }
+    st.registry.record("host_load_1m", [], ts, 3.75) catch { _ => assert(false) }
+    for i in 0..4u64 {
+        st.alarms.push(Alarm {
+            id: i + 1u64,
+            name: "very_long_custom_service_metric_name_exceeding_cap_${i}",
+            labels: [],
+            gt: true,
+            threshold: 1.0,
+            firing: true,
+        })
+    }
+    push_anomaly(mut st, "{\"type\":\"ingest_anomaly\",\"name\":\"a\"}")
+
+    let full_r = handle_request(mut st, "GET", "/v1/capsule", "")
+    assert(full_r.status == 200u16)
+    assert(full_r.body.contains("\"state\":\"ELEVATED\""))
+    assert(full_r.body.contains("\"cpu\":84.6"))
+    assert(full_r.body.contains("\"mem_free\":12.3"))
+    assert(full_r.body.contains("\"alarms\":4"))
+    assert(full_r.body.contains("\"anoms\":1"))
+    assert(full_r.body.len() <= CAPSULE_MAX_BYTES)
+    assert(estimate_capsule_tokens(full_r.body) < 150u64)
+    assert_domain_neutral(full_r.body)
+}
+
+test "capsule enforces auth scopes and filters cross-namespace top names" {
+    let st = cap_state()
+    st.alarms.push(Alarm { id: 1u64, name: "beta_secret_queue", labels: [], gt: true, threshold: 1.0, firing: true })
+    st.alarms.push(Alarm { id: 2u64, name: "alpha_latency", labels: [], gt: true, threshold: 1.0, firing: true })
+
+    let anon = AuthPrincipal.anonymous()
+    assert(handle_request_authed(mut st, "GET", "/v1/capsule", "", anon).status == 401u16)
+
+    let write_only = AuthPrincipal {
+        authenticated: true,
+        is_owner_uds: false,
+        all_access: false,
+        can_read: false,
+        can_write: true,
+        namespaces: ["alpha"],
+    }
+    assert(handle_request_authed(mut st, "GET", "/v1/capsule", "", write_only).status == 403u16)
+
+    let alpha_reader = AuthPrincipal {
+        authenticated: true,
+        is_owner_uds: false,
+        all_access: false,
+        can_read: true,
+        can_write: false,
+        namespaces: ["alpha"],
+    }
+    let ok = handle_request_authed(mut st, "GET", "/v1/capsule", "", alpha_reader)
+    assert(ok.status == 200u16)
+    assert(ok.body.contains("alpha_latency"))
+    assert(!ok.body.contains("beta_secret_queue"))
+}
+
+test "telltale capsule CLI verb maps to telltale_capsule and returns digest" {
+    assert(is_cli_verb("capsule"))
+    let call = verb_call("capsule", parse_verb_args(["capsule"])?)?
+    assert(call.tool == "telltale_capsule" && call.args == "{}")
+    let st = cap_state()
+    let out = run_local(mut st, call.tool, call.args)
+    assert(out.ok && out.body.contains("\"state\":\"NOMINAL\""))
+    assert(estimate_capsule_tokens(out.body) < 150u64)
+}
+
+test "consolidated 5-verb MCP catalog shrinks schema bytes and handles all ops" {
+    let compact = pacemaker_compact_tools()?
+    let legacy = pacemaker_tools()?
+    assert(compact.len() == 5u64)
+    let names: Vec<str> = []
+    for i in 0..compact.len() {
+        assert(!names.contains(compact[i].name))
+        names.push(compact[i].name.clone())
+    }
+    for want in ["telltale_capsule", "telltale_metrics", "telltale_ingest", "telltale_alarm", "telltale_learn"] {
+        assert(names.contains(want))
+    }
+    assert(mcp_catalog_bytes(compact) < mcp_catalog_bytes(legacy))
+    assert(mcp_catalog_bytes(compact) * 10u64 < mcp_catalog_bytes(legacy) * 8u64)
+
+    let st = cap_state()
+    let cap = run_local(mut st, "telltale_capsule", "{}")
+    assert(cap.ok && cap.body.contains("\"state\":\"NOMINAL\""))
+
+    let ing = run_local(mut st, "telltale_ingest", "{\"name\":\"qdepth\",\"value\":4.5,\"ts_ns\":10}")
+    assert(ing.ok && ing.body.contains("\"accepted\":true"))
+    assert(run_local(mut st, "telltale_metrics", "{}").ok)
+    assert(run_local(mut st, "telltale_metrics", "{\"action\":\"list\"}").body.contains("qdepth"))
+    assert(run_local(mut st, "telltale_metrics", "{\"action\":\"query\",\"name\":\"qdepth\"}").body.contains("[10,4.5]"))
+    assert(run_local(mut st, "telltale_metrics", "{\"action\":\"anomalies\"}").body == "{\"anomalies\":[]}")
+    assert(!run_local(mut st, "telltale_metrics", "{\"action\":\"bogus\"}").ok)
+
+    let created = run_local(mut st, "telltale_alarm", "{\"action\":\"create\",\"kind\":\"threshold\",\"name\":\"qdepth\",\"op\":\"gt\",\"threshold\":9}")
+    assert(created.ok)
+    assert(run_local(mut st, "telltale_alarm", "{}").body.contains("\"alarms\":[{"))
+    assert(run_local(mut st, "telltale_alarm", "{\"action\":\"delete\",\"id\":1}").ok)
+    assert(!run_local(mut st, "telltale_alarm", "{\"action\":\"nope\"}").ok)
+
+    assert(run_local(mut st, "telltale_learn", "{}").body.contains("\"learning_enabled\":false"))
+    let lr = run_local(mut st, "telltale_learn", "{\"action\":\"start\",\"duration\":\"1h\"}")
+    assert(lr.ok && st.learn_req_secs == 3600u64)
+    assert(!run_local(mut st, "telltale_learn", "{\"action\":\"nope\"}").ok)
+}
+
+test "pressure tracker transitions NOMINAL -> ELEVATED -> SATURATED -> HALT_DEADMAN -> NOMINAL" {
+    let reg = MetricRegistry.with_defaults()
+    let tr = PressureTracker.with_defaults()
+
+    // Empty registry emits nothing.
+    assert(tr.evaluate(reg, 0u64, 10u64 * T_NS_S) is .None)
+
+    // Healthy host sample stays NOMINAL.
+    let t1 = 100u64 * T_NS_S
+    reg.record("host_cpu_busy_pct", [], t1, 20.0) catch { _ => assert(false) }
+    reg.record("host_mem_free_pct", [], t1, 60.0) catch { _ => assert(false) }
+    assert(tr.evaluate(reg, 0u64, t1) is .None)
+
+    // High CPU escalates to ELEVATED and repeats do not re-emit.
+    let reg2 = MetricRegistry.with_defaults()
+    let tr2 = PressureTracker.with_defaults()
+    let t2 = 110u64 * T_NS_S
+    reg2.record("host_cpu_busy_pct", [], t2, 82.0) catch { _ => assert(false) }
+    let e1 = tr2.evaluate(reg2, 0u64, t2)
+    assert(e1 is .Some(s) && s.state == .Elevated && s.bottleneck == "cpu" && s.reason_code == "cpu_high")
+    assert(tr2.evaluate(reg2, 0u64, t2 + T_NS_S) is .None)
+
+    // Critical CPU escalates to SATURATED.
+    let t3 = 120u64 * T_NS_S
+    reg2.record("host_cpu_busy_pct", [], t3, 96.0) catch { _ => assert(false) }
+    let e2 = tr2.evaluate(reg2, 0u64, t3)
+    assert(e2 is .Some(s) && s.state == .Saturated && s.bottleneck == "cpu" && s.reason_code == "cpu_saturated")
+
+    // Stale sample past deadman timeout triggers HALT_DEADMAN.
+    let t_dead = t3 + 65u64 * T_NS_S
+    let e3 = tr2.evaluate(reg2, 0u64, t_dead)
+    assert(e3 is .Some(s) && s.state == .HaltDeadman && s.bottleneck == "telemetry" && s.reason_code == "deadman_timeout" && s.runway_s == .Some(0u64))
+
+    // Fresh healthy sample recovers to NOMINAL.
+    let t_rec = t_dead + T_NS_S
+    reg2.record("host_cpu_busy_pct", [], t_rec, 15.0) catch { _ => assert(false) }
+    let e4 = tr2.evaluate(reg2, 0u64, t_rec)
+    assert(e4 is .Some(s) && s.state == .Nominal && s.bottleneck == "none" && s.reason_code == "ok")
+    assert(tr2.transitions == 4u64)
+    assert(tr2.snapshot().state == .Nominal)
+}
+
+test "pressure runway calculation and domain-neutral SSE formatting and scoping" {
+    let reg = MetricRegistry.with_defaults()
+    let tr = PressureTracker.with_defaults()
+    // Memory dropping 1% every 10s: at 30% free, runway to 0% is ~300s (critical).
+    reg.record("host_mem_free_pct", [], 10u64 * T_NS_S, 32.0) catch { _ => assert(false) }
+    reg.record("host_mem_free_pct", [], 20u64 * T_NS_S, 31.0) catch { _ => assert(false) }
+    reg.record("host_mem_free_pct", [], 30u64 * T_NS_S, 30.0) catch { _ => assert(false) }
+    let ev = tr.evaluate(reg, 0u64, 30u64 * T_NS_S)
+    assert(ev is .Some(_))
+    if ev is .Some(snap) {
+        assert(snap.state == .Saturated)
+        assert(snap.bottleneck == "memory")
+        assert(snap.reason_code == "runway_critical")
+        assert(snap.runway_s is .Some(rs) && rs >= 295u64 && rs <= 305u64)
+        let json = format_pressure_sse(snap)
+        assert(json.contains("\"type\":\"pressure\""))
+        assert(json.contains("\"name\":\"host_pressure\""))
+        assert(json.contains("\"state\":\"SATURATED\""))
+        assert(json.contains("\"runway_s\":"))
+        assert(json.contains("\"bottleneck\":\"memory\""))
+        assert(json.contains("\"reason_code\":\"runway_critical\""))
+        assert_domain_neutral(json)
+        let owner = AuthPrincipal.owner_all_access()
+        let alpha = AuthPrincipal { authenticated: true, is_owner_uds: false, all_access: false, can_read: true, can_write: false, namespaces: ["alpha"] }
+        assert(event_visible_to(json, owner, .None))
+        assert(event_visible_to(json, alpha, .Some("host")))
+        assert(!event_visible_to(json, alpha, .Some("alpha")))
+    }
+}
+
+test "GET /v1/capsule over HTTP and pressure SSE emission over /v1/events work end to end" {
+    provide { std.sys.Host } {
+        let st = cap_state()
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let ts = std.sys.Clock.now()
+        st.record_clock(ts)
+        st.registry.record("host_cpu_busy_pct", [], ts, 10.0) catch { _ => assert(false) }
+
+        // 1. GET /v1/capsule over loopback HTTP returns 200 OK with compact JSON.
+        let (c1, s1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c1, std.bytes.of_str(cap_http_get("/v1/capsule", 9408u16)).view_of()) catch { _ => assert(false) }
+        serve_http_conn(mut st, mut srv, s1, .Some(9408u16))
+        let r1 = read_all_once(c1, 2048u64)
+        assert(r1.starts_with("HTTP/1.1 200 OK") && r1.contains("\"state\":\"NOMINAL\""))
+        let _ = std.sys.Fs.close(move c1) catch { _ => () }
+
+        // 2. Connect SSE client to /v1/events; push CPU spike; pump emits pressure frame.
+        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c2, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s2)
+        let _hdr = read_all_once(c2, 1024u64)
+        assert(srv.sse.len() == 1u64)
+
+        let ts2 = std.sys.Clock.now()
+        st.record_clock(ts2)
+        st.registry.record("host_cpu_busy_pct", [], ts2, 95.0) catch { _ => assert(false) }
+        srv.pump(mut st, current_uid())
+        let ev_txt = read_all_once(c2, 2048u64)
+        assert(ev_txt.contains("data: {\"type\":\"pressure\""))
+        assert(ev_txt.contains("\"state\":\"SATURATED\""))
+        assert(ev_txt.contains("\"bottleneck\":\"cpu\""))
+        assert(ev_txt.contains("\"reason_code\":\"cpu_saturated\""))
+        assert_domain_neutral(ev_txt)
+
+        // 3. Newly connecting SSE client immediately receives the non-nominal pressure frame.
+        let (c3, s3) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c3, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s3)
+        let init_txt = read_all_once(c3, 2048u64)
+        assert(init_txt.contains("data: {\"type\":\"pressure\"") && init_txt.contains("\"state\":\"SATURATED\""))
+
+        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+        let _ = std.sys.Fs.close(move c3) catch { _ => () }
+    }
+}

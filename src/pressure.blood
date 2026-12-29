@@ -1,0 +1,356 @@
+/// Domain-neutral resource pressure state machine and SSE event formatter.
+/// Tracks host and platform telemetry into four operational states with predictive runway,
+/// active bottleneck name, and stable reason code. Zero orchestrator or workload coupling.
+namespace pacemaker
+
+/// Nanoseconds per second used for runway and deadman calculations.
+const PRESSURE_NS_PER_S: u64 = 1000000000u64
+
+/// Maximum runway reported (seconds) to keep SSE and capsule payloads compact.
+const PRESSURE_MAX_RUNWAY_S: u64 = 86400u64
+
+/// Four strictly domain-neutral operational pressure states.
+@derive(Eq, Show)
+pub enum PressureState {
+    Nominal,
+    Elevated,
+    Saturated,
+    HaltDeadman,
+}
+
+/// Wire name for a `PressureState`.
+pub fn PressureState.as_str(s: PressureState) -> str {
+    match s {
+        .Nominal => "NOMINAL",
+        .Elevated => "ELEVATED",
+        .Saturated => "SATURATED",
+        .HaltDeadman => "HALT_DEADMAN",
+    }
+}
+
+/// Monotonic severity rank (0 = NOMINAL .. 3 = HALT_DEADMAN).
+pub fn PressureState.rank(s: PressureState) -> u8 {
+    match s {
+        .Nominal => 0u8,
+        .Elevated => 1u8,
+        .Saturated => 2u8,
+        .HaltDeadman => 3u8,
+    }
+}
+
+/// Thresholds controlling transitions between `NOMINAL`, `ELEVATED`, `SATURATED`, and `HALT_DEADMAN`.
+@derive(Eq, Show)
+pub struct PressureThresholds {
+    pub cpu_elevated_pct: f64,
+    pub cpu_saturated_pct: f64,
+    pub mem_free_elevated_pct: f64,
+    pub mem_free_saturated_pct: f64,
+    pub swap_elevated_pct: f64,
+    pub swap_saturated_pct: f64,
+    pub proc_elevated_pct: f64,
+    pub proc_saturated_pct: f64,
+    pub load_per_core_elevated: f64,
+    pub load_per_core_saturated: f64,
+    pub runway_elevated_s: u64,
+    pub runway_saturated_s: u64,
+    pub deadman_timeout_s: u64,
+}
+
+/// Sensible domain-neutral host pressure defaults.
+pub fn PressureThresholds.defaults() -> PressureThresholds {
+    PressureThresholds {
+        cpu_elevated_pct: 75.0,
+        cpu_saturated_pct: 92.0,
+        mem_free_elevated_pct: 15.0,
+        mem_free_saturated_pct: 5.0,
+        swap_elevated_pct: 25.0,
+        swap_saturated_pct: 60.0,
+        proc_elevated_pct: 75.0,
+        proc_saturated_pct: 90.0,
+        load_per_core_elevated: 1.2,
+        load_per_core_saturated: 2.5,
+        runway_elevated_s: 1800u64,
+        runway_saturated_s: 300u64,
+        deadman_timeout_s: 60u64,
+    }
+}
+
+/// Point-in-time pressure assessment emitted over SSE and summarised in `GET /v1/capsule`.
+@derive(Eq, Show)
+pub struct PressureSnapshot {
+    pub state: PressureState,
+    pub runway_s: Option<u64>,
+    pub bottleneck: str,
+    pub reason_code: str,
+    pub ts_ns: u64,
+}
+
+/// Returns a clean `NOMINAL` snapshot anchored at `ts_ns`.
+pub fn PressureSnapshot.nominal(ts_ns: u64) -> PressureSnapshot {
+    PressureSnapshot {
+        state: .Nominal,
+        runway_s: .None,
+        bottleneck: "none",
+        reason_code: "ok",
+        ts_ns: ts_ns,
+    }
+}
+
+/// Stateful transition tracker that emits SSE pressure events only on meaningful changes.
+pub struct PressureTracker {
+    pub cfg: PressureThresholds,
+    pub last_state: PressureState,
+    pub last_bottleneck: str,
+    pub last_reason: str,
+    pub last_sample_ns: u64,
+    pub has_sample: bool,
+    pub transitions: u64,
+    pub last_snapshot: PressureSnapshot,
+}
+
+/// Creates a tracker configured with `cfg` starting at `NOMINAL`.
+pub fn PressureTracker.new(cfg: PressureThresholds) -> PressureTracker {
+    let init = PressureSnapshot.nominal(0u64)
+    PressureTracker {
+        cfg: cfg.clone(),
+        last_state: .Nominal,
+        last_bottleneck: "none",
+        last_reason: "ok",
+        last_sample_ns: 0u64,
+        has_sample: false,
+        transitions: 0u64,
+        last_snapshot: init,
+    }
+}
+
+/// Creates a tracker with default thresholds.
+pub fn PressureTracker.with_defaults() -> PressureTracker {
+    PressureTracker.new(PressureThresholds.defaults())
+}
+
+/// Returns the most recently computed snapshot without mutating state.
+pub fn PressureTracker.snapshot(t: PressureTracker) -> PressureSnapshot {
+    t.last_snapshot.clone()
+}
+
+fn clamp_runway_u64(raw: f64) -> Option<u64> {
+    if !is_finite_f64(raw) || raw < 0.0 {
+        return .None
+    }
+    if raw >= PRESSURE_MAX_RUNWAY_S.to_f64() {
+        return .None
+    }
+    .Some((raw + 0.5).to_u64())
+}
+
+fn min_runway(cur: Option<u64>, next: Option<u64>) -> Option<u64> {
+    match (cur, next) {
+        (.Some(a), .Some(b)) => .Some(if b < a { b } else { a }),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+}
+
+fn consider_state(
+    mut snap: PressureSnapshot,
+    cand: PressureState,
+    bottleneck: str,
+    reason_code: str,
+) {
+    if cand.rank() > snap.state.rank() {
+        snap.state = cand.clone()
+        snap.bottleneck = bottleneck.clone()
+        snap.reason_code = reason_code.clone()
+    }
+}
+
+fn latest_sample_ts(reg: MetricRegistry, names: Vec<str>) -> u64 {
+    let best = 0u64
+    for i in 0..names.len() {
+        let pts = reg.recent(names[i], [], 1u64)
+        if pts.len() > 0u64 && pts[0].ts_ns > best {
+            best = pts[0].ts_ns
+        }
+    }
+    best
+}
+
+fn latest_val_of(reg: MetricRegistry, name: str) -> Option<f64> {
+    let pts = reg.recent(name, [], 1u64)
+    if pts.len() == 0u64 {
+        return .None
+    }
+    .Some(pts[0].value)
+}
+
+fn series_runway(reg: MetricRegistry, name: str, limit: f64, rising: bool) -> Option<u64> {
+    let pts = reg.recent(name, [], RUNWAY_FIT_POINTS)
+    if pts.len() < 2u64 {
+        return .None
+    }
+    match predict_time_to_limit(pts, limit, rising) {
+        .Some(eta) => clamp_runway_u64(eta),
+        .None => .None,
+    }
+}
+
+fn eval_high_gauge(
+    mut snap: PressureSnapshot,
+    reg: MetricRegistry,
+    name: str,
+    bn: str,
+    rc_hi: str,
+    rc_sat: str,
+    hi: f64,
+    sat: f64,
+    with_runway: bool,
+) -> Option<u64> {
+    if latest_val_of(reg, name) is .Some(v) {
+        if v >= sat {
+            consider_state(mut snap, .Saturated, bn, rc_sat)
+        } else if v >= hi {
+            consider_state(mut snap, .Elevated, bn, rc_hi)
+        }
+    }
+    if with_runway {
+        return series_runway(reg, name, 100.0, true)
+    }
+    .None
+}
+
+fn eval_memory_pressure(
+    mut snap: PressureSnapshot,
+    reg: MetricRegistry,
+    cfg: PressureThresholds,
+) -> Option<u64> {
+    let mem_name = if latest_val_of(reg, "host_mem_free_pct") is .Some(_) {
+        "host_mem_free_pct"
+    } else {
+        "telltale_memory_free_pct"
+    }
+    if latest_val_of(reg, mem_name) is .Some(free_pct) {
+        if free_pct <= cfg.mem_free_saturated_pct {
+            consider_state(mut snap, .Saturated, "memory", "mem_exhausted")
+        } else if free_pct <= cfg.mem_free_elevated_pct {
+            consider_state(mut snap, .Elevated, "memory", "mem_low")
+        }
+    }
+    series_runway(reg, mem_name, 0.0, false)
+}
+
+fn tracked_pressure_metrics() -> Vec<str> {
+    [
+        "host_cpu_busy_pct",
+        "host_mem_free_pct",
+        "host_swap_used_pct",
+        "host_load_per_core",
+        "host_proc_pressure_pct",
+        "telltale_memory_free_pct",
+        "telltale_thermal_warning_level",
+    ]
+}
+
+fn assess_pressure(
+    reg: MetricRegistry,
+    cfg: PressureThresholds,
+    alarms_firing: u64,
+    last_sample_ns: u64,
+    has_sample: bool,
+    now_ns: u64,
+) -> (PressureSnapshot, u64, bool) {
+    let newest = latest_sample_ts(reg, tracked_pressure_metrics())
+    let eff_has = has_sample || newest > 0u64
+    let eff_sample = if newest > last_sample_ns { newest } else { last_sample_ns }
+    let eff_ts = if now_ns > eff_sample { now_ns } else { eff_sample }
+    if eff_has && cfg.deadman_timeout_s > 0u64 && eff_ts > eff_sample {
+        let gap_ns = eff_ts - eff_sample
+        if gap_ns >= cfg.deadman_timeout_s * PRESSURE_NS_PER_S {
+            let dead = PressureSnapshot {
+                state: .HaltDeadman,
+                runway_s: .Some(0u64),
+                bottleneck: "telemetry",
+                reason_code: "deadman_timeout",
+                ts_ns: eff_ts,
+            }
+            return (dead, eff_sample, eff_has)
+        }
+    }
+    let snap = PressureSnapshot.nominal(eff_ts)
+    let runway = eval_memory_pressure(mut snap, reg, cfg)
+    let mem_r = runway
+    let cpu_r = eval_high_gauge(mut snap, reg, "host_cpu_busy_pct", "cpu", "cpu_high", "cpu_saturated", cfg.cpu_elevated_pct, cfg.cpu_saturated_pct, true)
+    let swap_r = eval_high_gauge(mut snap, reg, "host_swap_used_pct", "swap", "swap_high", "swap_saturated", cfg.swap_elevated_pct, cfg.swap_saturated_pct, true)
+    let proc_r = eval_high_gauge(mut snap, reg, "host_proc_pressure_pct", "procs", "proc_high", "proc_saturated", cfg.proc_elevated_pct, cfg.proc_saturated_pct, true)
+    let _ = eval_high_gauge(mut snap, reg, "host_load_per_core", "load", "load_high", "load_saturated", cfg.load_per_core_elevated, cfg.load_per_core_saturated, false)
+    if latest_val_of(reg, "telltale_thermal_warning_level") is .Some(th) {
+        if th >= 2.0 {
+            consider_state(mut snap, .Saturated, "thermal", "thermal_critical")
+        } else if th >= 1.0 {
+            consider_state(mut snap, .Elevated, "thermal", "thermal_high")
+        }
+    }
+    runway = min_runway(runway, cpu_r)
+    runway = min_runway(runway, swap_r)
+    runway = min_runway(runway, proc_r)
+    snap.runway_s = runway
+    if runway is .Some(rs) {
+        let bn = if mem_r is .Some(m) && m == rs { "memory" }
+            else if cpu_r is .Some(c) && c == rs { "cpu" }
+            else if swap_r is .Some(sw) && sw == rs { "swap" }
+            else { "procs" }
+        if rs <= cfg.runway_saturated_s {
+            consider_state(mut snap, .Saturated, bn, "runway_critical")
+        } else if rs <= cfg.runway_elevated_s {
+            consider_state(mut snap, .Elevated, bn, "runway_low")
+        }
+    }
+    if alarms_firing > 0u64 && eff_has {
+        consider_state(mut snap, .Elevated, "alarm", "alarm_firing")
+    }
+    (snap, eff_sample, eff_has)
+}
+
+/// Pure inspection of live pressure state without updating transition history.
+pub fn PressureTracker.inspect(
+    t: PressureTracker,
+    reg: MetricRegistry,
+    alarms_firing: u64,
+    now_ns: u64,
+) -> PressureSnapshot {
+    let (snap, _s, _h) = assess_pressure(reg, t.cfg, alarms_firing, t.last_sample_ns, t.has_sample, now_ns)
+    snap
+}
+
+/// Advances tracker state against `reg`; returns `.Some(snapshot)` only on a state, bottleneck, or reason transition.
+pub fn PressureTracker.evaluate(
+    mut t: PressureTracker,
+    reg: MetricRegistry,
+    alarms_firing: u64,
+    now_ns: u64,
+) -> Option<PressureSnapshot> {
+    let (snap, eff_sample, eff_has) = assess_pressure(reg, t.cfg, alarms_firing, t.last_sample_ns, t.has_sample, now_ns)
+    t.last_sample_ns = eff_sample
+    t.has_sample = eff_has
+    t.last_snapshot = snap.clone()
+    let changed = snap.state != t.last_state
+        || snap.bottleneck != t.last_bottleneck
+        || snap.reason_code != t.last_reason
+    if !changed {
+        return .None
+    }
+    t.last_state = snap.state.clone()
+    t.last_bottleneck = snap.bottleneck.clone()
+    t.last_reason = snap.reason_code.clone()
+    t.transitions += 1u64
+    .Some(snap)
+}
+
+/// Formats one domain-neutral pressure event JSON line (scoped to built-in `host` namespace via `name`).
+pub fn format_pressure_sse(snap: PressureSnapshot) -> str {
+    let runway = match snap.runway_s {
+        .Some(rs) => "${rs}",
+        .None => "null",
+    }
+    "{\"type\":\"pressure\",\"name\":\"host_pressure\",\"state\":\"${snap.state.as_str()}\",\"runway_s\":${runway},\"bottleneck\":${std.json.encode(snap.bottleneck)},\"reason_code\":${std.json.encode(snap.reason_code)},\"ts\":${snap.ts_ns}}"
+}

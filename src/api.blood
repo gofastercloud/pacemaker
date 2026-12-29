@@ -43,6 +43,7 @@ pub struct ApiState {
     pub subs: Vec<Subscription>,
     pub alarms: Vec<Alarm>,
     pub adv: AdvEngine,
+    pub pressure: PressureTracker,
     pub next_id: u64,
     pub anomalies: Vec<str>,
     pub learn: LearningStatus,
@@ -60,7 +61,7 @@ pub struct ApiResponse {
 
 pub fn ApiState.new(move registry: MetricRegistry) -> ApiState {
     let learn = LearningStatus { learning_enabled: false, learning_ready: true, samples: 0u64, remaining_s: 0u64 }
-    ApiState { registry: registry, ingest: IngestEngine.with_defaults(), subs: [], alarms: [], adv: AdvEngine.new(), next_id: 1u64, anomalies: [], learn: learn, learn_req_secs: 0u64, started_ns: 0u64, now_ns: 0u64 }
+    ApiState { registry: registry, ingest: IngestEngine.with_defaults(), subs: [], alarms: [], adv: AdvEngine.new(), pressure: PressureTracker.with_defaults(), next_id: 1u64, anomalies: [], learn: learn, learn_req_secs: 0u64, started_ns: 0u64, now_ns: 0u64 }
 }
 
 /// Creates an `ApiState` anchored at a caller-supplied start instant (`started_ns`).
@@ -252,6 +253,18 @@ fn status_json(st: ApiState) -> str {
     "{\"metrics\":${metrics},\"subscriptions\":${st.subs.len()},\"alarms\":${st.alarms.len()},\"rules\":${st.adv.rules.len()},\"anomalies\":${st.anomalies.len()},\"learning\":${std.json.encode(st.learn)}}"
 }
 
+/// Counts currently firing threshold alarms and composite/runway rules.
+pub fn count_firing_alarms(st: ApiState) -> u64 {
+    let alarms_firing = 0u64
+    for i in 0..st.alarms.len() {
+        if st.alarms[i].firing { alarms_firing += 1u64 }
+    }
+    for i in 0..st.adv.rules.len() {
+        if st.adv.rules[i].firing { alarms_firing += 1u64 }
+    }
+    alarms_firing
+}
+
 /// Liveness and telemetry summary (`GET /healthz`) for both UDS and loopback HTTP.
 fn healthz_json(st: ApiState) -> str {
     let series = st.registry.series_count()
@@ -264,13 +277,7 @@ fn healthz_json(st: ApiState) -> str {
     } else {
         0u64
     }
-    let alarms_firing = 0u64
-    for i in 0..st.alarms.len() {
-        if st.alarms[i].firing { alarms_firing += 1u64 }
-    }
-    for i in 0..st.adv.rules.len() {
-        if st.adv.rules[i].firing { alarms_firing += 1u64 }
-    }
+    let alarms_firing = count_firing_alarms(st)
     "{\"status\":\"ok\",\"uptime_s\":${uptime_s},\"series\":${series},\"samples\":${samples},\"alarms_firing\":${alarms_firing},\"learning\":${std.json.encode(st.learn)}}"
 }
 
@@ -373,5 +380,8 @@ pub fn collect_events(mut st: ApiState) -> Vec<str> {
     for i in 0..adv_evs.len() { out.push(adv_evs[i].clone()) }
     let ingest_evs = st.ingest.drain_events()
     for i in 0..ingest_evs.len() { out.push(ingest_evs[i].clone()) }
+    if st.pressure.evaluate(st.registry, count_firing_alarms(st), st.now_ns) is .Some(snap) {
+        out.push(format_pressure_sse(snap))
+    }
     out
 }

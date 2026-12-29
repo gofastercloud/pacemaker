@@ -129,7 +129,8 @@ fn resolve_conn_principal(
         if is_public_http_path(method, path) {
             return (.Some(AuthPrincipal.loopback_default_read()), 200u16, "")
         }
-        return st.ingest.auth.authenticate_http(head_bytes, method == "GET" && path == "/metrics")
+        let is_read = method == "GET" && (path == "/metrics" || path == "/v1/capsule")
+        return st.ingest.auth.authenticate_http(head_bytes, is_read)
     }
     if peer_uid is .Some(uid) {
         return st.ingest.auth.authenticate_uds(uid)
@@ -155,7 +156,15 @@ fn serve_sse_conn(
         send_resp_and_close(move fd, auth_err_resp(429u16, "sse limit"))
         return
     }
-    let wr = send_all_fd(fd, sse_header(), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+    let initial = sse_header()
+    let snap = st.pressure.inspect(st.registry, count_firing_alarms(st), st.now_ns)
+    if snap.state != .Nominal {
+        let ev = format_pressure_sse(snap)
+        if event_visible_to(ev, p, ns_f) {
+            initial.push(sse_frame(ev))
+        }
+    }
+    let wr = send_all_fd(fd, initial, METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
     if wr is .Complete { written: _ } {
         let raw_fd = std.os.into_raw(move fd)
         srv.sse.push(raw_fd)

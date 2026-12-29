@@ -1,10 +1,10 @@
-/// telltale CLI verbs: `status | query | ingest | alarms | snooze | learn | mcp`.
+/// telltale CLI verbs: `capsule | status | query | ingest | alarms | snooze | learn | mcp`.
 /// Each verb is a thin wrapper that builds the same tool call the MCP server exposes, then prints the JSON reply.
 namespace pacemaker
 
 /// Verb names recognised as the first argument (anything else falls through to the daemon flags).
 pub fn is_cli_verb(s: str) -> bool {
-    s == "status" || s == "query" || s == "ingest" || s == "alarms" || s == "snooze" || s == "learn" || s == "mcp"
+    s == "capsule" || s == "status" || s == "query" || s == "ingest" || s == "alarms" || s == "snooze" || s == "learn" || s == "mcp"
 }
 
 /// Tokens after the verb: positionals, `key=value` labels, and `--option value` pairs (boolean flags store "1").
@@ -23,7 +23,7 @@ pub struct VerbCall {
 }
 
 fn usage_error(msg: str) -> ToolError {
-    ToolError { message: "${msg}\nusage: telltale status | query NAME [N] [k=v..] | ingest NAME VALUE [--counter] [--ts NS] [k=v..] | alarms [rm ID [--rule]] | snooze DURATION (--fp FINGERPRINT | --id N) | learn [DURATION] | mcp  (all but mcp accept --uds PATH)" }
+    ToolError { message: "${msg}\nusage: telltale capsule | status | query NAME [N] [k=v..] | ingest NAME VALUE [--counter] [--ts NS] [k=v..] | alarms [rm ID [--rule]] | snooze DURATION (--fp FINGERPRINT | --id N) | learn [DURATION] | mcp  (all but mcp accept --uds PATH)" }
 }
 
 fn parse_verb_args(argv: [str]) -> VerbArgs fails { ToolError } {
@@ -84,6 +84,9 @@ fn pos_at(o: VerbArgs, i: u64, what: str) -> str fails { ToolError } {
 
 /// Maps a verb and its arguments onto a tool call (`mcp` is handled by the caller).
 pub fn verb_call(verb: str, o: VerbArgs) -> VerbCall fails { ToolError } {
+    if verb == "capsule" {
+        return VerbCall { tool: "telltale_capsule", args: "{}" }
+    }
     if verb == "status" {
         return VerbCall { tool: "telltale_status", args: "{}" }
     }
@@ -157,7 +160,7 @@ pub fn cli_main(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.U
         }
     }
     if verb == "mcp" {
-        return serve_mcp(uds)
+        return serve_mcp_compact(uds)
     }
     let call = verb_call(verb, parsed) catch {
         e => {

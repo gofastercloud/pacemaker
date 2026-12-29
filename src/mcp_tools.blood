@@ -18,6 +18,7 @@ pub struct ToolOutcome {
 /// Union of every tool's arguments; absent fields stay `.None` and each tool reads only its own.
 @derive(std.Json)
 pub struct ToolArgs {
+    pub action: Option<str> = .None,
     pub name: Option<str> = .None,
     pub value: Option<f64> = .None,
     pub kind: Option<str> = .None,
@@ -61,6 +62,44 @@ pub fn pacemaker_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     out.push(tool_def("telltale_learning_status", "Learning Mode state.", empty, true)?)
     out.push(tool_def("telltale_start_learning", "Restart silent Learning Mode window.", "{\"type\":\"object\",\"properties\":{${dur}},\"required\":[\"duration\"]}", false)?)
     out
+}
+
+/// Consolidated 5-verb MCP catalog served by `telltale mcp` to minimise per-turn schema tokens.
+pub fn pacemaker_compact_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let out: Vec<mcp.Tool> = []
+    let empty = r#"{"type":"object","properties":{}}"#
+    let metric = r#""name":{"type":"string"}"#
+    let labels = r#""labels":{"type":"array","items":{"type":"string"}}"#
+    let dur = r#""duration":{"type":"string"}"#
+    out.push(tool_def("telltale_capsule", "Digest: state,runway,bottleneck,vitals.", empty, true)?)
+    out.push(tool_def("telltale_metrics", "status|list|query|anomalies.", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"list\",\"query\",\"anomalies\"],\"default\":\"status\"},${metric},${labels},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"default\":${DEFAULT_QUERY_POINTS}}}}", true)?)
+    out.push(tool_def("telltale_ingest", "Push gauge/counter.", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"value\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\",\"enum\":[\"gauge\",\"counter\"],\"default\":\"gauge\"},\"ts_ns\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"name\",\"value\"]}", false)?)
+    out.push(tool_def("telltale_alarm", "list|create|delete|snooze.", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"create\",\"delete\",\"snooze\"],\"default\":\"list\"},\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"composite\",\"runway\",\"rule\"]},${metric},${labels},\"op\":{\"type\":\"string\",\"enum\":[\"gt\",\"lt\"]},\"threshold\":{\"type\":\"number\"},\"conditions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"combine\":{\"type\":\"string\",\"enum\":[\"and\",\"or\"]},\"for_s\":{\"type\":\"integer\",\"minimum\":0},\"id\":{\"type\":\"integer\",\"minimum\":1},\"fingerprint\":{\"type\":\"string\"},${dur}}}", false)?)
+    out.push(tool_def("telltale_learn", "status|start learning.", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"start\"],\"default\":\"status\"},${dur}}}", false)?)
+    out
+}
+
+/// Entry for consolidated 5-verb `telltale mcp`: serves MCP over stdin/stdout via the daemon UDS API.
+pub fn serve_mcp_compact(uds: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
+    let session = try {
+        let tools = pacemaker_compact_tools()?
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
+        mcp.Session.new(mcp.Session.Config.new("telltale", "0.3.0"), catalog)?
+    }
+    let s = match session {
+        .Ok(ok) => ok,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("telltale mcp: ${e.message}")
+            return 1u8
+        }
+    }
+    pump_session(mut s, uds) catch {
+        e => {
+            std.sys.Stdio.eprintln("telltale mcp: ${e.message}")
+            return 1u8
+        }
+    }
+    0u8
 }
 
 fn single(move req: ClientRequest) -> Vec<(str, ClientRequest)> {
@@ -165,60 +204,95 @@ fn snooze_request(a: ToolArgs) -> ClientRequest fails { ToolError } {
     fail bad_arg("snooze needs fingerprint or id")
 }
 
-/// Maps a tool name and its JSON arguments onto labelled local API requests (several for `telltale_list_alarms`).
+fn list_alarms_plan() -> Vec<(str, ClientRequest)> {
+    let out: Vec<(str, ClientRequest)> = []
+    out.push(("alarms", client_alarms()))
+    out.push(("rules", client_rules()))
+    out
+}
+
+fn plan_ingest(a: ToolArgs) -> ClientRequest fails { ToolError } {
+    let name = req_str(a.name.clone(), "name")?
+    let value = a.value.clone() ?? fail bad_arg("missing required argument 'value'")
+    let kind = a.kind.clone() ?? "gauge"
+    if kind != "gauge" && kind != "counter" {
+        fail bad_arg("kind must be gauge or counter")
+    }
+    need(client_ingest(name, label_list(a.labels.clone())?, value, kind == "counter", a.ts_ns.clone() ?? 0u64), "sample")?
+}
+
+fn plan_delete_alarm(a: ToolArgs) -> ClientRequest fails { ToolError } {
+    let id = req_u64(a.id.clone(), "id")?
+    if (a.kind.clone() ?? "threshold") == "rule" {
+        return client_delete_rule(id)
+    }
+    client_delete_alarm(id)
+}
+
+fn plan_start_learning(a: ToolArgs) -> ClientRequest fails { ToolError } {
+    let raw = req_str(a.duration.clone(), "duration")?
+    let secs = parse_duration_secs(raw) catch { _ => fail bad_arg("invalid duration '${raw}' (use e.g. 2h or 24h)") }
+    need(client_start_learning(secs), "learning window")?
+}
+
+fn plan_compact_tool(tool: str, a: ToolArgs) -> Option<Vec<(str, ClientRequest)>> fails { ToolError } {
+    if tool == "telltale_capsule" {
+        return .Some(single(ClientRequest { method: "GET", target: "/v1/capsule", body: "" }))
+    }
+    if tool == "telltale_metrics" {
+        let act = a.action.clone() ?? "status"
+        if act == "status" { return .Some(single(client_status())) }
+        if act == "list" { return .Some(single(client_metrics())) }
+        if act == "anomalies" { return .Some(single(client_anomalies())) }
+        if act == "query" {
+            let name = req_str(a.name.clone(), "name")?
+            return .Some(single(need(client_query(name, label_list(a.labels.clone())?, a.n.clone() ?? DEFAULT_QUERY_POINTS), "query")?))
+        }
+        fail bad_arg("invalid metrics action '${act}' (use status, list, query, or anomalies)")
+    }
+    if tool == "telltale_ingest" {
+        return .Some(single(plan_ingest(a)?))
+    }
+    if tool == "telltale_alarm" {
+        let act = a.action.clone() ?? "list"
+        if act == "list" { return .Some(list_alarms_plan()) }
+        if act == "create" { return .Some(single(alarm_request(a)?)) }
+        if act == "delete" { return .Some(single(plan_delete_alarm(a)?)) }
+        if act == "snooze" { return .Some(single(snooze_request(a)?)) }
+        fail bad_arg("invalid alarm action '${act}' (use list, create, delete, or snooze)")
+    }
+    if tool == "telltale_learn" {
+        let act = a.action.clone() ?? "status"
+        if act == "status" { return .Some(single(client_learning())) }
+        if act == "start" { return .Some(single(plan_start_learning(a)?)) }
+        fail bad_arg("invalid learn action '${act}' (use status or start)")
+    }
+    .None
+}
+
+/// Maps a tool name and its JSON arguments onto labelled local API requests.
+/// Supports both the consolidated 5-verb surface and legacy tool aliases.
 pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { ToolError } {
     let a = std.json.decode_bytes<ToolArgs>(args_raw) catch {
         bad => fail bad_arg("invalid arguments: ${bad.format()}")
     }
-    if tool == "telltale_status" {
-        return single(client_status())
+    if plan_compact_tool(tool, a.clone())? is .Some(plan) {
+        return plan
     }
-    if tool == "telltale_list_metrics" {
-        return single(client_metrics())
-    }
-    if tool == "telltale_list_anomalies" {
-        return single(client_anomalies())
-    }
-    if tool == "telltale_learning_status" {
-        return single(client_learning())
-    }
-    if tool == "telltale_list_alarms" {
-        let out: Vec<(str, ClientRequest)> = []
-        out.push(("alarms", client_alarms()))
-        out.push(("rules", client_rules()))
-        return out
-    }
+    if tool == "telltale_status" { return single(client_status()) }
+    if tool == "telltale_list_metrics" { return single(client_metrics()) }
+    if tool == "telltale_list_anomalies" { return single(client_anomalies()) }
+    if tool == "telltale_learning_status" { return single(client_learning()) }
+    if tool == "telltale_list_alarms" { return list_alarms_plan() }
     if tool == "telltale_query_series" {
         let name = req_str(a.name.clone(), "name")?
         return single(need(client_query(name, label_list(a.labels.clone())?, a.n.clone() ?? DEFAULT_QUERY_POINTS), "query")?)
     }
-    if tool == "telltale_ingest_metric" {
-        let name = req_str(a.name.clone(), "name")?
-        let value = a.value.clone() ?? fail bad_arg("missing required argument 'value'")
-        let kind = a.kind.clone() ?? "gauge"
-        if kind != "gauge" && kind != "counter" {
-            fail bad_arg("kind must be gauge or counter")
-        }
-        return single(need(client_ingest(name, label_list(a.labels.clone())?, value, kind == "counter", a.ts_ns.clone() ?? 0u64), "sample")?)
-    }
-    if tool == "telltale_create_alarm" {
-        return single(alarm_request(a)?)
-    }
-    if tool == "telltale_delete_alarm" {
-        let id = req_u64(a.id.clone(), "id")?
-        if (a.kind.clone() ?? "threshold") == "rule" {
-            return single(client_delete_rule(id))
-        }
-        return single(client_delete_alarm(id))
-    }
-    if tool == "telltale_snooze_alarm" {
-        return single(snooze_request(a)?)
-    }
-    if tool == "telltale_start_learning" {
-        let raw = req_str(a.duration.clone(), "duration")?
-        let secs = parse_duration_secs(raw) catch { _ => fail bad_arg("invalid duration '${raw}' (use e.g. 2h or 24h)") }
-        return single(need(client_start_learning(secs), "learning window")?)
-    }
+    if tool == "telltale_ingest_metric" { return single(plan_ingest(a)?) }
+    if tool == "telltale_create_alarm" { return single(alarm_request(a)?) }
+    if tool == "telltale_delete_alarm" { return single(plan_delete_alarm(a)?) }
+    if tool == "telltale_snooze_alarm" { return single(snooze_request(a)?) }
+    if tool == "telltale_start_learning" { return single(plan_start_learning(a)?) }
     fail bad_arg("unknown tool '${tool}'")
 }
 

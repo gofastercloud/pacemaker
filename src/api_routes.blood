@@ -173,6 +173,11 @@ pub fn handle_request_authed(mut st: ApiState, method: str, target: str, body: s
         return reply(200u16, metrics_json_for(st.registry, p, ns_f))
     }
     if method == "GET" && path == "/v1/query" { return query_for(mut st, ps, p) }
+    if method == "GET" && path == "/v1/capsule" {
+        let dec = authorize_read_ns(mut st.ingest.auth.denied, p, .Some("host"))
+        if !dec.ok { return err_reply(dec.status, dec.error) }
+        return reply(200u16, build_capsule_for(st, p))
+    }
     if method == "GET" && path == "/metrics" {
         let ns_f = param(ps, "namespace")
         let dec = authorize_read_ns(mut st.ingest.auth.denied, p, ns_f)
@@ -328,8 +333,9 @@ fn public_route(st: ApiState, method: str, path: str) -> Option<ApiResponse> {
     .None
 }
 
-/// Status, anomaly buffer, and Learning Mode routes (used by `telltale status|learn|mcp`).
+/// Status, capsule digest, anomaly buffer, and Learning Mode routes (used by `telltale capsule|status|learn|mcp`).
 fn ops_route(mut st: ApiState, method: str, path: str, ps: Vec<(str, str)>) -> Option<ApiResponse> {
+    if method == "GET" && path == "/v1/capsule" { return .Some(reply(200u16, build_capsule(st))) }
     if method == "GET" && path == "/v1/status" { return .Some(reply(200u16, status_json(st))) }
     if method == "GET" && path == "/v1/anomalies" { return .Some(reply(200u16, anomalies_json(st))) }
     if path == "/v1/learning" { return learning_route(mut st, method, ps) }
