@@ -202,9 +202,10 @@ pub fn MetricsExporter.update(mut exp: MetricsExporter, snap: SystemSnapshot) ->
     out
 }
 
-/// Renders the current exposition body with the server's `scrapes_total` counter appended.
-pub fn MetricsExporter.render_for_scrape(exp: MetricsExporter, scrapes_total: u64) -> str {
-    "${exp.last_body}# HELP pacemaker_scrapes_total Successful GET /metrics scrapes served.\n# TYPE pacemaker_scrapes_total counter\npacemaker_scrapes_total ${scrapes_total}\n"
+/// Renders the exporter body, the `scrapes_total` counter, then the platform series (`platform`, possibly empty).
+/// Each family is self-contained, so the trailing platform block does not affect exposition validity.
+pub fn MetricsExporter.render_for_scrape(exp: MetricsExporter, platform: str, scrapes_total: u64) -> str {
+    "${exp.last_body}# HELP pacemaker_scrapes_total Successful GET /metrics scrapes served.\n# TYPE pacemaker_scrapes_total counter\npacemaker_scrapes_total ${scrapes_total}\n${platform}"
 }
 
 /// Outcome of reading an HTTP request header block.
@@ -413,7 +414,7 @@ pub fn parse_metrics_request_line(head: str) -> Option<(str, str)> {
 }
 
 /// Routes a parsed HTTP header block to `/metrics`, `/healthz`, or an error response.
-pub fn route_metrics_request(head: str, exp: MetricsExporter, scrapes_total: u64) -> MetricsHttpResponse {
+pub fn route_metrics_request(head: str, exp: MetricsExporter, scrapes_total: u64, platform: str) -> MetricsHttpResponse {
     let plain = "text/plain; charset=utf-8"
     let .Some((method, path)) = parse_metrics_request_line(head) else {
         return MetricsHttpResponse { status: 400u16, content_type: plain, body: "bad request\n", is_metrics_scrape: false }
@@ -423,7 +424,7 @@ pub fn route_metrics_request(head: str, exp: MetricsExporter, scrapes_total: u64
             return MetricsHttpResponse {
                 status: 200u16,
                 content_type: "text/plain; version=0.0.4; charset=utf-8",
-                body: exp.render_for_scrape(scrapes_total + 1u64),
+                body: exp.render_for_scrape(platform, scrapes_total + 1u64),
                 is_metrics_scrape: true,
             }
         }
@@ -446,6 +447,8 @@ pub struct MetricsServer {
     pub port: u16,
     pub scrapes_total: u64,
     pub errors_total: u64,
+    /// Platform series (GPU, cgroup, host pressure) rendered at the most recent accepted client.
+    pub platform: str,
 }
 
 fn close_metrics_fd(move fd: std.os.Fd) needs { std.sys.Net } {
@@ -470,6 +473,7 @@ pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fail
         port: port,
         scrapes_total: 0u64,
         errors_total: 0u64,
+        platform: "",
     }
 }
 
@@ -496,7 +500,7 @@ pub fn MetricsServer.serve_conn(
     }
     let head_res = recv_http_head_fd(fd, METRICS_MAX_HEADER_BYTES, METRICS_READ_DEADLINE_NS, METRICS_READ_MAX_POLLS)
     let resp = match head_res {
-        .Complete { head } => route_metrics_request(head, exp, srv.scrapes_total),
+        .Complete { head } => route_metrics_request(head, exp, srv.scrapes_total, srv.platform),
         .TooLarge => MetricsHttpResponse { status: 400u16, content_type: "text/plain; charset=utf-8", body: "request header too large\n", is_metrics_scrape: false },
         .Timeout => { srv.errors_total += 1u64; close_metrics_fd(move fd); return false }
         .Closed => { close_metrics_fd(move fd); return false }
@@ -514,14 +518,28 @@ pub fn MetricsServer.serve_conn(
     }
 }
 
-/// Non-blocking accept pass serving up to 8 pending connections.
-pub fn MetricsServer.poll_once(mut srv: MetricsServer, exp: MetricsExporter) -> u64 needs { std.sys.Net, std.sys.Clock } {
+/// Non-blocking accept pass serving up to 8 pending connections; platform series use a transient registry.
+pub fn MetricsServer.poll_once(mut srv: MetricsServer, exp: MetricsExporter) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
+    srv.poll_once_into(exp, mut reg)
+}
+
+/// Like `poll_once`, but records platform gauges into the caller's `MetricRegistry` and renders them from it.
+/// Platform probes (cgroup, Apple GPU, thermal) are refreshed once per pass that accepts a client, before
+/// serving, so every scrape reads fresh values without spawning probes on idle ticks.
+pub fn MetricsServer.poll_once_into(mut srv: MetricsServer, exp: MetricsExporter, mut reg: MetricRegistry) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if srv.listener_fd < 0 { return 0u64 }
     let listener = std.os.from_raw(srv.listener_fd)
     let served = 0u64
     for _i in 0..8u64 {
         let c = std.sys.Net.accept_nonblocking(listener) catch {
             _ => { srv.listener_fd = std.os.into_raw(move listener); return served }
+        }
+        if served == 0u64 {
+            let ts = std.sys.Clock.now()
+            let _ = record_platform(mut reg, collect_platform_probes(), ts)
+            let (plat_body, _plat_n) = render_platform_prom(reg, ts)
+            srv.platform = plat_body
         }
         let _ = srv.serve_conn(exp, move c)
         served += 1u64

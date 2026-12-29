@@ -293,3 +293,49 @@ pub struct MetricSchema {
     pub label_keys: Vec<str>,
     pub series_count: u64,
 }
+
+/// Apple Silicon GPU counters from `ioreg` `AGXAccelerator` `PerformanceStatistics` (non-root).
+@derive(Eq, Show, std.Json)
+pub struct GpuStat {
+    pub model: str,
+    pub device_util_pct: f64,
+    pub renderer_util_pct: f64,
+    pub tiler_util_pct: f64,
+    pub in_use_sys_mem_bytes: u64,
+    pub alloc_sys_mem_bytes: u64,
+    pub allocated_pb_bytes: u64,
+    pub tiled_scene_bytes: u64,
+    pub split_scene_count: u64,
+    pub recovery_count: u64,
+}
+
+/// Linux cgroup v2 container limits and usage (`memory.*`, `cpu.stat`, `pids.*`); `None` limit means `max`.
+@derive(Eq, Show, std.Json)
+pub struct CgroupStat {
+    pub memory_current_bytes: u64,
+    pub memory_max_bytes: Option<u64>,
+    pub cpu_usage_usec: u64,
+    pub cpu_user_usec: u64,
+    pub cpu_system_usec: u64,
+    pub cpu_nr_periods: u64,
+    pub cpu_nr_throttled: u64,
+    pub cpu_throttled_usec: u64,
+    pub pids_current: u64,
+    pub pids_max: Option<u64>,
+}
+
+/// Host memory pressure and thermal state (macOS `memory_pressure` and `pmset -g therm`).
+@derive(Eq, Show, std.Json)
+pub struct HostPressure {
+    pub memory_free_pct: Option<f64>,
+    pub thermal_warning_level: u64,
+    pub cpu_speed_limit_pct: u64,
+}
+
+/// Optional platform probe results; a field is `None` when its source is unavailable on this host.
+@derive(Eq, Show, std.Json)
+pub struct PlatformSnapshot {
+    pub gpu: Option<GpuStat>,
+    pub cgroup: Option<CgroupStat>,
+    pub pressure: Option<HostPressure>,
+}

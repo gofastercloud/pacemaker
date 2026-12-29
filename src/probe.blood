@@ -374,3 +374,30 @@ pub layer SystemEventSink: EventSink needs { std.sys.Stdio, std.sys.Unix, std.sy
         }
     }
 }
+
+/// Reads Linux cgroup v2 limits and usage from the unified hierarchy root; `None` when `memory.current` is absent.
+pub fn collect_cgroup_v2() -> Option<CgroupStat> needs { std.sys.Fs } {
+    let base = "/sys/fs/cgroup/"
+    let mem_cur = read_text_bounded("${base}memory.current", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    if mem_cur.trim().is_empty() {
+        return .None
+    }
+    let mem_max = read_text_bounded("${base}memory.max", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let cpu_stat = read_text_bounded("${base}cpu.stat", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let pids_cur = read_text_bounded("${base}pids.current", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let pids_max = read_text_bounded("${base}pids.max", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    .Some(parse_cgroup_v2(mem_cur, mem_max, cpu_stat, pids_cur, pids_max))
+}
+
+/// Collects platform probes: cgroup v2 limits on Linux; on macOS the non-root Apple GPU
+/// (`ioreg` AGXAccelerator), `memory_pressure`, and `pmset -g therm` thermal state.
+/// Any failing command degrades to an absent field rather than an error.
+pub fn collect_platform_probes() -> PlatformSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.os.target() == .Linux {
+        return PlatformSnapshot { gpu: .None, cgroup: collect_cgroup_v2(), pressure: .None }
+    }
+    let gpu_raw = run_cmd_stdout("ioreg", ["-r", "-d", "1", "-w", "0", "-c", "AGXAccelerator"]) catch { _ => "" }
+    let mp_raw = run_cmd_stdout("memory_pressure", []) catch { _ => "" }
+    let therm_raw = run_cmd_stdout("pmset", ["-g", "therm"]) catch { _ => "" }
+    PlatformSnapshot { gpu: parse_ioreg_gpu(gpu_raw), cgroup: .None, pressure: .Some(build_host_pressure(mp_raw, therm_raw)) }
+}

@@ -1,0 +1,261 @@
+/// Deterministic parser, formatter, and exporter tests for `probe_platform.blood` (zero wall-clock sleeps).
+namespace pacemaker
+
+/// Trimmed excerpt of real `ioreg -r -d 1 -w 0 -c AGXAccelerator` output on Apple M5.
+priv const IOREG_FIXTURE: str = "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1000004dc, registered, matched, active, busy 0 (6009 ms), retain 96>\n  {\n    \"IOMatchedAtBoot\" = Yes\n    \"PerformanceStatistics\" = {\"In use system memory (driver)\"=0,\"Alloc system memory\"=2697379840,\"Tiler Utilization %\"=25,\"recoveryCount\"=0,\"lastRecoveryTime\"=0,\"Renderer Utilization %\"=30,\"TiledSceneBytes\"=622592,\"Device Utilization %\"=30,\"SplitSceneCount\"=0,\"Allocated PB Size\"=111673344,\"In use system memory\"=1184169984}\n    \"model\" = \"Apple M5\"\n    \"gpu-core-count\" = 10\n  }\n"
+
+/// Real `memory_pressure` summary excerpt.
+priv const MEMPRESSURE_FIXTURE: str = "The system has 34359738368 (2097152 pages with a page size of 16384).\n\nSystem-wide memory free percentage: 68%\n"
+
+test "parse_ioreg_gpu reads every PerformanceStatistics key and the model line" {
+    if parse_ioreg_gpu(IOREG_FIXTURE) is .Some(s) {
+        assert(s.model == "Apple M5")
+        assert(s.device_util_pct == 30.0)
+        assert(s.renderer_util_pct == 30.0)
+        assert(s.tiler_util_pct == 25.0)
+        assert(s.in_use_sys_mem_bytes == 1184169984u64)
+        assert(s.alloc_sys_mem_bytes == 2697379840u64)
+        assert(s.allocated_pb_bytes == 111673344u64)
+        assert(s.tiled_scene_bytes == 622592u64)
+        assert(s.split_scene_count == 0u64)
+        assert(s.recovery_count == 0u64)
+    } else {
+        assert(false)
+    }
+}
+
+test "parse_ioreg_gpu returns None when the stats dictionary is missing or empty" {
+    assert(parse_ioreg_gpu("") is .None)
+    assert(parse_ioreg_gpu("+-o AGXAccelerator  <class X>\n  \"model\" = \"Apple M5\"\n") is .None)
+    assert(parse_ioreg_gpu("\"PerformanceStatistics\" = {}\n") is .None)
+    assert(parse_ioreg_gpu("\"PerformanceStatistics\" = {   }\n") is .None)
+}
+
+test "parse_ioreg_gpu does not confuse the driver-only memory key with the system key" {
+    let raw = "\"PerformanceStatistics\" = {\"In use system memory (driver)\"=7,\"Device Utilization %\"=3}\n"
+    if parse_ioreg_gpu(raw) is .Some(s) {
+        assert(s.in_use_sys_mem_bytes == 0u64)
+        assert(s.device_util_pct == 3.0)
+    } else {
+        assert(false)
+    }
+}
+
+test "parse_cgroup_limit maps max and blank input to unlimited, numbers to Some" {
+    assert(parse_cgroup_limit("max\n") is .None)
+    assert(parse_cgroup_limit("") is .None)
+    assert(parse_cgroup_limit("garbage") is .None)
+    assert(parse_cgroup_limit("2097152\n") is .Some(2097152u64))
+}
+
+test "parse_cgroup_v2 reads memory, pids and cpu.stat counters" {
+    let cpu = "usage_usec 5000000\nuser_usec 3000000\nsystem_usec 2000000\nnr_periods 100\nnr_throttled 7\nthrottled_usec 9000\n"
+    let c = parse_cgroup_v2("1048576\n", "2097152\n", cpu, "12\n", "max\n")
+    assert(c.memory_current_bytes == 1048576u64)
+    assert(c.memory_max_bytes is .Some(2097152u64))
+    assert(c.cpu_usage_usec == 5000000u64)
+    assert(c.cpu_user_usec == 3000000u64)
+    assert(c.cpu_system_usec == 2000000u64)
+    assert(c.cpu_nr_periods == 100u64)
+    assert(c.cpu_nr_throttled == 7u64)
+    assert(c.cpu_throttled_usec == 9000u64)
+    assert(c.pids_current == 12u64)
+    assert(c.pids_max is .None)
+}
+
+test "parse_cgroup_v2 treats memory.max=max as unlimited and missing cpu keys as zero" {
+    let c = parse_cgroup_v2("42\n", "max\n", "usage_usec 9\n", "1\n", "64\n")
+    assert(c.memory_max_bytes is .None)
+    assert(c.cpu_usage_usec == 9u64)
+    assert(c.cpu_throttled_usec == 0u64)
+    assert(c.pids_max is .Some(64u64))
+}
+
+test "parse_memory_free_pct reads the memory_pressure summary line" {
+    if parse_memory_free_pct(MEMPRESSURE_FIXTURE) is .Some(f) {
+        assert(f == 68.0)
+    } else {
+        assert(false)
+    }
+    assert(parse_memory_free_pct("Pages free: 12\n") is .None)
+}
+
+test "parse_pmset_therm reports no warning and full speed on a healthy host" {
+    let healthy = "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded\n"
+    assert(parse_pmset_therm(healthy) == (0u64, 100u64))
+    assert(parse_pmset_therm("CPU_Speed_Limit = 80\n") == (0u64, 80u64))
+    assert(parse_pmset_therm("") == (0u64, 100u64))
+}
+
+test "parse_pmset_therm flags a recorded thermal warning as at least level 1" {
+    let hot = "Note: Thermal warning level has been recorded: 2\nCPU_Speed_Limit = 60\n"
+    assert(parse_pmset_therm(hot) == (2u64, 60u64))
+    let unknown_fmt = "Note: Thermal warning level has been recorded\n"
+    assert(parse_pmset_therm(unknown_fmt).0 == 1u64)
+}
+
+test "build_host_pressure combines memory_pressure and pmset output" {
+    let hp = build_host_pressure(MEMPRESSURE_FIXTURE, "CPU_Speed_Limit = 90\n")
+    if hp.memory_free_pct is .Some(f) {
+        assert(f == 68.0)
+    } else {
+        assert(false)
+    }
+    assert(hp.thermal_warning_level == 0u64)
+    assert(hp.cpu_speed_limit_pct == 90u64)
+    assert(build_host_pressure("", "").memory_free_pct is .None)
+}
+
+/// Records `snap` into a fresh registry at `ts` and renders the pass back out of it.
+fn record_and_render(snap: PlatformSnapshot, ts: u64) -> (str, u64) {
+    let reg = MetricRegistry.with_defaults()
+    let _ = record_platform(mut reg, snap, ts)
+    render_platform_prom(reg, ts)
+}
+
+test "record_platform stores each gauge in MetricRegistry with its value and timestamp" {
+    let reg = MetricRegistry.with_defaults()
+    let snap = PlatformSnapshot { gpu: parse_ioreg_gpu(IOREG_FIXTURE), cgroup: .None, pressure: .None }
+    assert(record_platform(mut reg, snap, 5u64) == 10u64)
+    let pts = reg.recent("pacemaker_gpu_tiler_utilization_pct", [], 1u64)
+    assert(pts.len() == 1u64)
+    assert(pts[0].value == 25.0)
+    assert(pts[0].ts_ns == 5u64)
+    let info = reg.recent("pacemaker_gpu_info", [MetricLabel { key: "model", value: "Apple M5" }], 1u64)
+    assert(info.len() == 1u64)
+    assert(info[0].value == 1.0)
+}
+
+test "record_platform of an empty snapshot records nothing" {
+    let reg = MetricRegistry.with_defaults()
+    assert(record_platform(mut reg, PlatformSnapshot { gpu: .None, cgroup: .None, pressure: .None }, 1u64) == 0u64)
+    assert(reg.series_count() == 0u64)
+}
+
+test "render_platform_prom of an empty registry emits nothing" {
+    let (body, n) = record_and_render(PlatformSnapshot { gpu: .None, cgroup: .None, pressure: .None }, 1u64)
+    assert(body == "")
+    assert(n == 0u64)
+}
+
+test "render_platform_prom drops series absent from the latest pass instead of re-exposing old samples" {
+    let reg = MetricRegistry.with_defaults()
+    let with_limit = PlatformSnapshot { gpu: .None, cgroup: .Some(parse_cgroup_v2("1\n", "2048\n", "", "1\n", "max\n")), pressure: .None }
+    let _ = record_platform(mut reg, with_limit, 1u64)
+    let (first, n1) = render_platform_prom(reg, 1u64)
+    assert(first.contains("pacemaker_cgroup_memory_limit_bytes 2048.0\n"))
+    assert(n1 == 9u64)
+    let no_limit = PlatformSnapshot { gpu: .None, cgroup: .Some(parse_cgroup_v2("1\n", "max\n", "", "1\n", "max\n")), pressure: .None }
+    let _ = record_platform(mut reg, no_limit, 2u64)
+    let (second, n2) = render_platform_prom(reg, 2u64)
+    assert(!second.contains("pacemaker_cgroup_memory_limit_bytes"))
+    assert(second.contains("pacemaker_cgroup_memory_current_bytes 1.0\n"))
+    assert(n2 == 8u64)
+}
+
+test "render_platform_prom emits pacemaker_gpu_*, cgroup and pressure families with correct types" {
+    let snap = PlatformSnapshot {
+        gpu: parse_ioreg_gpu(IOREG_FIXTURE),
+        cgroup: .Some(parse_cgroup_v2("1048576\n", "max\n", "usage_usec 2500000\n", "3\n", "max\n")),
+        pressure: .Some(build_host_pressure(MEMPRESSURE_FIXTURE, "CPU_Speed_Limit = 100\n")),
+    }
+    let (body, n) = record_and_render(snap, 7u64)
+    assert(body.contains("pacemaker_gpu_info{model=\"Apple M5\"} 1.0\n"))
+    assert(body.contains("# TYPE pacemaker_gpu_device_utilization_pct gauge\n"))
+    assert(body.contains("pacemaker_gpu_in_use_system_memory_bytes 1184169984.0\n"))
+    assert(body.contains("pacemaker_cgroup_memory_current_bytes 1048576.0\n"))
+    assert(body.contains("# TYPE pacemaker_cgroup_cpu_usage_seconds_total counter\n"))
+    assert(body.contains("pacemaker_cgroup_cpu_usage_seconds_total 2.5\n"))
+    assert(body.contains("pacemaker_cgroup_pids_current 3.0\n"))
+    assert(!body.contains("pacemaker_cgroup_memory_limit_bytes"))
+    assert(!body.contains("pacemaker_cgroup_pids_limit"))
+    assert(body.contains("pacemaker_thermal_warning_level 0.0\n"))
+    assert(body.contains("pacemaker_cpu_speed_limit_pct 100.0\n"))
+    // gpu: 1 info + 9 gauges = 10; cgroup: 8 (no limit series); pressure: free + thermal + speed = 3
+    assert(n == 10u64 + 8u64 + 3u64)
+}
+
+test "render_platform_prom escapes GPU model labels" {
+    let g = GpuStat {
+        model: "A\"B\\C",
+        device_util_pct: 0.0,
+        renderer_util_pct: 0.0,
+        tiler_util_pct: 0.0,
+        in_use_sys_mem_bytes: 0u64,
+        alloc_sys_mem_bytes: 0u64,
+        allocated_pb_bytes: 0u64,
+        tiled_scene_bytes: 0u64,
+        split_scene_count: 0u64,
+        recovery_count: 0u64,
+    }
+    let (body, _) = record_and_render(PlatformSnapshot { gpu: .Some(g), cgroup: .None, pressure: .None }, 1u64)
+    assert(body.contains("pacemaker_gpu_info{model=\"A\\\"B\\\\C\"} 1.0\n"))
+}
+
+test "render_for_scrape appends the supplied platform body and drops it when empty" {
+    let exp = MetricsExporter.new(64u64)
+    let (body, n) = record_and_render(PlatformSnapshot { gpu: parse_ioreg_gpu(IOREG_FIXTURE), cgroup: .None, pressure: .None }, 2u64)
+    assert(n == 10u64)
+    let scrape = exp.render_for_scrape(body, 3u64)
+    assert(scrape.contains("pacemaker_gpu_tiler_utilization_pct 25"))
+    assert(scrape.contains("pacemaker_scrapes_total 3\n"))
+
+    let (empty, _) = record_and_render(PlatformSnapshot { gpu: .None, cgroup: .None, pressure: .None }, 2u64)
+    assert(!exp.render_for_scrape(empty, 4u64).contains("pacemaker_gpu_"))
+}
+
+test "a served /metrics scrape carries the collected platform probe series" {
+    provide { std.sys.Host } {
+        let exp = MetricsExporter.new(4u64)
+        let srv = MetricsServer.bind("127.0.0.1:0") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let addr = std.sys.SocketAddr.localhost(srv.port)
+        let c = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        assert(srv.poll_once(exp) == 1u64)
+        let buf = std.bytes.Bytes.with_capacity(65536u64)
+        let _ = std.sys.Net.recv_upto(c, mut buf, 65536u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c)
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        assert(text.starts_with("HTTP/1.1 200 OK"))
+        assert(text.contains("pacemaker_scrapes_total 1\n"))
+        if std.os.target() == .Linux {
+            let mem_cur = read_text_bounded("/sys/fs/cgroup/memory.current", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+            if !mem_cur.trim().is_empty() {
+                assert(text.contains("pacemaker_cgroup_memory_current_bytes "))
+            }
+        } else {
+            // macOS always reports host pressure (thermal state is present even when no warning is recorded).
+            assert(text.contains("pacemaker_thermal_warning_level "))
+            assert(text.contains("pacemaker_cpu_speed_limit_pct "))
+        }
+        srv.close()
+    }
+}
+
+test "poll_once_into records platform gauges into the caller's MetricRegistry" {
+    provide { std.sys.Host } {
+        let exp = MetricsExporter.new(4u64)
+        let srv = MetricsServer.bind("127.0.0.1:0") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let addr = std.sys.SocketAddr.localhost(srv.port)
+        let c = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        let reg = MetricRegistry.with_defaults()
+        assert(srv.poll_once_into(exp, mut reg) == 1u64)
+        if std.os.target() != .Linux {
+            assert(reg.slot_of("pacemaker_thermal_warning_level", []) is .Some(_))
+            assert(reg.slot_of("pacemaker_cpu_speed_limit_pct", []) is .Some(_))
+        }
+        std.sys.Net.close_quiet(move c)
+        srv.close()
+    }
+}

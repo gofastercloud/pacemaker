@@ -1,0 +1,275 @@
+/// Pure parsers, `MetricRegistry` recording, and Prometheus rendering for macOS GPU/thermal and Linux cgroup v2
+/// probes (zero I/O).
+namespace pacemaker
+
+/// Marker opening the `PerformanceStatistics` dictionary in `ioreg -c AGXAccelerator` output.
+pub const PERF_STATS_MARKER: str = "\"PerformanceStatistics\" = {"
+
+/// Parses `ioreg -r -d 1 -w 0 -c AGXAccelerator` output into a `GpuStat`; `None` when no stats dictionary exists or it is empty.
+pub fn parse_ioreg_gpu(raw: str) -> Option<GpuStat> {
+    let parts = raw.split(PERF_STATS_MARKER)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let body_parts = parts[1].split("}")
+    let body = body_parts[0]
+    if body.trim().is_empty() {
+        return .None
+    }
+    let st = GpuStat {
+        model: "",
+        device_util_pct: 0.0,
+        renderer_util_pct: 0.0,
+        tiler_util_pct: 0.0,
+        in_use_sys_mem_bytes: 0u64,
+        alloc_sys_mem_bytes: 0u64,
+        allocated_pb_bytes: 0u64,
+        tiled_scene_bytes: 0u64,
+        split_scene_count: 0u64,
+        recovery_count: 0u64,
+    }
+    let pairs = body.split(",")
+    for i in 0..pairs.len() {
+        let kv = pairs[i].split("=")
+        if kv.len() < 2u64 {
+            continue
+        }
+        let key = kv[0].trim().replace("\"", "")
+        let v = std.num.parse_u64(kv[1].trim()) catch { _ => 0u64 }
+        if key == "Device Utilization %" {
+            st.device_util_pct = v.to_f64()
+        } else if key == "Renderer Utilization %" {
+            st.renderer_util_pct = v.to_f64()
+        } else if key == "Tiler Utilization %" {
+            st.tiler_util_pct = v.to_f64()
+        } else if key == "In use system memory" {
+            st.in_use_sys_mem_bytes = v
+        } else if key == "Alloc system memory" {
+            st.alloc_sys_mem_bytes = v
+        } else if key == "Allocated PB Size" {
+            st.allocated_pb_bytes = v
+        } else if key == "TiledSceneBytes" {
+            st.tiled_scene_bytes = v
+        } else if key == "SplitSceneCount" {
+            st.split_scene_count = v
+        } else if key == "recoveryCount" {
+            st.recovery_count = v
+        }
+    }
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("\"model\" = ") {
+            st.model = t.replace("\"model\" = ", "").replace("\"", "")
+        }
+    }
+    .Some(st)
+}
+
+/// Parses a cgroup v2 scalar file (`memory.current`, `pids.current`); unparsable input reads as 0.
+pub fn parse_cgroup_u64(raw: str) -> u64 {
+    std.num.parse_u64(raw.trim()) catch { _ => 0u64 }
+}
+
+/// Parses a cgroup v2 limit file (`memory.max`, `pids.max`); `max` or unparsable input means unlimited (`None`).
+pub fn parse_cgroup_limit(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() || t == "max" {
+        return .None
+    }
+    let v = std.num.parse_u64(t) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Builds a `CgroupStat` from the raw contents of the five cgroup v2 files; missing `cpu.stat` keys read as 0.
+pub fn parse_cgroup_v2(mem_cur: str, mem_max: str, cpu_stat: str, pids_cur: str, pids_max: str) -> CgroupStat {
+    let st = CgroupStat {
+        memory_current_bytes: parse_cgroup_u64(mem_cur),
+        memory_max_bytes: parse_cgroup_limit(mem_max),
+        cpu_usage_usec: 0u64,
+        cpu_user_usec: 0u64,
+        cpu_system_usec: 0u64,
+        cpu_nr_periods: 0u64,
+        cpu_nr_throttled: 0u64,
+        cpu_throttled_usec: 0u64,
+        pids_current: parse_cgroup_u64(pids_cur),
+        pids_max: parse_cgroup_limit(pids_max),
+    }
+    let lines = cpu_stat.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 2u64 {
+            continue
+        }
+        let v = std.num.parse_u64(toks[1]) catch { _ => 0u64 }
+        if toks[0] == "usage_usec" {
+            st.cpu_usage_usec = v
+        } else if toks[0] == "user_usec" {
+            st.cpu_user_usec = v
+        } else if toks[0] == "system_usec" {
+            st.cpu_system_usec = v
+        } else if toks[0] == "nr_periods" {
+            st.cpu_nr_periods = v
+        } else if toks[0] == "nr_throttled" {
+            st.cpu_nr_throttled = v
+        } else if toks[0] == "throttled_usec" {
+            st.cpu_throttled_usec = v
+        }
+    }
+    st
+}
+
+/// Parses the `System-wide memory free percentage: NN%` line of macOS `memory_pressure`.
+pub fn parse_memory_free_pct(raw: str) -> Option<f64> {
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("System-wide memory free percentage:") {
+            let v = t.replace("System-wide memory free percentage:", "").replace("%", "").trim()
+            let f = std.num.parse_f64(v) catch { _ => return .None }
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+/// Parses `pmset -g therm` into `(thermal_warning_level, cpu_speed_limit_pct)`; level 0 and limit 100 when absent.
+pub fn parse_pmset_therm(raw: str) -> (u64, u64) {
+    let level: u64 = 0u64
+    let speed: u64 = 100u64
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        let low = t.lower()
+        if low.contains("thermal warning level") && !low.contains("no thermal warning level") {
+            // A recorded warning is at least level 1 even when no trailing integer is printed.
+            let toks = split_ws(t)
+            level = std.num.parse_u64(toks[toks.len() - 1u64]) catch { _ => 1u64 }
+        } else if t.starts_with("CPU_Speed_Limit") {
+            let kv = t.split("=")
+            if kv.len() >= 2u64 {
+                speed = std.num.parse_u64(kv[1].trim()) catch { _ => 100u64 }
+            }
+        }
+    }
+    (level, speed)
+}
+
+/// Combines `memory_pressure` and `pmset -g therm` raw output into a `HostPressure`.
+pub fn build_host_pressure(mp_raw: str, therm_raw: str) -> HostPressure {
+    let (level, speed) = parse_pmset_therm(therm_raw)
+    HostPressure { memory_free_pct: parse_memory_free_pct(mp_raw), thermal_warning_level: level, cpu_speed_limit_pct: speed }
+}
+
+/// Records one sample; returns 1 when the registry accepted it and 0 when it rejected it (e.g. series cap).
+fn rec_platform(mut reg: MetricRegistry, name: str, labels: [MetricLabel], ts_ns: u64, v: f64) -> u64 {
+    let r = try { reg.record(name, labels, ts_ns, v)? }
+    if r is .Ok(_) { 1u64 } else { 0u64 }
+}
+
+fn record_gpu(mut reg: MetricRegistry, g: GpuStat, ts_ns: u64) -> u64 {
+    let n = rec_platform(mut reg, "pacemaker_gpu_info", [MetricLabel { key: "model", value: g.model.clone() }], ts_ns, 1.0)
+    n += rec_platform(mut reg, "pacemaker_gpu_device_utilization_pct", [], ts_ns, g.device_util_pct)
+    n += rec_platform(mut reg, "pacemaker_gpu_renderer_utilization_pct", [], ts_ns, g.renderer_util_pct)
+    n += rec_platform(mut reg, "pacemaker_gpu_tiler_utilization_pct", [], ts_ns, g.tiler_util_pct)
+    n += rec_platform(mut reg, "pacemaker_gpu_in_use_system_memory_bytes", [], ts_ns, g.in_use_sys_mem_bytes.to_f64())
+    n += rec_platform(mut reg, "pacemaker_gpu_alloc_system_memory_bytes", [], ts_ns, g.alloc_sys_mem_bytes.to_f64())
+    n += rec_platform(mut reg, "pacemaker_gpu_allocated_pb_bytes", [], ts_ns, g.allocated_pb_bytes.to_f64())
+    n += rec_platform(mut reg, "pacemaker_gpu_tiled_scene_bytes", [], ts_ns, g.tiled_scene_bytes.to_f64())
+    n += rec_platform(mut reg, "pacemaker_gpu_split_scene_count", [], ts_ns, g.split_scene_count.to_f64())
+    n += rec_platform(mut reg, "pacemaker_gpu_recovery_count", [], ts_ns, g.recovery_count.to_f64())
+    n
+}
+
+fn record_cgroup(mut reg: MetricRegistry, c: CgroupStat, ts_ns: u64) -> u64 {
+    let n = rec_platform(mut reg, "pacemaker_cgroup_memory_current_bytes", [], ts_ns, c.memory_current_bytes.to_f64())
+    if c.memory_max_bytes is .Some(mx) {
+        n += rec_platform(mut reg, "pacemaker_cgroup_memory_limit_bytes", [], ts_ns, mx.to_f64())
+    }
+    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_usage_seconds_total", [], ts_ns, c.cpu_usage_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_user_seconds_total", [], ts_ns, c.cpu_user_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_system_seconds_total", [], ts_ns, c.cpu_system_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_periods_total", [], ts_ns, c.cpu_nr_periods.to_f64())
+    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_throttled_total", [], ts_ns, c.cpu_nr_throttled.to_f64())
+    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_throttled_seconds_total", [], ts_ns, c.cpu_throttled_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "pacemaker_cgroup_pids_current", [], ts_ns, c.pids_current.to_f64())
+    if c.pids_max is .Some(pm) {
+        n += rec_platform(mut reg, "pacemaker_cgroup_pids_limit", [], ts_ns, pm.to_f64())
+    }
+    n
+}
+
+fn record_pressure(mut reg: MetricRegistry, p: HostPressure, ts_ns: u64) -> u64 {
+    let n = 0u64
+    if p.memory_free_pct is .Some(f) {
+        n += rec_platform(mut reg, "pacemaker_memory_free_pct", [], ts_ns, f)
+    }
+    n += rec_platform(mut reg, "pacemaker_thermal_warning_level", [], ts_ns, p.thermal_warning_level.to_f64())
+    n += rec_platform(mut reg, "pacemaker_cpu_speed_limit_pct", [], ts_ns, p.cpu_speed_limit_pct.to_f64())
+    n
+}
+
+/// Records every available platform gauge into `reg` at `ts_ns`; absent sources record nothing.
+/// Returns the number of samples the registry accepted. Label sets are bounded: only `model` on `pacemaker_gpu_info`.
+pub fn record_platform(mut reg: MetricRegistry, snap: PlatformSnapshot, ts_ns: u64) -> u64 {
+    let n = 0u64
+    if snap.gpu is .Some(g) {
+        n += record_gpu(mut reg, g, ts_ns)
+    }
+    if snap.cgroup is .Some(c) {
+        n += record_cgroup(mut reg, c, ts_ns)
+    }
+    if snap.pressure is .Some(h) {
+        n += record_pressure(mut reg, h, ts_ns)
+    }
+    n
+}
+
+/// Help text and Prometheus type for each platform family name; `None` for any other registry series.
+fn platform_meta(name: str) -> Option<(str, str)> {
+    if name == "pacemaker_gpu_info" { return .Some(("Apple GPU model (label-only info series).", "gauge")) }
+    if name == "pacemaker_gpu_device_utilization_pct" { return .Some(("GPU device utilization percentage.", "gauge")) }
+    if name == "pacemaker_gpu_renderer_utilization_pct" { return .Some(("GPU renderer utilization percentage.", "gauge")) }
+    if name == "pacemaker_gpu_tiler_utilization_pct" { return .Some(("GPU tiler utilization percentage.", "gauge")) }
+    if name == "pacemaker_gpu_in_use_system_memory_bytes" { return .Some(("GPU in-use system memory in bytes.", "gauge")) }
+    if name == "pacemaker_gpu_alloc_system_memory_bytes" { return .Some(("GPU allocated system memory in bytes.", "gauge")) }
+    if name == "pacemaker_gpu_allocated_pb_bytes" { return .Some(("GPU allocated parameter buffer size in bytes.", "gauge")) }
+    if name == "pacemaker_gpu_tiled_scene_bytes" { return .Some(("GPU tiled scene size in bytes.", "gauge")) }
+    if name == "pacemaker_gpu_split_scene_count" { return .Some(("GPU split scene count.", "gauge")) }
+    if name == "pacemaker_gpu_recovery_count" { return .Some(("GPU driver recovery count.", "gauge")) }
+    if name == "pacemaker_cgroup_memory_current_bytes" { return .Some(("cgroup v2 memory.current in bytes.", "gauge")) }
+    if name == "pacemaker_cgroup_memory_limit_bytes" { return .Some(("cgroup v2 memory.max in bytes (absent when unlimited).", "gauge")) }
+    if name == "pacemaker_cgroup_cpu_usage_seconds_total" { return .Some(("cgroup v2 total CPU time in seconds.", "counter")) }
+    if name == "pacemaker_cgroup_cpu_user_seconds_total" { return .Some(("cgroup v2 user CPU time in seconds.", "counter")) }
+    if name == "pacemaker_cgroup_cpu_system_seconds_total" { return .Some(("cgroup v2 system CPU time in seconds.", "counter")) }
+    if name == "pacemaker_cgroup_cpu_periods_total" { return .Some(("cgroup v2 CFS enforcement periods.", "counter")) }
+    if name == "pacemaker_cgroup_cpu_throttled_total" { return .Some(("cgroup v2 CFS periods throttled.", "counter")) }
+    if name == "pacemaker_cgroup_cpu_throttled_seconds_total" { return .Some(("cgroup v2 total throttled time in seconds.", "counter")) }
+    if name == "pacemaker_cgroup_pids_current" { return .Some(("cgroup v2 pids.current.", "gauge")) }
+    if name == "pacemaker_cgroup_pids_limit" { return .Some(("cgroup v2 pids.max (absent when unlimited).", "gauge")) }
+    if name == "pacemaker_memory_free_pct" { return .Some(("System-wide free memory percentage (memory_pressure).", "gauge")) }
+    if name == "pacemaker_thermal_warning_level" { return .Some(("Thermal warning level (0 = none recorded).", "gauge")) }
+    if name == "pacemaker_cpu_speed_limit_pct" { return .Some(("CPU speed limit percentage from pmset thermal state.", "gauge")) }
+    .None
+}
+
+/// Renders the platform series recorded at `ts_ns` as Prometheus text; returns `(body, series_count)`.
+/// Reads each registry series' latest point, so only values from the pass at `ts_ns` are emitted: a series
+/// absent from the latest snapshot (e.g. memory limit removed) is not re-exposed from an older sample.
+pub fn render_platform_prom(reg: MetricRegistry, ts_ns: u64) -> (str, u64) {
+    let buf = ""
+    let n = 0u64
+    for i in 0..reg.keys.len() {
+        let key = reg.keys[i].clone()
+        let name = key.split("{")[0].clone()
+        if platform_meta(name) is .Some((help, kind)) {
+            if reg.rings[i].latest() is .Some(p) {
+                if p.ts_ns == ts_ns {
+                    buf.push("# HELP ${name} ${help}\n# TYPE ${name} ${kind}\n${key} ${p.value}\n")
+                    n += 1u64
+                }
+            }
+        }
+    }
+    (buf, n)
+}
