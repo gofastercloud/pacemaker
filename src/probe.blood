@@ -187,10 +187,39 @@ pub fn probe_static_host_facts() -> StaticHostFacts needs { std.sys.Process, std
     parse_macos_static_facts(raw)
 }
 
+/// Zero-fork-first variant of `probe_static_host_facts` backed by `NativeOsCalls`.
+pub fn probe_static_host_facts_native() -> StaticHostFacts needs { std.sys.Process, std.sys.Clock, NativeOsCalls } {
+    if std.os.target() == .Linux {
+        return StaticHostFacts { cpu_cores: 0u64, mem_bytes: 0u64 }
+    }
+    if native_macos_static_facts() is .Some(facts) {
+        return facts
+    }
+    probe_static_host_facts()
+}
+
+/// Collects mount capacity stats via bounded `df -k --`.
 pub fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
     let out = Vec.new<MountStat>()
     for i in 0..watch_mounts.len() {
         let mp = watch_mounts[i]
+        let raw = run_cmd_stdout("df", ["-k", "--", mp.clone()])?
+        if parse_df_k(raw, mp) is .Some(ms) {
+            out.push(ms)
+        }
+    }
+    out
+}
+
+/// Zero-fork-first variant of `collect_mounts` using `statvfs(2)` with bounded `df -k --` fallback.
+pub fn collect_mounts_native(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock, NativeOsCalls } fails { PacemakerError } {
+    let out = Vec.new<MountStat>()
+    for i in 0..watch_mounts.len() {
+        let mp = watch_mounts[i]
+        if native_statvfs(mp) is .Some(ms) {
+            out.push(ms)
+            continue
+        }
         let raw = run_cmd_stdout("df", ["-k", "--", mp.clone()])?
         if parse_df_k(raw, mp) is .Some(ms) {
             out.push(ms)
@@ -226,97 +255,182 @@ priv fn probe_current_uid_opt() -> Option<u32> needs { std.sys.Unix, std.sys.Fs 
     (try { current_uid_checked()? }).ok()
 }
 
+/// Builds a Linux `SystemSnapshot` from bounded `/proc` reads (zero forks).
+priv fn collect_linux_snapshot(
+    now_ns: u64,
+    move mounts: Vec<MountStat>,
+    move dirs: Vec<DirStat>,
+    move procs: Vec<ProcStat>,
+    prev_cpu: std.sync.Mutex<CpuTicks>,
+) -> SystemSnapshot needs { std.sys.Fs } {
+    let load_raw = read_text_bounded("/proc/loadavg", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let (l1, l5, l15) = parse_proc_loadavg(load_raw)
+    let threads_max_raw = read_text_bounded("/proc/sys/kernel/threads-max", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let proc_cap = ProcCapacity {
+        scope: .SystemThreads,
+        count: parse_proc_loadavg_threads(load_raw),
+        limit: parse_proc_limit_u64(threads_max_raw),
+    }
+    let mem_raw = read_text_bounded("/proc/meminfo", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let mem = parse_proc_meminfo(mem_raw)
+    let stat_raw = read_text_bounded("/proc/stat", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let (ticks, cores) = parse_proc_stat(stat_raw)
+    let prev_ticks = prev_cpu.with { mut p =>
+        let old = p
+        if ticks.total > 0u64 {
+            p = ticks
+        }
+        old
+    }
+    let psi_raw = read_text_bounded("/proc/pressure/memory", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+    let psi = parse_psi_some_avg10(psi_raw)
+    let cpu_pct = linux_cpu_pct_step(prev_ticks, ticks)
+    SystemSnapshot {
+        ts_ns: now_ns,
+        os_name: "linux",
+        cpu_cores: cores,
+        load_1m: l1,
+        load_5m: l5,
+        load_15m: l15,
+        cpu_busy_pct: cpu_pct,
+        mem_total_mib: mem.total_mib,
+        mem_avail_mib: mem.avail_mib,
+        mem_free_pct: mem.free_pct,
+        swap_used_pct: mem.swap_used_pct,
+        psi_mem_some_avg10: psi,
+        mounts: mounts,
+        dirs: dirs,
+        procs: procs,
+        proc_capacity: .Some(proc_cap),
+    }
+}
+
+/// Builds a macOS `SystemSnapshot` preferring any supplied native readings and falling back
+/// to bounded `sysctl`/`vm_stat` subprocesses for any `.None` field.
+priv fn collect_macos_snapshot_with(
+    now_ns: u64,
+    facts: StaticHostFacts,
+    move mounts: Vec<MountStat>,
+    move dirs: Vec<DirStat>,
+    move procs: Vec<ProcStat>,
+    uid_proc_count: Option<u64>,
+    loads_opt: Option<(f64, f64, f64)>,
+    limit_opt: Option<u64>,
+    mem_opt: Option<MemSummary>,
+) -> SystemSnapshot needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+    let cores = if facts.cpu_cores == 0u64 { 1u64 } else { facts.cpu_cores }
+    let mem_bytes = facts.mem_bytes
+    let l1 = 0.0
+    let l5 = 0.0
+    let l15 = 0.0
+    let max_proc_uid: Option<u64> = limit_opt
+    let mem = MemSummary { total_mib: 0u64, avail_mib: 0u64, free_pct: 0.0, swap_used_pct: 0.0 }
+
+    if loads_opt is .Some((nl1, nl5, nl15)) && limit_opt.is_some() && mem_opt is .Some(nmem) {
+        l1 = nl1
+        l5 = nl5
+        l15 = nl15
+        mem = nmem
+    } else {
+        let sysctl_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg", "vm.swapusage", "kern.maxprocperuid"])?
+        let ((fl1, fl5, fl15), swap_raw, fb_limit) = parse_macos_sysctl_batch_cap(sysctl_raw)
+        if loads_opt is .Some((nl1, nl5, nl15)) {
+            l1 = nl1
+            l5 = nl5
+            l15 = nl15
+        } else {
+            l1 = fl1
+            l5 = fl5
+            l15 = fl15
+        }
+        if max_proc_uid.is_none() {
+            max_proc_uid = fb_limit
+        }
+        if mem_opt is .Some(nmem) {
+            mem = nmem
+        } else {
+            let vm_raw = run_cmd_stdout("vm_stat", [])?
+            mem = parse_macos_vm_stat(vm_raw, mem_bytes, swap_raw)
+        }
+    }
+    let proc_cap = ProcCapacity {
+        scope: .PerUidProcs,
+        count: uid_proc_count,
+        limit: max_proc_uid,
+    }
+    let cpu_pct = if cores > 0u64 {
+        let raw_pct = (l1 * 100.0) / cores.to_f64()
+        if raw_pct > 100.0 { 100.0 } else { raw_pct }
+    } else {
+        0.0
+    }
+    SystemSnapshot {
+        ts_ns: now_ns,
+        os_name: "macos",
+        cpu_cores: if cores == 0u64 { 1u64 } else { cores },
+        load_1m: l1,
+        load_5m: l5,
+        load_15m: l15,
+        cpu_busy_pct: cpu_pct,
+        mem_total_mib: mem.total_mib,
+        mem_avail_mib: mem.avail_mib,
+        mem_free_pct: mem.free_pct,
+        swap_used_pct: mem.swap_used_pct,
+        psi_mem_some_avg10: 0.0,
+        mounts: mounts,
+        dirs: dirs,
+        procs: procs,
+        proc_capacity: .Some(proc_cap),
+    }
+}
+
 /// Production `ProbeBackend` supporting direct Linux `/proc` and lightweight macOS `sysctl`/`vm_stat`.
+/// Kept free of `NativeOsCalls` so callers outside owned files (`src/main.blood`, `src/probe_tests.blood`,
+/// `src/probe_platform_tests.blood`) remain compatible; use `NativeSystemProbe` for zero-fork FFI probes.
 pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix } {
     let facts: StaticHostFacts = probe_static_host_facts()
     let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
 
     fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
-        let target = std.os.target()
         let mounts = collect_mounts(cfg.watch_mounts.view_of())?
         let dirs = collect_dirs(cfg.dir_budgets.view_of())?
         let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
+        if std.os.target() == .Linux {
+            return collect_linux_snapshot(now_ns, move mounts, move dirs, move procs, prev_cpu)
+        }
+        collect_macos_snapshot_with(now_ns, facts, move mounts, move dirs, move procs, uid_proc_count, .None, .None, .None)?
+    }
+}
 
-        if target == .Linux {
-            let load_raw = read_text_bounded("/proc/loadavg", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
-            let (l1, l5, l15) = parse_proc_loadavg(load_raw)
-            let threads_max_raw = read_text_bounded("/proc/sys/kernel/threads-max", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
-            let proc_cap = ProcCapacity {
-                scope: .SystemThreads,
-                count: parse_proc_loadavg_threads(load_raw),
-                limit: parse_proc_limit_u64(threads_max_raw),
-            }
-            let mem_raw = read_text_bounded("/proc/meminfo", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
-            let mem = parse_proc_meminfo(mem_raw)
-            let stat_raw = read_text_bounded("/proc/stat", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
-            let (ticks, cores) = parse_proc_stat(stat_raw)
-            let prev_ticks = prev_cpu.with { mut p =>
-                let old = p
-                if ticks.total > 0u64 {
-                    p = ticks
-                }
-                old
-            }
-            let psi_raw = read_text_bounded("/proc/pressure/memory", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
-            let psi = parse_psi_some_avg10(psi_raw)
-            let cpu_pct = linux_cpu_pct_step(prev_ticks, ticks)
-            return SystemSnapshot {
-                ts_ns: now_ns,
-                os_name: "linux",
-                cpu_cores: cores,
-                load_1m: l1,
-                load_5m: l5,
-                load_15m: l15,
-                cpu_busy_pct: cpu_pct,
-                mem_total_mib: mem.total_mib,
-                mem_avail_mib: mem.avail_mib,
-                mem_free_pct: mem.free_pct,
-                swap_used_pct: mem.swap_used_pct,
-                psi_mem_some_avg10: psi,
-                mounts: mounts,
-                dirs: dirs,
-                procs: procs,
-                proc_capacity: .Some(proc_cap),
-            }
-        }
+/// Zero-fork-first `ProbeBackend` using `NativeOsCalls` (`statvfs`, `getloadavg`, `sysctlbyname`,
+/// `mach_host_self`, `host_statistics64`) with fail-closed `.None` fallback to bounded subprocesses.
+pub layer NativeSystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, NativeOsCalls } {
+    let facts: StaticHostFacts = probe_static_host_facts_native()
+    let my_uid: Option<u32> = probe_current_uid_opt()
+    let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
 
-        // macOS native lightweight probes (single batched sysctl fork/tick; reuses boot facts)
-        let sysctl_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg", "vm.swapusage", "kern.maxprocperuid"])?
-        let ((l1, l5, l15), swap_raw, max_proc_uid) = parse_macos_sysctl_batch_cap(sysctl_raw)
-        let proc_cap = ProcCapacity {
-            scope: .PerUidProcs,
-            count: uid_proc_count,
-            limit: max_proc_uid,
+    fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+        let mounts = collect_mounts_native(cfg.watch_mounts.view_of())?
+        let dirs = collect_dirs(cfg.dir_budgets.view_of())?
+        let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
+        if std.os.target() == .Linux {
+            return collect_linux_snapshot(now_ns, move mounts, move dirs, move procs, prev_cpu)
         }
-        let cores = if facts.cpu_cores == 0u64 { 1u64 } else { facts.cpu_cores }
-        let mem_bytes = facts.mem_bytes
-        let vm_raw = run_cmd_stdout("vm_stat", [])?
-        let mem = parse_macos_vm_stat(vm_raw, mem_bytes, swap_raw)
-        let cpu_pct = if cores > 0u64 {
-            let raw_pct = (l1 * 100.0) / cores.to_f64()
-            if raw_pct > 100.0 { 100.0 } else { raw_pct }
-        } else {
-            0.0
-        }
-        SystemSnapshot {
-            ts_ns: now_ns,
-            os_name: "macos",
-            cpu_cores: if cores == 0u64 { 1u64 } else { cores },
-            load_1m: l1,
-            load_5m: l5,
-            load_15m: l15,
-            cpu_busy_pct: cpu_pct,
-            mem_total_mib: mem.total_mib,
-            mem_avail_mib: mem.avail_mib,
-            mem_free_pct: mem.free_pct,
-            swap_used_pct: mem.swap_used_pct,
-            psi_mem_some_avg10: 0.0,
-            mounts: mounts,
-            dirs: dirs,
-            procs: procs,
-            proc_capacity: .Some(proc_cap),
-        }
+        let loads_opt = native_getloadavg()
+        let limit_opt = native_macos_maxprocperuid()
+        let mem_opt = native_macos_mem(facts.mem_bytes)
+        collect_macos_snapshot_with(
+            now_ns,
+            facts,
+            move mounts,
+            move dirs,
+            move procs,
+            uid_proc_count,
+            loads_opt,
+            limit_opt,
+            mem_opt,
+        )?
     }
 }
 

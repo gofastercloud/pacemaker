@@ -1,0 +1,347 @@
+/// Zero-fork native OS probes (`statvfs`, `getloadavg`, `sysctlbyname`, `mach_host_self`, `host_statistics64`)
+/// with strict fail-closed decoders so callers can safely fall back to bounded subprocesses.
+namespace pacemaker
+
+/// Read-only libc/Mach FFI surface matching the owner-approved symbols in `package.blood`.
+extern service NativeOsCalls {
+    fn statvfs(path: std.ffi.CStr, @ptr mut buf: [u8]) -> i32 = "statvfs";
+    fn sysctlbyname(
+        name: std.ffi.CStr,
+        @ptr mut oldp: [u8],
+        @ptr mut oldlenp: [u64],
+        newp: Option<std.ffi.Ptr<u8>>,
+        newlen: u64,
+    ) -> i32 = "sysctlbyname";
+    fn mach_host_self() -> u32 = "mach_host_self";
+    fn host_statistics64(
+        host_priv: u32,
+        flavor: i32,
+        @ptr mut out: [u8],
+        @ptr mut count: [u32],
+    ) -> i32 = "host_statistics64";
+    fn getloadavg(@ptr mut loadavg: [f64], nelem: i32) -> i32 = "getloadavg";
+}
+
+/// Generous zeroed buffer size covering macOS (64 B) and Linux 64-bit (112 B) `struct statvfs`.
+const STATVFS_BUF_LEN: u64 = 256u64
+/// Darwin `HOST_VM_INFO64` flavour constant.
+const HOST_VM_INFO64: i32 = 4i32
+/// Darwin `HOST_VM_INFO64_COUNT` (`sizeof(vm_statistics64_data_t) / sizeof(natural_t)`).
+const HOST_VM_INFO64_COUNT: u32 = 104u32
+/// Darwin `sizeof(vm_statistics64_data_t)`.
+const VM_STAT64_BUF_LEN: u64 = 416u64
+/// Minimum byte length needed to read `free`, `inactive`, `purgeable`, and `speculative` counts.
+const VM_STAT64_MIN_BYTES: u64 = 96u64
+/// Minimum `natural_t` word count corresponding to `VM_STAT64_MIN_BYTES`.
+const VM_STAT64_MIN_WORDS: u32 = 24u32
+/// Darwin `sizeof(struct xsw_usage)`.
+const XSW_USAGE_BUF_LEN: u64 = 32u64
+
+/// Keeps an FFI output buffer alive until the end of the enclosing scope.
+priv fn keep<T>(_v: T) {}
+
+/// Reads a little-endian `u32` from `buf` at byte offset `off`; `.None` if out of bounds.
+pub fn read_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if buf.len() < 4u64 || off > buf.len() - 4u64 {
+        return .None
+    }
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32() << 8u32
+    let b2 = buf[off + 2u64].to_u32() << 16u32
+    let b3 = buf[off + 3u64].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+/// Reads a little-endian `u64` from `buf` at byte offset `off`; `.None` if out of bounds.
+pub fn read_u64_le(buf: [u8], off: u64) -> Option<u64> {
+    if buf.len() < 8u64 || off > buf.len() - 8u64 {
+        return .None
+    }
+    let .Some(lo) = read_u32_le(buf, off) else {
+        return .None
+    }
+    let .Some(hi) = read_u32_le(buf, off + 4u64) else {
+        return .None
+    }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+/// Overflow-safe conversion of `(blocks, frsize)` bytes into KiB.
+priv fn blocks_to_kib(blocks: u64, frsize: u64) -> u64 {
+    if frsize >= 1024u64 && (frsize % 1024u64) == 0u64 {
+        return blocks * (frsize / 1024u64)
+    }
+    let whole = (blocks / 1024u64) * frsize
+    let rem = ((blocks % 1024u64) * frsize) / 1024u64
+    whole + rem
+}
+
+/// Decodes a raw `struct statvfs` buffer for macOS or 64-bit Linux into a `MountStat`.
+pub fn decode_statvfs_blocks(buf: [u8], target: std.os.Os, mount_point: str) -> Option<MountStat> {
+    let .Some(bsize) = read_u64_le(buf, 0u64) else {
+        return .None
+    }
+    let .Some(frsize_raw) = read_u64_le(buf, 8u64) else {
+        return .None
+    }
+    let frsize = if frsize_raw > 0u64 { frsize_raw } else { bsize }
+    if frsize == 0u64 {
+        return .None
+    }
+    let blocks: u64 = 0u64
+    let bavail: u64 = 0u64
+    if target == .MacOs {
+        if buf.len() < 64u64 {
+            return .None
+        }
+        let .Some(bl) = read_u32_le(buf, 16u64) else { return .None }
+        let .Some(ba) = read_u32_le(buf, 24u64) else { return .None }
+        blocks = bl.to_u64()
+        bavail = ba.to_u64()
+    } else if target == .Linux {
+        if buf.len() < 40u64 {
+            return .None
+        }
+        let .Some(bl) = read_u64_le(buf, 16u64) else { return .None }
+        let .Some(ba) = read_u64_le(buf, 32u64) else { return .None }
+        blocks = bl
+        bavail = ba
+    } else {
+        return .None
+    }
+    let total_kib = blocks_to_kib(blocks, frsize)
+    let avail_kib = blocks_to_kib(bavail, frsize)
+    let free_pct = if total_kib > 0u64 {
+        (avail_kib.to_f64() * 100.0) / total_kib.to_f64()
+    } else {
+        0.0
+    }
+    .Some(MountStat {
+        mount_point: mount_point.clone(),
+        total_kib: total_kib,
+        avail_kib: avail_kib,
+        free_pct: free_pct,
+    })
+}
+
+/// Decodes a Darwin `struct xsw_usage` (32 bytes) into `(total_bytes, used_bytes)`.
+/// Fails closed to `.None` when truncated or internally inconsistent (`used > total`).
+pub fn decode_swap_usage(buf: [u8], actual_len: u64) -> Option<(u64, u64)> {
+    if actual_len < XSW_USAGE_BUF_LEN || buf.len() < XSW_USAGE_BUF_LEN {
+        return .None
+    }
+    let .Some(total) = read_u64_le(buf, 0u64) else {
+        return .None
+    }
+    let .Some(used) = read_u64_le(buf, 16u64) else {
+        return .None
+    }
+    if used > total {
+        return .None
+    }
+    .Some((total, used))
+}
+
+/// Decodes a scalar sysctl integer returned as either a non-negative `i32` (4 B) or `u64` (8 B).
+pub fn decode_sysctl_u64(buf: [u8], actual_len: u64) -> Option<u64> {
+    if actual_len == 4u64 {
+        let .Some(v) = read_u32_le(buf, 0u64) else {
+            return .None
+        }
+        // Reject negative signed 32-bit values returned by int sysctls.
+        if v >= 2147483648u32 {
+            return .None
+        }
+        return .Some(v.to_u64())
+    }
+    if actual_len == 8u64 {
+        return read_u64_le(buf, 0u64)
+    }
+    .None
+}
+
+/// Decodes a Darwin `vm_statistics64_data_t` buffer into a `MemSummary` matching `parse_macos.blood`.
+/// In XNU, `free_count` already includes `speculative_count`, so `Pages free` is
+/// `free_count - speculative_count`. Overlapping `external_page_count` (offset 136) is NOT added.
+pub fn decode_macos_vm_stat64(
+    buf: [u8],
+    page_size: u64,
+    total_mem_bytes: u64,
+    swap_total: u64,
+    swap_used: u64,
+) -> Option<MemSummary> {
+    if buf.len() < VM_STAT64_MIN_BYTES || page_size == 0u64 {
+        return .None
+    }
+    let .Some(free_raw) = read_u32_le(buf, 0u64) else { return .None }
+    let .Some(inactive_raw) = read_u32_le(buf, 8u64) else { return .None }
+    let .Some(purgeable_raw) = read_u32_le(buf, 88u64) else { return .None }
+    let .Some(spec_raw) = read_u32_le(buf, 92u64) else { return .None }
+
+    let free_count = free_raw.to_u64()
+    let spec_count = spec_raw.to_u64()
+    let pages_free = if free_count >= spec_count { free_count - spec_count } else { 0u64 }
+    .Some(macos_mem_from_pages(
+        pages_free,
+        inactive_raw.to_u64(),
+        spec_count,
+        purgeable_raw.to_u64(),
+        page_size,
+        total_mem_bytes,
+        swap_total.to_f64(),
+        swap_used.to_f64(),
+    ))
+}
+
+/// Combines decoded `vm_statistics64` bytes with an optional raw `vm.swapusage` buffer.
+/// Fails closed to `.None` whenever `swap_opt` is absent or `decode_swap_usage` fails.
+pub fn combine_native_macos_mem(
+    vm_buf: [u8],
+    page_size: u64,
+    total_mem_bytes: u64,
+    swap_opt: Option<Vec<u8>>,
+) -> Option<MemSummary> {
+    let .Some(swap_buf) = swap_opt else {
+        return .None
+    }
+    let .Some((swap_total, swap_used)) = decode_swap_usage(swap_buf.view_of(), swap_buf.len()) else {
+        return .None
+    }
+    decode_macos_vm_stat64(vm_buf, page_size, total_mem_bytes, swap_total, swap_used)
+}
+
+/// Queries filesystem capacity for `path` directly via POSIX `statvfs(2)` (zero forks).
+pub fn native_statvfs(path: str) -> Option<MountStat> needs { NativeOsCalls } {
+    if path.is_empty() {
+        return .None
+    }
+    let target = std.os.target()
+    if target != .MacOs && target != .Linux {
+        return .None
+    }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        let buf = Vec.filled<u8>(STATVFS_BUF_LEN, 0u8)
+        let rc = NativeOsCalls.statvfs(cpath, mut buf)
+        defer keep(buf)
+        if rc != 0i32 {
+            return .None
+        }
+        decode_statvfs_blocks(buf.view_of(), target, path)
+    }
+}
+
+/// Queries 1m/5m/15m load averages directly via `getloadavg(3)` (zero forks).
+pub fn native_getloadavg() -> Option<(f64, f64, f64)> needs { NativeOsCalls } {
+    let loads = Vec.filled<f64>(3u64, 0.0)
+    let n = NativeOsCalls.getloadavg(mut loads, 3i32)
+    defer keep(loads)
+    if n != 3i32 {
+        return .None
+    }
+    let l1 = loads[0]
+    let l5 = loads[1]
+    let l15 = loads[2]
+    // Reject NaN or negative readings.
+    if !(l1 >= 0.0 && l5 >= 0.0 && l15 >= 0.0) {
+        return .None
+    }
+    .Some((l1, l5, l15))
+}
+
+/// Reads a bounded sysctl value by name via `sysctlbyname(3)` (zero forks).
+pub fn native_sysctl_bytes(name: str, buf_cap: u64) -> Option<Vec<u8>> needs { NativeOsCalls } {
+    if name.is_empty() || buf_cap == 0u64 {
+        return .None
+    }
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return .None }
+        let buf = Vec.filled<u8>(buf_cap, 0u8)
+        let len_buf = [buf_cap]
+        let rc = NativeOsCalls.sysctlbyname(cname, mut buf, mut len_buf, .None, 0u64)
+        defer keep(buf)
+        defer keep(len_buf)
+        if rc != 0i32 {
+            return .None
+        }
+        let actual_len = len_buf[0]
+        if actual_len == 0u64 || actual_len > buf_cap {
+            return .None
+        }
+        let out = Vec.with_capacity<u8>(actual_len)
+        for i in 0..actual_len {
+            out.push(buf[i])
+        }
+        .Some(out)
+    }
+}
+
+/// Reads a non-negative integer sysctl via `sysctlbyname(3)` (zero forks).
+pub fn native_sysctl_u64(name: str) -> Option<u64> needs { NativeOsCalls } {
+    let .Some(bytes) = native_sysctl_bytes(name, 8u64) else {
+        return .None
+    }
+    decode_sysctl_u64(bytes.view_of(), bytes.len())
+}
+
+/// Queries macOS static host facts (`hw.ncpu`, `hw.memsize`) directly via `sysctlbyname(3)`.
+pub fn native_macos_static_facts() -> Option<StaticHostFacts> needs { NativeOsCalls } {
+    if std.os.target() != .MacOs {
+        return .None
+    }
+    let .Some(cores) = native_sysctl_u64("hw.ncpu") else {
+        return .None
+    }
+    let .Some(mem_bytes) = native_sysctl_u64("hw.memsize") else {
+        return .None
+    }
+    if cores == 0u64 || mem_bytes == 0u64 {
+        return .None
+    }
+    .Some(StaticHostFacts { cpu_cores: cores, mem_bytes: mem_bytes })
+}
+
+/// Queries macOS `kern.maxprocperuid` directly via `sysctlbyname(3)` (zero forks).
+pub fn native_macos_maxprocperuid() -> Option<u64> needs { NativeOsCalls } {
+    if std.os.target() != .MacOs {
+        return .None
+    }
+    let .Some(lim) = native_sysctl_u64("kern.maxprocperuid") else {
+        return .None
+    }
+    if lim == 0u64 {
+        return .None
+    }
+    .Some(lim)
+}
+
+/// Queries macOS memory and swap summary via `host_statistics64` and `sysctlbyname("vm.swapusage")`.
+/// Fails closed to `.None` if `hw.pagesize`, `vm.swapusage`, `decode_swap_usage`, or `host_statistics64` fails.
+pub fn native_macos_mem(total_mem_bytes: u64) -> Option<MemSummary> needs { NativeOsCalls } {
+    if std.os.target() != .MacOs || total_mem_bytes == 0u64 {
+        return .None
+    }
+    let .Some(page_size) = native_sysctl_u64("hw.pagesize") else {
+        return .None
+    }
+    if page_size == 0u64 {
+        return .None
+    }
+    let swap_opt = native_sysctl_bytes("vm.swapusage", XSW_USAGE_BUF_LEN)
+    let .Some(swap_buf) = swap_opt else {
+        return .None
+    }
+    if decode_swap_usage(swap_buf.view_of(), swap_buf.len()).is_none() {
+        return .None
+    }
+    let vm_buf = Vec.filled<u8>(VM_STAT64_BUF_LEN, 0u8)
+    let cnt = [HOST_VM_INFO64_COUNT]
+    let host = NativeOsCalls.mach_host_self()
+    let kr = NativeOsCalls.host_statistics64(host, HOST_VM_INFO64, mut vm_buf, mut cnt)
+    defer keep(vm_buf)
+    defer keep(cnt)
+    if kr != 0i32 || cnt[0] < VM_STAT64_MIN_WORDS {
+        return .None
+    }
+    combine_native_macos_mem(vm_buf.view_of(), page_size, total_mem_bytes, .Some(swap_buf))
+}

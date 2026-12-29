@@ -59,6 +59,38 @@ priv fn trim_num_punct(s: str) -> str {
     }
 }
 
+/// Computes a `MemSummary` from macOS page counts using `vm_stat` semantics:
+/// `free + inactive + speculative + purgeable` (never adding overlapping external/file-backed pages).
+pub fn macos_mem_from_pages(
+    pages_free: u64,
+    pages_inactive: u64,
+    pages_speculative: u64,
+    pages_purgeable: u64,
+    page_size: u64,
+    total_mem_bytes: u64,
+    swap_total: f64,
+    swap_used: f64,
+) -> MemSummary {
+    let avail_bytes = (pages_free + pages_inactive + pages_speculative + pages_purgeable) * page_size
+    let clamped_avail = if total_mem_bytes > 0u64 && avail_bytes > total_mem_bytes {
+        total_mem_bytes
+    } else {
+        avail_bytes
+    }
+    let free_pct = if total_mem_bytes > 0u64 {
+        (clamped_avail.to_f64() * 100.0) / total_mem_bytes.to_f64()
+    } else {
+        0.0
+    }
+    let swap_pct = if swap_total > 0.0 { (swap_used * 100.0) / swap_total } else { 0.0 }
+    MemSummary {
+        total_mib: total_mem_bytes / (1024u64 * 1024u64),
+        avail_mib: clamped_avail / (1024u64 * 1024u64),
+        free_pct: free_pct,
+        swap_used_pct: swap_pct,
+    }
+}
+
 /// Parses macOS `vm_stat` + total physical bytes (`hw.memsize`) into `MemSummary`.
 pub fn parse_macos_vm_stat(vm_stat_raw: str, total_mem_bytes: u64, swap_raw: str) -> MemSummary {
     let page_size: u64 = 16384u64
@@ -99,18 +131,6 @@ pub fn parse_macos_vm_stat(vm_stat_raw: str, total_mem_bytes: u64, swap_raw: str
         }
     }
 
-    let avail_bytes = (pages_free + pages_inactive + pages_speculative + pages_purgeable) * page_size
-    let clamped_avail = if total_mem_bytes > 0u64 && avail_bytes > total_mem_bytes {
-        total_mem_bytes
-    } else {
-        avail_bytes
-    }
-    let free_pct = if total_mem_bytes > 0u64 {
-        (clamped_avail.to_f64() * 100.0) / total_mem_bytes.to_f64()
-    } else {
-        0.0
-    }
-
     // Parse `vm.swapusage`: "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)"
     let swap_total = 0.0
     let swap_used = 0.0
@@ -122,14 +142,16 @@ pub fn parse_macos_vm_stat(vm_stat_raw: str, total_mem_bytes: u64, swap_raw: str
             swap_used = std.num.parse_f64(trim_num_punct(sw_toks[i + 2u64])) catch { _ => 0.0 }
         }
     }
-    let swap_pct = if swap_total > 0.0 { (swap_used * 100.0) / swap_total } else { 0.0 }
-
-    MemSummary {
-        total_mib: total_mem_bytes / (1024u64 * 1024u64),
-        avail_mib: clamped_avail / (1024u64 * 1024u64),
-        free_pct: free_pct,
-        swap_used_pct: swap_pct,
-    }
+    macos_mem_from_pages(
+        pages_free,
+        pages_inactive,
+        pages_speculative,
+        pages_purgeable,
+        page_size,
+        total_mem_bytes,
+        swap_total,
+        swap_used,
+    )
 }
 
 /// Parses POSIX `df -k <mount>` output (last data line) into a `MountStat`.

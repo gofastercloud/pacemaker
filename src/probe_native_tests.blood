@@ -1,0 +1,224 @@
+/// Deterministic decoder tests and live host consistency checks for `probe_native.blood`
+/// (zero wall-clock sleeps, zero `pub` items).
+namespace pacemaker
+
+priv fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn put_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    put_u32_le(mut buf, off, (v & 4294967295u64).to_u32())
+    put_u32_le(mut buf, off + 4u64, ((v >> 32u64) & 4294967295u64).to_u32())
+}
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn make_vm_stat64_fixture(
+    free_count: u32,
+    inactive_count: u32,
+    purgeable_count: u32,
+    speculative_count: u32,
+    external_page_count: u32,
+) -> Vec<u8> {
+    let buf = Vec.filled<u8>(VM_STAT64_BUF_LEN, 0u8)
+    put_u32_le(mut buf, 0u64, free_count)
+    put_u32_le(mut buf, 8u64, inactive_count)
+    put_u32_le(mut buf, 88u64, purgeable_count)
+    put_u32_le(mut buf, 92u64, speculative_count)
+    put_u32_le(mut buf, 136u64, external_page_count)
+    buf
+}
+
+priv fn make_swap_fixture(total: u64, avail: u64, used: u64) -> Vec<u8> {
+    let buf = Vec.filled<u8>(XSW_USAGE_BUF_LEN, 0u8)
+    put_u64_le(mut buf, 0u64, total)
+    put_u64_le(mut buf, 8u64, avail)
+    put_u64_le(mut buf, 16u64, used)
+    put_u32_le(mut buf, 24u64, 16384u32)
+    put_u32_le(mut buf, 28u64, 1u32)
+    buf
+}
+
+test "read_u32_le and read_u64_le guard bounds without overflowing" {
+    let buf = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut buf, 0u64, 72623859790382856u64)
+    assert(read_u64_le(buf.view_of(), 0u64) is .Some(72623859790382856u64))
+    assert(read_u32_le(buf.view_of(), 5u64) is .None)
+    assert(read_u64_le(buf.view_of(), 1u64) is .None)
+    assert(read_u32_le(buf.view_of(), 18446744073709551615u64) is .None)
+}
+
+test "decode_statvfs_blocks decodes both macOS and Linux 64-bit layouts" {
+    let mac = Vec.filled<u8>(64u64, 0u8)
+    put_u64_le(mut mac, 0u64, 1048576u64)
+    put_u64_le(mut mac, 8u64, 4096u64)
+    put_u32_le(mut mac, 16u64, 1000u32)
+    put_u32_le(mut mac, 24u64, 250u32)
+    let .Some(ms_mac) = decode_statvfs_blocks(mac.view_of(), .MacOs, "/") else {
+        assert(false)
+        return
+    }
+    assert(ms_mac.total_kib == 4000u64 && ms_mac.avail_kib == 1000u64 && ms_mac.free_pct == 25.0)
+
+    let lin = Vec.filled<u8>(112u64, 0u8)
+    put_u64_le(mut lin, 0u64, 4096u64)
+    put_u64_le(mut lin, 8u64, 4096u64)
+    put_u64_le(mut lin, 16u64, 5000000u64)
+    put_u64_le(mut lin, 32u64, 2500000u64)
+    let .Some(ms_lin) = decode_statvfs_blocks(lin.view_of(), .Linux, "/") else {
+        assert(false)
+        return
+    }
+    assert(ms_lin.total_kib == 20000000u64 && ms_lin.avail_kib == 10000000u64 && ms_lin.free_pct == 50.0)
+
+    // Truncated buffers and unsupported targets fail closed to .None.
+    let short = Vec.filled<u8>(32u64, 0u8)
+    assert(decode_statvfs_blocks(short.view_of(), .MacOs, "/") is .None)
+    assert(decode_statvfs_blocks(short.view_of(), .Linux, "/") is .None)
+    assert(decode_statvfs_blocks(mac.view_of(), .Windows, "/") is .None)
+}
+
+test "decode_swap_usage and combine_native_macos_mem fail closed on missing or invalid swap data" {
+    let valid_swap = make_swap_fixture(2147483648u64, 1610612736u64, 536870912u64)
+    let .Some((tot, used)) = decode_swap_usage(valid_swap.view_of(), valid_swap.len()) else {
+        assert(false)
+        return
+    }
+    assert(tot == 2147483648u64 && used == 536870912u64)
+
+    // Zero swap configured is valid (0 total, 0 used).
+    let zero_swap = make_swap_fixture(0u64, 0u64, 0u64)
+    assert(decode_swap_usage(zero_swap.view_of(), zero_swap.len()) is .Some((0u64, 0u64)))
+
+    // Truncated buffer or inconsistent used > total fails closed to .None.
+    let short_swap = Vec.filled<u8>(24u64, 0u8)
+    assert(decode_swap_usage(short_swap.view_of(), 24u64) is .None)
+    assert(decode_swap_usage(valid_swap.view_of(), 16u64) is .None)
+    let bad_swap = make_swap_fixture(1024u64, 0u64, 2048u64)
+    assert(decode_swap_usage(bad_swap.view_of(), bad_swap.len()) is .None)
+
+    // combine_native_macos_mem MUST return .None when swap sysctl failed (.None) or failed decoding.
+    let vm = make_vm_stat64_fixture(1000u32, 2000u32, 100u32, 200u32, 0u32)
+    let total_mem = 10000u64 * 16384u64
+    assert(combine_native_macos_mem(vm.view_of(), 16384u64, total_mem, .None) is .None)
+    assert(combine_native_macos_mem(vm.view_of(), 16384u64, total_mem, .Some(short_swap)) is .None)
+    assert(combine_native_macos_mem(vm.view_of(), 16384u64, total_mem, .Some(bad_swap)) is .None)
+
+    let .Some(ok_mem) = combine_native_macos_mem(vm.view_of(), 16384u64, total_mem, .Some(valid_swap)) else {
+        assert(false)
+        return
+    }
+    assert(ok_mem.swap_used_pct == 25.0)
+}
+
+test "decode_macos_vm_stat64 matches parse_macos_vm_stat and ignores overlapping external pages" {
+    let page_size = 16384u64
+    let total_pages = 10000u64
+    let total_bytes = total_pages * page_size
+
+    // free_count (1100) includes speculative_count (100), so vm_stat "Pages free" is 1000.
+    // external_page_count (9500) would push a broken implementation to 100% free!
+    let vm_low_ext = make_vm_stat64_fixture(1100u32, 2000u32, 500u32, 100u32, 0u32)
+    let vm_high_ext = make_vm_stat64_fixture(1100u32, 2000u32, 500u32, 100u32, 9500u32)
+    let swap_total = 2048u64 * 1024u64 * 1024u64
+    let swap_used = 512u64 * 1024u64 * 1024u64
+
+    let .Some(m_low) = decode_macos_vm_stat64(vm_low_ext.view_of(), page_size, total_bytes, swap_total, swap_used) else {
+        assert(false)
+        return
+    }
+    let .Some(m_high) = decode_macos_vm_stat64(vm_high_ext.view_of(), page_size, total_bytes, swap_total, swap_used) else {
+        assert(false)
+        return
+    }
+
+    let vm_text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1000.\nPages inactive: 2000.\nPages speculative: 100.\nPages purgeable: 500.\nFile-backed pages: 9500.\n"
+    let swap_text = "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n"
+    let fb = parse_macos_vm_stat(vm_text, total_bytes, swap_text)
+
+    assert(m_low == fb)
+    assert(m_high == fb)
+    assert(m_high.free_pct == 36.0)
+    assert(m_high.free_pct < 100.0)
+    assert(m_high.swap_used_pct == 25.0)
+}
+
+test "decode_sysctl_u64 handles 4-byte and 8-byte values and rejects invalid lengths or negatives" {
+    let b4 = Vec.filled<u8>(4u64, 0u8)
+    put_u32_le(mut b4, 0u64, 10u32)
+    assert(decode_sysctl_u64(b4.view_of(), 4u64) is .Some(10u64))
+
+    let neg = Vec.filled<u8>(4u64, 0u8)
+    put_u32_le(mut neg, 0u64, 4294967295u32)
+    assert(decode_sysctl_u64(neg.view_of(), 4u64) is .None)
+
+    let b8 = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut b8, 0u64, 34359738368u64)
+    assert(decode_sysctl_u64(b8.view_of(), 8u64) is .Some(34359738368u64))
+    assert(decode_sysctl_u64(b8.view_of(), 2u64) is .None)
+    assert(decode_sysctl_u64(b8.view_of(), 16u64) is .None)
+}
+
+test "live native probes match bounded subprocess fallbacks within drift tolerance" {
+    provide { std.sys.Host, NativeOsCalls, NativeSystemProbe } {
+        // statvfs vs df -k on /
+        let .Some(nv_root) = native_statvfs("/") else {
+            assert(false)
+            return
+        }
+        let df_raw = run_cmd_stdout("df", ["-k", "--", "/"])?
+        let .Some(fb_root) = parse_df_k(df_raw, "/") else {
+            assert(false)
+            return
+        }
+        assert(nv_root.total_kib == fb_root.total_kib)
+        assert(abs_diff_f64(nv_root.free_pct, fb_root.free_pct) <= 2.0)
+
+        // Missing path fails closed to .None.
+        assert(native_statvfs("/nonexistent/pacemaker-missing-mount-999") is .None)
+
+        // getloadavg returns finite non-negative triplet.
+        let .Some((l1, l5, l15)) = native_getloadavg() else {
+            assert(false)
+            return
+        }
+        assert(l1 >= 0.0 && l5 >= 0.0 && l15 >= 0.0)
+
+        if std.os.target() == .MacOs {
+            let .Some(nv_facts) = native_macos_static_facts() else {
+                assert(false)
+                return
+            }
+            let fb_facts = parse_macos_static_facts(run_cmd_stdout("sysctl", ["-n", "hw.ncpu", "hw.memsize"])?)
+            assert(nv_facts == fb_facts)
+
+            let .Some(nv_lim) = native_macos_maxprocperuid() else {
+                assert(false)
+                return
+            }
+            assert(nv_lim > 0u64)
+
+            let .Some(nv_mem) = native_macos_mem(nv_facts.mem_bytes) else {
+                assert(false)
+                return
+            }
+            let vm_raw = run_cmd_stdout("vm_stat", [])?
+            let sw_raw = run_cmd_stdout("sysctl", ["-n", "vm.swapusage"])?
+            let fb_mem = parse_macos_vm_stat(vm_raw, nv_facts.mem_bytes, sw_raw)
+            assert(nv_mem.total_mib == fb_mem.total_mib)
+            assert(nv_mem.free_pct > 0.0 && nv_mem.free_pct < 100.0)
+            assert(abs_diff_f64(nv_mem.free_pct, fb_mem.free_pct) <= 10.0)
+            assert(abs_diff_f64(nv_mem.swap_used_pct, fb_mem.swap_used_pct) <= 10.0)
+        }
+
+        // End-to-end NativeSystemProbe collect returns valid snapshot.
+        let cfg = PacemakerConfig.defaults()
+        let snap_res = try { ProbeBackend.collect(cfg, 42u64)? }
+        assert(snap_res is .Ok(s) && s.ts_ns == 42u64 && s.cpu_cores >= 1u64 && s.mem_total_mib > 0u64)
+    }
+}
