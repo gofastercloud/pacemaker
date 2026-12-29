@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bordersquirrel-telltale-client"
+version = "0.2.0"
+description = "Zero-dependency Python client for the Telltale Local & Prometheus API."
+readme = "../README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.urls]
+Homepage = "https://telltale.bordersquirrel.io"
+
+[tool.setuptools]
+py-modules = ["telltale_client"]
