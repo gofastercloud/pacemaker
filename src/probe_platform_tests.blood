@@ -259,3 +259,135 @@ test "poll_once_into records platform gauges into the caller's MetricRegistry" {
         srv.close()
     }
 }
+
+test "load_per_core and proc capacity parsers handle macOS and Linux fixtures cleanly" {
+    assert(compute_load_per_core(6.0, 4u64) == 1.5)
+    assert(compute_load_per_core(2.0, 0u64) == 2.0)
+
+    assert(parse_proc_limit_u64("5333\n") == .Some(5333u64))
+    assert(parse_proc_limit_u64("0\n") is .None)
+    assert(parse_proc_limit_u64("bad\n") is .None)
+    assert(parse_proc_limit_u64("") is .None)
+
+    assert(parse_proc_loadavg_threads("2.50 1.75 1.25 2/412 12345\n") == .Some(412u64))
+    assert(parse_proc_loadavg_threads("2.50 1.75 1.25 0/0 12345\n") is .None)
+    assert(parse_proc_loadavg_threads("2.50 1.75 1.25\n") is .None)
+
+    let batch3 = "{ 4.50 3.25 2.00 }\ntotal = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n5333\n"
+    let ((l1, l5, l15), swap3, lim3) = parse_macos_sysctl_batch_cap(batch3)
+    assert(l1 == 4.5 && l5 == 3.25 && l15 == 2.0)
+    assert(swap3.contains("total = 2048.00M"))
+    assert(lim3 == .Some(5333u64))
+
+    let batch2 = "{ 1.00 1.00 1.00 }\ntotal = 1024.00M  used = 256.00M  free = 768.00M\n"
+    let (_, _, lim2) = parse_macos_sysctl_batch_cap(batch2)
+    assert(lim2 is .None)
+}
+
+test "parse_ps_uid_and_filtered preserves per-UID scope parity and rejects missing UID" {
+    let ps_raw = "  UID   PID  %CPU   RSS COMM\n    0     1   0.3 20176 /sbin/launchd\n  501   306   1.5 51200 /usr/bin/jugular\n  501   307   0.0  1024 /bin/sleep\n  502   400   0.0  2048 /usr/bin/other\n"
+    let (procs, count_501) = parse_ps_uid_and_filtered(ps_raw, ["jugular"], .Some(501u32))
+    assert(procs.len() == 1u64 && procs[0].pid == 306u64 && procs[0].rss_kib == 51200u64)
+    // Counts only UID 501 processes (2), NOT system-wide (4).
+    assert(count_501 == .Some(2u64))
+
+    let (procs_none, count_none) = parse_ps_uid_and_filtered(ps_raw, ["jugular"], .None)
+    assert(procs_none.len() == 1u64)
+    assert(count_none is .None)
+
+    let (empty_procs, empty_count) = parse_ps_uid_and_filtered("  UID   PID  %CPU   RSS COMM\n", ["jugular"], .Some(501u32))
+    assert(empty_procs.is_empty() && empty_count is .None)
+}
+
+test "compute_proc_pressure_pct never fails open as zero when count or limit is missing" {
+    let full = ProcCapacity { scope: .PerUidProcs, count: .Some(1000u64), limit: .Some(4000u64) }
+    assert(compute_proc_pressure_pct(full) == .Some(25.0))
+    let over = ProcCapacity { scope: .SystemThreads, count: .Some(1200u64), limit: .Some(1000u64) }
+    assert(compute_proc_pressure_pct(over) == .Some(120.0))
+    assert(compute_proc_pressure_pct(ProcCapacity { scope: .PerUidProcs, count: .None, limit: .Some(5333u64) }) is .None)
+    assert(compute_proc_pressure_pct(ProcCapacity { scope: .PerUidProcs, count: .Some(10u64), limit: .None }) is .None)
+    assert(compute_proc_pressure_pct(ProcCapacity { scope: .PerUidProcs, count: .Some(10u64), limit: .Some(0u64) }) is .None)
+}
+
+test "record_snapshot and MetricsExporter propagate proc_capacity and omit unavailable count" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let snap_full = SystemSnapshot {
+        ts_ns: 10u64, os_name: "macos", cpu_cores: 4u64,
+        load_1m: 6.0, load_5m: 4.0, load_15m: 2.0, cpu_busy_pct: 50.0,
+        mem_total_mib: 16384u64, mem_avail_mib: 8192u64, mem_free_pct: 50.0,
+        swap_used_pct: 10.0, psi_mem_some_avg10: 0.0,
+        mounts: [], dirs: [], procs: [],
+        proc_capacity: .Some(ProcCapacity { scope: .PerUidProcs, count: .Some(500u64), limit: .Some(2000u64) }),
+    }
+    record_snapshot(mut st, snap_full)
+    assert(st.registry.recent("host_load_per_core", [], 1u64)[0].value == 1.5)
+    assert(st.registry.recent("host_proc_count", [], 1u64)[0].value == 500.0)
+    assert(st.registry.recent("host_proc_limit", [], 1u64)[0].value == 2000.0)
+    assert(st.registry.recent("host_proc_pressure_pct", [], 1u64)[0].value == 25.0)
+
+    let exp = MetricsExporter.new(4u64)
+    let r_full = exp.update(snap_full)
+    assert(r_full.body.contains("pacemaker_load_per_core 1.5\n"))
+    assert(r_full.body.contains("pacemaker_proc_count 500\n"))
+    assert(r_full.body.contains("pacemaker_proc_limit 2000\n"))
+    assert(r_full.body.contains("pacemaker_proc_pressure_pct 25.0\n"))
+
+    let st2 = ApiState.new(MetricRegistry.with_defaults())
+    let snap_no_count = SystemSnapshot { proc_capacity: .Some(ProcCapacity { scope: .PerUidProcs, count: .None, limit: .Some(5333u64) }), ..snap_full }
+    record_snapshot(mut st2, snap_no_count)
+    assert(st2.registry.slot_of("host_load_per_core", []) is .Some(_))
+    assert(st2.registry.slot_of("host_proc_limit", []) is .Some(_))
+    assert(st2.registry.slot_of("host_proc_count", []) is .None)
+    assert(st2.registry.slot_of("host_proc_pressure_pct", []) is .None)
+
+    let r_no_count = exp.update(snap_no_count)
+    assert(r_no_count.body.contains("pacemaker_load_per_core 1.5\n"))
+    assert(r_no_count.body.contains("pacemaker_proc_limit 5333\n"))
+    assert(!r_no_count.body.contains("pacemaker_proc_count"))
+    assert(!r_no_count.body.contains("pacemaker_proc_pressure_pct"))
+}
+
+test "SystemProbe proc_capacity enforces scope parity on live host" {
+    provide { std.sys.Host, SystemProbe } {
+        let cfg = PacemakerConfig.defaults()
+        let empty_snap = try { ProbeBackend.collect(cfg, 100u64)? }
+        let .Ok(s0) = empty_snap else { assert(false); return }
+        let .Some(cap0) = s0.proc_capacity else { assert(false); return }
+        if std.os.target() == .Linux {
+            assert(cap0.scope == .SystemThreads)
+            assert(cap0.count is .Some(c) && c > 0u64)
+            assert(cap0.limit is .Some(l) && l > 0u64)
+        } else {
+            // Empty proc_prefixes on macOS must NOT fork ps or report count=0.
+            assert(cap0.scope == .PerUidProcs)
+            assert(cap0.count is .None)
+            assert(cap0.limit is .Some(l) && l > 0u64)
+
+            // Non-empty proc_prefixes reuses the single ps fork and counts only current UID.
+            let cfg_ps = PacemakerConfig.defaults()
+            cfg_ps.proc_prefixes.push("launchd")
+            let ps_snap = try { ProbeBackend.collect(cfg_ps, 101u64)? }
+            let .Ok(s1) = ps_snap else { assert(false); return }
+            let .Some(cap1) = s1.proc_capacity else { assert(false); return }
+            assert(cap1.scope == .PerUidProcs)
+            let .Some(my_count) = cap1.count else { assert(false); return }
+            assert(my_count > 0u64)
+            let all_raw = run_cmd_stdout("ps", ["-eo", "uid"]) catch { _ => "" }
+            let all_lines = all_raw.lines()
+            let total_procs = if all_lines.len() > 1u64 { all_lines.len() - 1u64 } else { 0u64 }
+            let my_uid = current_uid()
+            let expected_uid = 0u64
+            for i in 1..all_lines.len() {
+                if (std.num.parse_u64(all_lines[i].trim()) catch { _ => my_uid.to_u64() + 1u64 }) == my_uid.to_u64() {
+                    expected_uid += 1u64
+                }
+            }
+            // Scope parity: count matches current UID within spawn drift, never system-wide total when root exists.
+            let diff = if my_count >= expected_uid { my_count - expected_uid } else { expected_uid - my_count }
+            assert(diff <= 32u64)
+            if total_procs > expected_uid {
+                assert(my_count < total_procs)
+            }
+        }
+    }
+}

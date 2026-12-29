@@ -293,3 +293,107 @@ pub fn render_platform_prom(reg: MetricRegistry, ts_ns: u64) -> (str, u64) {
     }
     (buf, names.len())
 }
+
+/// Computes `load_1m / max(cpu_cores, 1)`.
+pub fn compute_load_per_core(load_1m: f64, cpu_cores: u64) -> f64 {
+    let cores = if cpu_cores == 0u64 { 1u64 } else { cpu_cores }
+    load_1m / cores.to_f64()
+}
+
+/// Computes `count * 100 / limit` when both are present and `limit > 0`; `None` otherwise (never fails open as 0).
+pub fn compute_proc_pressure_pct(cap: ProcCapacity) -> Option<f64> {
+    if cap.count is .Some(c) {
+        if cap.limit is .Some(lim) {
+            if lim > 0u64 {
+                return .Some((c.to_f64() * 100.0) / lim.to_f64())
+            }
+        }
+    }
+    .None
+}
+
+/// Parses a positive scalar integer (e.g. `kern.maxprocperuid` or `/proc/sys/kernel/threads-max`); `None` if absent/0.
+pub fn parse_proc_limit_u64(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v = std.num.parse_u64(t) catch { _ => return .None }
+    if v == 0u64 { .None } else { .Some(v) }
+}
+
+/// Parses total scheduling entities (threads/tasks) from Linux `/proc/loadavg` field 4 (`running/total`).
+pub fn parse_proc_loadavg_threads(raw: str) -> Option<u64> {
+    let toks = split_ws(raw)
+    if toks.len() < 4u64 {
+        return .None
+    }
+    let parts = toks[3].split("/")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    parse_proc_limit_u64(parts[1])
+}
+
+/// Parses batched `sysctl -n vm.loadavg vm.swapusage kern.maxprocperuid` output without extra forks.
+pub fn parse_macos_sysctl_batch_cap(raw: str) -> ((f64, f64, f64), str, Option<u64>) {
+    let (loads, swap_raw) = parse_macos_sysctl_batch(raw)
+    let limit: Option<u64> = .None
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.contains("{") || t.contains("total =") || t.contains("total=") {
+            continue
+        }
+        if parse_proc_limit_u64(t) is .Some(v) {
+            limit = .Some(v)
+            break
+        }
+    }
+    (loads, swap_raw, limit)
+}
+
+/// Parses `ps -eo uid,pid,pcpu,rss,comm` in a single pass, returning prefix-matched `ProcStat`s and
+/// the per-UID process count matching `target_uid` (never mixing system-wide counts with per-UID limits).
+pub fn parse_ps_uid_and_filtered(
+    raw: str,
+    prefixes: [str],
+    target_uid: Option<u32>,
+) -> (Vec<ProcStat>, Option<u64>) {
+    let out = Vec.new<ProcStat>()
+    let uid_count: u64 = 0u64
+    let lines = raw.lines()
+    for i in 1..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 5u64 {
+            continue
+        }
+        if target_uid is .Some(want_uid) {
+            let row_uid = std.num.parse_u64(toks[0]) catch { _ => want_uid.to_u64() + 1u64 }
+            if row_uid == want_uid.to_u64() {
+                uid_count += 1u64
+            }
+        }
+        let name = toks[4]
+        let matched = false
+        for p in 0..prefixes.len() {
+            if name.contains(prefixes[p]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            continue
+        }
+        let pid = std.num.parse_u64(toks[1]) catch { _ => continue }
+        let cpu = std.num.parse_f64(toks[2]) catch { _ => 0.0 }
+        let rss = std.num.parse_u64(toks[3]) catch { _ => 0u64 }
+        out.push(ProcStat { pid: pid, name: name.clone(), cpu_pct: cpu, rss_kib: rss })
+    }
+    let count_opt: Option<u64> = if target_uid is .Some(_) && uid_count > 0u64 {
+        .Some(uid_count)
+    } else {
+        .None
+    }
+    (out, count_opt)
+}

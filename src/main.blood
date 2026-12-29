@@ -295,9 +295,21 @@ fn record_snapshot(mut st: ApiState, s: SystemSnapshot) {
     let _ = try { st.registry.record("host_load_1m", [], t, s.load_1m)? }
     let _ = try { st.registry.record("host_load_5m", [], t, s.load_5m)? }
     let _ = try { st.registry.record("host_load_15m", [], t, s.load_15m)? }
+    let _ = try { st.registry.record("host_load_per_core", [], t, compute_load_per_core(s.load_1m, s.cpu_cores))? }
     let _ = try { st.registry.record("host_cpu_busy_pct", [], t, s.cpu_busy_pct)? }
     let _ = try { st.registry.record("host_mem_free_pct", [], t, s.mem_free_pct)? }
     let _ = try { st.registry.record("host_swap_used_pct", [], t, s.swap_used_pct)? }
+    if s.proc_capacity is .Some(cap) {
+        if cap.count is .Some(c) {
+            let _ = try { st.registry.record("host_proc_count", [], t, c.to_f64())? }
+        }
+        if cap.limit is .Some(lim) {
+            let _ = try { st.registry.record("host_proc_limit", [], t, lim.to_f64())? }
+        }
+        if compute_proc_pressure_pct(cap) is .Some(pct) {
+            let _ = try { st.registry.record("host_proc_pressure_pct", [], t, pct)? }
+        }
+    }
 }
 
 /// Loads persisted runtime alarms/subscriptions, then layers declarative ones from the config file.

@@ -214,28 +214,39 @@ pub fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Proces
     out
 }
 
-priv fn collect_procs(prefixes: [str]) -> Vec<ProcStat> needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+priv fn collect_procs(prefixes: [str], target_uid: Option<u32>) -> (Vec<ProcStat>, Option<u64>) needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
     if prefixes.len() == 0u64 {
-        return []
+        return ([], .None)
     }
-    let raw = run_cmd_stdout("ps", ["-eo", "pid,pcpu,rss,comm"])?
-    parse_ps_filtered(raw, prefixes)
+    let raw = run_cmd_stdout("ps", ["-eo", "uid,pid,pcpu,rss,comm"])?
+    parse_ps_uid_and_filtered(raw, prefixes, target_uid)
+}
+
+priv fn probe_current_uid_opt() -> Option<u32> needs { std.sys.Unix, std.sys.Fs } {
+    (try { current_uid_checked()? }).ok()
 }
 
 /// Production `ProbeBackend` supporting direct Linux `/proc` and lightweight macOS `sysctl`/`vm_stat`.
-pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix } {
     let facts: StaticHostFacts = probe_static_host_facts()
+    let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
 
     fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
         let target = std.os.target()
         let mounts = collect_mounts(cfg.watch_mounts.view_of())?
         let dirs = collect_dirs(cfg.dir_budgets.view_of())?
-        let procs = collect_procs(cfg.proc_prefixes.view_of())?
+        let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
 
         if target == .Linux {
             let load_raw = read_text_bounded("/proc/loadavg", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
             let (l1, l5, l15) = parse_proc_loadavg(load_raw)
+            let threads_max_raw = read_text_bounded("/proc/sys/kernel/threads-max", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
+            let proc_cap = ProcCapacity {
+                scope: .SystemThreads,
+                count: parse_proc_loadavg_threads(load_raw),
+                limit: parse_proc_limit_u64(threads_max_raw),
+            }
             let mem_raw = read_text_bounded("/proc/meminfo", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
             let mem = parse_proc_meminfo(mem_raw)
             let stat_raw = read_text_bounded("/proc/stat", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
@@ -266,12 +277,18 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
                 mounts: mounts,
                 dirs: dirs,
                 procs: procs,
+                proc_capacity: .Some(proc_cap),
             }
         }
 
         // macOS native lightweight probes (single batched sysctl fork/tick; reuses boot facts)
-        let sysctl_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg", "vm.swapusage"])?
-        let ((l1, l5, l15), swap_raw) = parse_macos_sysctl_batch(sysctl_raw)
+        let sysctl_raw = run_cmd_stdout("sysctl", ["-n", "vm.loadavg", "vm.swapusage", "kern.maxprocperuid"])?
+        let ((l1, l5, l15), swap_raw, max_proc_uid) = parse_macos_sysctl_batch_cap(sysctl_raw)
+        let proc_cap = ProcCapacity {
+            scope: .PerUidProcs,
+            count: uid_proc_count,
+            limit: max_proc_uid,
+        }
         let cores = if facts.cpu_cores == 0u64 { 1u64 } else { facts.cpu_cores }
         let mem_bytes = facts.mem_bytes
         let vm_raw = run_cmd_stdout("vm_stat", [])?
@@ -298,6 +315,7 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
             mounts: mounts,
             dirs: dirs,
             procs: procs,
+            proc_capacity: .Some(proc_cap),
         }
     }
 }

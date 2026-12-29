@@ -93,13 +93,28 @@ fn render_scalar_metrics(mut buf: str, snap: SystemSnapshot, mut out: RenderResu
     append_gauge(mut buf, "pacemaker_load_1m", "1-minute system load average.", "${snap.load_1m}")
     append_gauge(mut buf, "pacemaker_load_5m", "5-minute system load average.", "${snap.load_5m}")
     append_gauge(mut buf, "pacemaker_load_15m", "15-minute system load average.", "${snap.load_15m}")
+    append_gauge(mut buf, "pacemaker_load_per_core", "1-minute load average per logical CPU core.", "${compute_load_per_core(snap.load_1m, snap.cpu_cores)}")
     append_gauge(mut buf, "pacemaker_cpu_busy_pct", "CPU busy percentage.", "${snap.cpu_busy_pct}")
     append_gauge(mut buf, "pacemaker_mem_total_mib", "Total memory in MiB.", "${snap.mem_total_mib}")
     append_gauge(mut buf, "pacemaker_mem_avail_mib", "Available memory in MiB.", "${snap.mem_avail_mib}")
     append_gauge(mut buf, "pacemaker_mem_free_pct", "Free memory percentage.", "${snap.mem_free_pct}")
     append_gauge(mut buf, "pacemaker_swap_used_pct", "Swap used percentage.", "${snap.swap_used_pct}")
     append_gauge(mut buf, "pacemaker_psi_mem_some_avg10", "Linux PSI memory some avg10.", "${snap.psi_mem_some_avg10}")
-    out.series_count += 10u64
+    out.series_count += 11u64
+    if snap.proc_capacity is .Some(cap) {
+        if cap.count is .Some(c) {
+            append_gauge(mut buf, "pacemaker_proc_count", "Active processes/threads in limit scope.", "${c}")
+            out.series_count += 1u64
+        }
+        if cap.limit is .Some(lim) {
+            append_gauge(mut buf, "pacemaker_proc_limit", "Maximum processes/threads in limit scope.", "${lim}")
+            out.series_count += 1u64
+        }
+        if compute_proc_pressure_pct(cap) is .Some(pct) {
+            append_gauge(mut buf, "pacemaker_proc_pressure_pct", "Process/thread capacity utilization percentage.", "${pct}")
+            out.series_count += 1u64
+        }
+    }
 }
 
 fn render_mount_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {

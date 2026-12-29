@@ -132,6 +132,24 @@ pub struct ProcStat {
     pub rss_kib: u64,
 }
 
+/// Host process/thread capacity scope so count and limit are never mismatched.
+@derive(Eq, Show, Copy, std.Json)
+pub enum ProcScope {
+    /// Linux kernel threads/tasks (`running/total` from `/proc/loadavg` vs `threads-max`).
+    SystemThreads,
+    /// macOS per-UID processes (`uid == current_uid` vs `kern.maxprocperuid`).
+    PerUidProcs,
+}
+
+/// Host process/thread count and ceiling for fork-saturation (EAGAIN) detection.
+/// `count` is `Option<u64>` so unavailable counts are omitted rather than failing open as 0.
+@derive(Eq, Show, Copy, std.Json)
+pub struct ProcCapacity {
+    pub scope: ProcScope,
+    pub count: Option<u64>,
+    pub limit: Option<u64>,
+}
+
 /// Single point-in-time host telemetry snapshot.
 @derive(Eq, Show, std.Json)
 pub struct SystemSnapshot {
@@ -150,6 +168,7 @@ pub struct SystemSnapshot {
     pub mounts: Vec<MountStat>,
     pub dirs: Vec<DirStat>,
     pub procs: Vec<ProcStat>,
+    pub proc_capacity: Option<ProcCapacity> = .None,
 }
 
 /// Structured anomaly wake-up event emitted to stdout/UDS consumers.
