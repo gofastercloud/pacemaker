@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/pacemaker-logo.png" alt="Official BorderSquirrel Pacemaker mascot logo: a black-and-white squirrel wearing amber-lit headphones and holding a glowing emerald acorn" width="128" height="128" />
+</p>
+
 # pacemaker
 
 Standalone **Blood-native** system monitor, metric registry, and statistical anomaly detector for AI agent runtimes and autonomous workloads — supporting **macOS** and **Linux**.
@@ -26,6 +30,18 @@ and load > 8 for 60s). Query small windows (n=10..20) and use event alarms inste
 ```
 
 Full walkthrough, launchd/systemd units, and per-agent MCP configs: [`docs/agent-setup.md`](docs/agent-setup.md) · Bundled agent skill (<=120 lines / <900 tokens): [`skills/pacemaker/SKILL.md`](skills/pacemaker/SKILL.md).
+
+## Live WebUI & Website
+
+Enable the built-in single-page WebUI (zero CDN, pure Blood HTML/CSS/SVG served at `GET /` and `GET /ui`, styled with BorderSquirrel's obsidian, crimson, and Cherenkov palette) by setting `PACEMAKER_API_HTTP_PORT` on `--watch` (for example `PACEMAKER_API_HTTP_PORT=9410`, then opening `http://127.0.0.1:9410/`).
+
+![Pacemaker lightweight WebUI dashboard showing live host telemetry KPI cards (CPU Busy 100.0%, Load Avg 10.57, RAM Free 56.6%, Swap Used 69.1%, 2 alarms firing of 6 armed, and 10m 47s uptime across 6 series and 3408 samples), four SVG trend charts (CPU Busy %, Load 1m, RAM Free %, Swap Used %), Learning and SSE Live status pills, and active threshold and composite alarm rules](docs/assets/pacemaker-webui.png)
+
+*Live capture of `pacemaker --watch` serving the embedded WebUI (`GET /`) over loopback HTTP with Learning Mode active, SSE connected, real host telemetry series, and armed/firing threshold and composite rules.*
+
+![BorderSquirrel Pacemaker landing page at pacemaker.bordersquirrel.io reading "Catch real service drift without running a heavy metrics cluster." with benchmark receipts and agent setup prompt actions](docs/assets/pacemaker-site.png)
+
+*Landing page preview from `pacemaker.bordersquirrel.io`.*
 
 ## Highlights
 
