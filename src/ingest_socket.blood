@@ -1,7 +1,7 @@
 /// Least-privilege write-only ingest socket (`telltale-ingest.sock`) with per-worktree
 /// capability tokens for Seatbelt, Landlock, and Firecracker sandboxes.
 /// Stores SHA-256 digests only (never plaintext credentials) and rejects all read verbs.
-namespace pacemaker
+namespace telltale
 
 pub const INGEST_SOCKET_NAME: str = "telltale-ingest.sock"
 pub const INGEST_SOCKET_MODE: u32 = 384u32 // 0600 owner-only read/write
@@ -153,7 +153,7 @@ pub fn render_firecracker_vsock_hint(socket_path: str, worktree_id: str) -> str 
 }
 
 /// Validates that the ingest socket inode is a non-symlink `S_IFSOCK` with exact mode `0600`.
-pub fn check_ingest_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { PacemakerError } {
+pub fn check_ingest_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { TelltaleError } {
     if kind == .Symlink { fail .SinkFailed { reason: "ingest uds '${path}' is a symlink" } }
     if kind != .Other { fail .SinkFailed { reason: "ingest uds '${path}' is not a socket" } }
     if (mode & SOCK_S_IFMT) != SOCK_S_IFSOCK { fail .SinkFailed { reason: "ingest uds '${path}' is not a unix socket" } }
@@ -170,7 +170,12 @@ priv fn is_forbidden_read_prefix(trimmed: str) -> bool {
         || up.starts_with("READ") || up.starts_with("LIST") || up.starts_with("DUMP")
 }
 
-priv fn apply_wire_kv(mut f: IngestWireFrame, key: str, val: str, mut got_type: bool, mut got_val: bool) -> Result<(), str> {
+priv struct WireParseFlags {
+    got_type: bool,
+    got_val: bool,
+}
+
+priv fn apply_wire_kv(mut f: IngestWireFrame, key: str, val: str, mut flags: WireParseFlags) -> Result<(), str> {
     if key == "op" {
         if val.lower() != "write" && val.lower() != "ingest" {
             return .Err("write-only socket rejects read operations")
@@ -181,12 +186,12 @@ priv fn apply_wire_kv(mut f: IngestWireFrame, key: str, val: str, mut got_type: 
     if key == "name" { f.name = val.clone(); return .Ok(()) }
     if key == "type" {
         let .Some(k) = parse_ingest_kind(val) else { return .Err("invalid metric type") }
-        f.kind = k; got_type = true; return .Ok(())
+        f.kind = k; flags.got_type = true; return .Ok(())
     }
     if key == "value" {
         let v = std.num.parse_f64(val) catch { _ => return .Err("invalid metric value") }
         if !is_finite_f64(v) { return .Err("non-finite value") }
-        f.value = v; got_val = true; return .Ok(())
+        f.value = v; flags.got_val = true; return .Ok(())
     }
     if key == "ts" {
         let ts = std.num.parse_u64(val) catch { _ => return .Err("invalid timestamp") }
@@ -209,8 +214,7 @@ pub fn parse_ingest_wire_line(line: str) -> Result<IngestWireFrame, str> {
     if trimmed.contains("\r") || trimmed.contains("\n") { return .Err("embedded newline rejected") }
     if is_forbidden_read_prefix(trimmed) { return .Err("write-only socket rejects read operations") }
     let frame = IngestWireFrame { cap: "", name: "", kind: .Gauge, value: 0.0, ts_ns: 0u64, labels: [] }
-    let got_type = false
-    let got_val = false
+    let flags = WireParseFlags { got_type: false, got_val: false }
     let parts = trimmed.split("&")
     if parts.len() > 32u64 { return .Err("too many fields") }
     for i in 0..parts.len() {
@@ -219,11 +223,11 @@ pub fn parse_ingest_wire_line(line: str) -> Result<IngestWireFrame, str> {
         let k = kv[0].trim()
         let v = kv[1].trim()
         if k.is_empty() || v.is_empty() { return .Err("empty key or value") }
-        let res = apply_wire_kv(mut frame, k, v, mut got_type, mut got_val)
+        let res = apply_wire_kv(mut frame, k, v, mut flags)
         if res is .Err(msg) { return .Err(msg) }
     }
     if frame.cap.len() < INGEST_SOCK_MIN_CAP_LEN { return .Err("missing or short capability") }
-    if frame.name.is_empty() || !got_type || !got_val { return .Err("missing required frame field") }
+    if frame.name.is_empty() || !flags.got_type || !flags.got_val { return .Err("missing required frame field") }
     if frame.kind == .Counter && frame.value < 0.0 { return .Err("counter value must be non-negative") }
     .Ok(frame)
 }
@@ -261,25 +265,30 @@ pub enum FrameReadResult {
     Error { reason: str },
 }
 
-priv fn step_frame_buf(mut buf_str: str, ev: ReadStep, max_bytes: u64, mut polls: u64, max_polls: u64, elapsed_ns: u64, deadline_ns: u64) -> Option<FrameReadResult> {
+priv struct FrameReadState {
+    buf: str,
+    polls: u64,
+}
+
+priv fn step_frame_buf(mut st: FrameReadState, ev: ReadStep, max_bytes: u64, max_polls: u64, elapsed_ns: u64, deadline_ns: u64) -> Option<FrameReadResult> {
     if elapsed_ns >= deadline_ns { return .Some(.Timeout) }
     match ev {
         .Bytes { data } => {
             if data.is_empty() { return .Some(.Closed) }
-            if buf_str.len() + data.len() > max_bytes { return .Some(.TooLarge) }
-            buf_str.push(data)
-            if buf_str.contains("\n") {
-                let first = buf_str.split("\n")[0].clone()
+            if st.buf.len() + data.len() > max_bytes { return .Some(.TooLarge) }
+            st.buf.push(data)
+            if st.buf.contains("\n") {
+                let first = st.buf.split("\n")[0].clone()
                 return .Some(.Complete { line: first })
             }
-            if buf_str.len() >= max_bytes { return .Some(.TooLarge) }
+            if st.buf.len() >= max_bytes { return .Some(.TooLarge) }
             .None
         }
         .WouldBlock => {
-            polls += 1u64
-            if polls >= max_polls { .Some(.Timeout) } else { .None }
+            st.polls += 1u64
+            if st.polls >= max_polls { .Some(.Timeout) } else { .None }
         }
-        .Eof => if buf_str.is_empty() { .Some(.Closed) } else { .Some(.Complete { line: buf_str.clone() }) },
+        .Eof => if st.buf.is_empty() { .Some(.Closed) } else { .Some(.Complete { line: st.buf.clone() }) },
         .Failed { reason } => .Some(.Error { reason: reason.clone() }),
     }
 }
@@ -294,14 +303,13 @@ pub fn read_ingest_frame_bounded(
 ) -> FrameReadResult needs { std.sys.Net, std.sys.Clock } {
     let nb = try { std.sys.Net.set_nonblocking(fd, true)? }
     if nb is .Err(e) { return .Error { reason: "set_nonblocking failed: ${e}" } }
-    let acc = ""
-    let polls = 0u64
+    let st = FrameReadState { buf: "", polls: 0u64 }
     let start_ns = std.sys.Clock.now()
     while true {
         let now_ns = std.sys.Clock.now()
         let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
         if elapsed_ns >= deadline_ns { return .Timeout }
-        let rem = max_bytes - acc.len()
+        let rem = max_bytes - st.buf.len()
         if rem == 0u64 { return .TooLarge }
         let chunk = std.bytes.Bytes.with_capacity(rem)
         let res = try { std.sys.Net.recv_upto(fd, mut chunk, rem)? }
@@ -311,7 +319,7 @@ pub fn read_ingest_frame_bounded(
         }
         let after_ns = std.sys.Clock.now()
         let after_elapsed = if after_ns >= start_ns { after_ns - start_ns } else { 0u64 }
-        let done = step_frame_buf(mut acc, ev, max_bytes, mut polls, max_polls, after_elapsed, deadline_ns)
+        let done = step_frame_buf(mut st, ev, max_bytes, max_polls, after_elapsed, deadline_ns)
         if done is .Some(r) { return r }
     }
     .Timeout
@@ -343,7 +351,7 @@ priv fn close_ingest_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
 pub fn IngestSocketServer.start(
     path: str,
     caps: IngestCapabilityTable,
-) -> IngestSocketServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
+) -> IngestSocketServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
     let fd = std.sys.Unix.listen_with_mode(path, 16, INGEST_SOCKET_MODE) catch {
         e => fail .SinkFailed { reason: "ingest uds listen '${path}': ${e}" }
     }

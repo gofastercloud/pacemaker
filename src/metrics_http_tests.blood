@@ -1,6 +1,6 @@
 /// Deterministic unit tests for native Prometheus `/metrics` endpoint and daemon integration.
 /// Zero wall-clock sleeps.
-namespace pacemaker
+namespace telltale
 
 fn make_metrics_snap(
     ts_ns: u64,
@@ -215,13 +215,13 @@ test "scrapes_total increments ONLY on successful 200 OK GET /metrics" {
 }
 
 layer SilentProbe: ProbeBackend {
-    fn collect(_cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+    fn collect(_cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         make_metrics_snap(now_ns, [], [], [])
     }
 }
 
 layer NoopEventSink: EventSink {
-    fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
+    fn emit_line(_line: str, _uds_path: Option<str>) fails { TelltaleError } {
         ()
     }
 }
@@ -230,7 +230,7 @@ test "TelltaleEngine.step fails before mutating state on invalid metrics addr an
     provide { std.sys.Host, SilentProbe, NoopEventSink } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "not-an-ip-addr")
-            let cfg = PacemakerConfig.defaults()
+            let cfg = TelltaleConfig.defaults()
             cfg.anomalies_only = true
             let engine = TelltaleEngine.new(cfg)
             let res = try { engine.step(100u64)? }
@@ -246,7 +246,7 @@ test "TelltaleEngine.step initializes metrics server from env and serves /metric
     provide { std.sys.Host, SilentProbe, NoopEventSink } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "127.0.0.1:0")
-            let cfg = PacemakerConfig.defaults()
+            let cfg = TelltaleConfig.defaults()
             cfg.anomalies_only = true
             let engine = TelltaleEngine.new(cfg)
             assert(!engine.metrics_init)

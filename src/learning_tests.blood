@@ -1,5 +1,5 @@
 /// Deterministic Learning Mode tests: time is injected via `ts_ns`, no sleeps.
-namespace pacemaker
+namespace telltale
 
 const SEC: u64 = 1_000_000_000u64
 
@@ -11,8 +11,8 @@ fn lsnap(ts_s: u64, mem_free: f64, cpu: f64) -> SystemSnapshot {
     }
 }
 
-fn lcfg() -> PacemakerConfig {
-    let cfg = PacemakerConfig.defaults()
+fn lcfg() -> TelltaleConfig {
+    let cfg = TelltaleConfig.defaults()
     cfg.warmup_samples = 5u64
     cfg
 }
@@ -146,14 +146,14 @@ test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes
 }
 
 layer LearnProbe: ProbeBackend {
-    fn collect(_cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+    fn collect(_cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         let spike = if now_ns >= 50u64 * SEC { 95.0 } else { 10.0 }
         lsnap(now_ns / SEC, 60.0, spike)
     }
 }
 
 layer LearnSink: EventSink {
-    fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
+    fn emit_line(_line: str, _uds_path: Option<str>) fails { TelltaleError } {
         ()
     }
 }

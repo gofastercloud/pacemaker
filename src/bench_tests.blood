@@ -1,5 +1,5 @@
 /// Deterministic unit tests for `telltale bench` (zero wall-clock sleeps).
-namespace pacemaker
+namespace telltale
 
 fn bench_argv(parts: [str]) -> Vec<str> {
     let out: Vec<str> = []
@@ -53,7 +53,9 @@ test "HTTP 200 ok filters exclude errors and malformed replies from e2e populati
     assert(!is_ingest_http_200_ok("HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}"))
     assert(!is_ingest_http_200_ok("garbage"))
 
-    assert(is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\ntelltale_load_1m 1.5"))
+    assert(is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\ntelltale_load_1m 1.5"))
+    assert(!is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\ntelltale_load_1m bad"))
+    assert(!is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\ntelltale_load_1m -1"))
     assert(!is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"))
     assert(!is_http_200_metrics_ok("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"))
 
@@ -132,8 +134,15 @@ test "run_uds_ingest_e2e completes live 0700 UDS HTTP/1.1 round-trips with zero 
     }
 }
 
+test "is_http_200_metrics_ok accepts valid multi-line Prometheus scrape payloads" {
+    let body = "# HELP telltale_load_1m 1-minute system load average.\n# TYPE telltale_load_1m gauge\ntelltale_load_1m 2.25\n"
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    assert(is_http_200_metrics_ok(raw))
+    assert(is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\ntelltale_load_1m 0"))
+}
+
 layer BenchMockProbe: ProbeBackend {
-    fn collect(_cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+    fn collect(_cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         bench_snap(now_ns, 1.25)
     }
 }

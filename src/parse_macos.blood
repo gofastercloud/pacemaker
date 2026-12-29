@@ -1,5 +1,5 @@
 /// Pure parsers for macOS (`sysctl`, `vm_stat`) and POSIX (`df -k`, `du -sk`, `ps`) probes.
-namespace pacemaker
+namespace telltale
 
 /// Parses macOS `sysctl -n vm.loadavg` (`"{ 4.98 4.78 5.22 }"`) -> `(load_1m, load_5m, load_15m)`.
 pub fn parse_macos_loadavg(raw: str) -> (f64, f64, f64) {

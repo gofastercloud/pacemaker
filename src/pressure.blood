@@ -1,7 +1,7 @@
 /// Domain-neutral resource pressure state machine and SSE event formatter.
 /// Tracks host and platform telemetry into four operational states with predictive runway,
 /// active bottleneck name, and stable reason code. Zero orchestrator or workload coupling.
-namespace pacemaker
+namespace telltale
 
 /// Nanoseconds per second used for runway and deadman calculations.
 const PRESSURE_NS_PER_S: u64 = 1000000000u64

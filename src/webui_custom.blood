@@ -1,7 +1,7 @@
 /// Custom & Namespaced Metrics panel for the lightweight Telltale WebUI.
 /// Styled with BorderSquirrel Design System (`--bds-*` / `.bds-*`) OKLCH tokens.
 /// Read-only browser view: never emits write credentials or mutating requests.
-namespace pacemaker
+namespace telltale
 
 fn webui_custom_css() -> str {
     let s = ".bds-custom{margin-bottom:16px}"

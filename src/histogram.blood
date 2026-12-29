@@ -1,7 +1,7 @@
 /// Fixed-bucket logarithmic histogram with O(1) memory and p50/p95/p99 estimation.
 /// Uses 2 sub-buckets per doubling (1.0x and 1.5x per octave) plus an overflow bucket
 /// so exact boundaries need zero transcendental math calls.
-namespace pacemaker
+namespace telltale
 
 /// Total number of fixed buckets in every `LogHistogram` (64 * 8 B = 512 B).
 pub const HIST_BUCKET_COUNT: u64 = 64u64

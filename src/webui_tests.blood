@@ -1,5 +1,5 @@
 /// Deterministic unit and transport tests for Telltale WebUI and GET /healthz (no sleeps).
-namespace pacemaker
+namespace telltale
 
 fn make_ui_state() -> ApiState {
     let st = ApiState.new_at(MetricRegistry.with_defaults(), 10000000000u64)

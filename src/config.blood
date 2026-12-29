@@ -1,17 +1,17 @@
 /// Declarative `telltale.toml` configuration (`pkg/toml`) and hardened atomic persistence of runtime state.
-namespace pacemaker
+namespace telltale
 
 /// Parsed `telltale.toml`: base daemon config plus declarative alarms/subscriptions and Prometheus bind.
 @derive(Eq, Show)
 pub struct FileConfig {
-    pub cfg: PacemakerConfig,
+    pub cfg: TelltaleConfig,
     pub metrics_bind: Option<str>,
     pub alarms: Vec<Alarm>,
     pub subs: Vec<Subscription>,
     pub ingest_namespaces: Vec<NamespaceGrant>,
 }
 
-fn bad(reason: str) -> PacemakerError { .InvalidConfig { reason: reason.clone() } }
+fn bad(reason: str) -> TelltaleError { .InvalidConfig { reason: reason.clone() } }
 
 fn index_of(s: str, needle: str) -> Option<u64> {
     for i in 0..s.len() {
@@ -22,18 +22,18 @@ fn index_of(s: str, needle: str) -> Option<u64> {
 
 fn is_finite(f: f64) -> bool { f == f && (f - f) == 0.0 }
 
-fn as_str(v: toml.Value, key: str) -> str fails { PacemakerError } {
+fn as_str(v: toml.Value, key: str) -> str fails { TelltaleError } {
     if v is .Str { v: s } { return s.clone() }
     fail bad("${key} must be a string")
 }
 
-fn as_u64(v: toml.Value, key: str, min_val: u64) -> u64 fails { PacemakerError } {
+fn as_u64(v: toml.Value, key: str, min_val: u64) -> u64 fails { TelltaleError } {
     let .Int { v: n } = v else { fail bad("${key} must be an integer") }
     if n < 0i64 || n.to_u64() < min_val { fail bad("${key} must be >= ${min_val}") }
     n.to_u64()
 }
 
-fn as_f64(v: toml.Value, key: str) -> f64 fails { PacemakerError } {
+fn as_f64(v: toml.Value, key: str) -> f64 fails { TelltaleError } {
     let f = match v {
         .Float { v: x } => x,
         .Int { v: x } => x.to_f64(),
@@ -43,19 +43,19 @@ fn as_f64(v: toml.Value, key: str) -> f64 fails { PacemakerError } {
     f
 }
 
-fn as_bool(v: toml.Value, key: str) -> bool fails { PacemakerError } {
+fn as_bool(v: toml.Value, key: str) -> bool fails { TelltaleError } {
     if v is .Bool { v: b } { return b }
     fail bad("${key} must be true or false")
 }
 
-fn as_str_list(v: toml.Value, key: str) -> Vec<str> fails { PacemakerError } {
+fn as_str_list(v: toml.Value, key: str) -> Vec<str> fails { TelltaleError } {
     let .Array(items) = v else { fail bad("${key} must be an array of strings") }
     let out: Vec<str> = []
     for i in 0..items.len() { out.push(as_str(items[i], key)?) }
     out
 }
 
-fn parse_labels(v: toml.Value) -> Vec<MetricLabel> fails { PacemakerError } {
+fn parse_labels(v: toml.Value) -> Vec<MetricLabel> fails { TelltaleError } {
     let out: Vec<MetricLabel> = []
     let items = as_str_list(v, "labels")?
     for i in 0..items.len() {
@@ -72,7 +72,7 @@ fn entry_val(es: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
     .None
 }
 
-fn check_entries(es: Vec<toml.Entry>, allowed: [str], what: str) fails { PacemakerError } {
+fn check_entries(es: Vec<toml.Entry>, allowed: [str], what: str) fails { TelltaleError } {
     for i in 0..es.len() {
         let ok = false
         for j in 0..allowed.len() {
@@ -82,13 +82,13 @@ fn check_entries(es: Vec<toml.Entry>, allowed: [str], what: str) fails { Pacemak
     }
 }
 
-fn opt_labels(es: Vec<toml.Entry>) -> Vec<MetricLabel> fails { PacemakerError } {
+fn opt_labels(es: Vec<toml.Entry>) -> Vec<MetricLabel> fails { TelltaleError } {
     match entry_val(es, "labels") { .Some(v) => parse_labels(v)?, .None => [] }
 }
-fn toml_req_str(es: Vec<toml.Entry>, key: str, what: str) -> str fails { PacemakerError } {
+fn toml_req_str(es: Vec<toml.Entry>, key: str, what: str) -> str fails { TelltaleError } {
     match entry_val(es, key) { .Some(v) => as_str(v, key)?, .None => fail bad("${what} needs ${key}") }
 }
-fn build_alarm(es: Vec<toml.Entry>) -> Alarm fails { PacemakerError } {
+fn build_alarm(es: Vec<toml.Entry>) -> Alarm fails { TelltaleError } {
     check_entries(es, ["name", "op", "threshold", "labels"], "[[alarm]]")?
     let name = toml_req_str(es, "name", "[[alarm]]")?
     let op = toml_req_str(es, "op", "[[alarm]]")?
@@ -97,14 +97,14 @@ fn build_alarm(es: Vec<toml.Entry>) -> Alarm fails { PacemakerError } {
     if op != "gt" && op != "lt" { fail bad("[[alarm]] op must be gt or lt") }
     Alarm { id: 0u64, name: name, labels: opt_labels(es)?, gt: op == "gt", threshold: th, firing: false }
 }
-fn build_sub(es: Vec<toml.Entry>) -> Subscription fails { PacemakerError } {
+fn build_sub(es: Vec<toml.Entry>) -> Subscription fails { TelltaleError } {
     check_entries(es, ["name", "labels"], "[[subscription]]")?
     let name = toml_req_str(es, "name", "[[subscription]]")?
     if !validate_metric_name(name) { fail bad("[[subscription]] needs a valid metric name") }
     Subscription { id: 0u64, name: name, labels: opt_labels(es)?, last_ts: 0u64 }
 }
 
-fn apply_harness_list(items: Vec<str>, mut h: HarnessConfig) fails { PacemakerError } {
+fn apply_harness_list(items: Vec<str>, mut h: HarnessConfig) fails { TelltaleError } {
     for i in 0..items.len() {
         let it = items[i]
         if it == "agy" || it == "all" { h.agy_enabled = true }
@@ -116,7 +116,7 @@ fn apply_harness_list(items: Vec<str>, mut h: HarnessConfig) fails { PacemakerEr
     }
 }
 
-fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { PacemakerError } {
+fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { TelltaleError } {
     match k {
         "watch_dirs" => {
             let items = as_str_list(v, k)?
@@ -145,11 +145,11 @@ fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { PacemakerEr
     }
 }
 
-/// Parses `telltale.toml` text using 1P Blood `pkg/toml` on top of `PacemakerConfig.defaults()`.
-pub fn parse_file_config(text: str) -> FileConfig fails { PacemakerError } {
+/// Parses `telltale.toml` text using 1P Blood `pkg/toml` on top of `TelltaleConfig.defaults()`.
+pub fn parse_file_config(text: str) -> FileConfig fails { TelltaleError } {
     let doc = toml.parse(text) catch { e => fail bad("toml line ${e.line}:${e.col}: ${e.msg}") }
     let .Table(entries) = doc else { fail bad("config root must be a TOML table") }
-    let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
+    let fc = FileConfig { cfg: TelltaleConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
     for i in 0..entries.len() {
         let e = entries[i]
         if e.key == "ingest" {
@@ -171,7 +171,7 @@ pub fn parse_file_config(text: str) -> FileConfig fails { PacemakerError } {
 }
 
 /// Reads and parses the config file at `path`.
-pub fn load_file_config(path: str) -> FileConfig needs { std.sys.Fs } fails { PacemakerError } {
+pub fn load_file_config(path: str) -> FileConfig needs { std.sys.Fs } fails { TelltaleError } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail bad("cannot read config file '${path}'") }
     parse_file_config(text)?
 }
@@ -263,7 +263,7 @@ fn enc_conds(cs: Vec<AdvCond>) -> str {
     out
 }
 
-fn dec_conds(raw: str) -> Vec<AdvCond> fails { PacemakerError } {
+fn dec_conds(raw: str) -> Vec<AdvCond> fails { TelltaleError } {
     if raw.is_empty() { fail bad("corrupt runtime rule: empty conditions") }
     let parts = raw.split(",")
     if parts.len() > ADV_MAX_CONDS { fail bad("corrupt runtime rule: too many conditions") }
@@ -303,7 +303,7 @@ pub fn runtime_encode(st: ApiState, fc: FileConfig) -> str {
     out
 }
 
-fn decode_rule(f: Vec<str>) -> AdvRule fails { PacemakerError } {
+fn decode_rule(f: Vec<str>) -> AdvRule fails { TelltaleError } {
     let name = unesc(f[1])
     if name.is_empty() || (f[2] != "and" && f[2] != "or") { fail bad("corrupt runtime rule header") }
     let for_s = std.num.parse_u64(f[3]) catch { _ => fail bad("corrupt runtime rule for_s '${f[3]}'") }
@@ -312,7 +312,7 @@ fn decode_rule(f: Vec<str>) -> AdvRule fails { PacemakerError } {
 }
 
 /// Restores runtime alarms, subscriptions, and advanced rules from `text` into `st` (assigns fresh ids).
-pub fn runtime_decode_into(mut st: ApiState, text: str) fails { PacemakerError } {
+pub fn runtime_decode_into(mut st: ApiState, text: str) fails { TelltaleError } {
     let lines = text.split("\n")
     if lines.len() == 0u64 || lines[0] != "telltale-runtime-v1" { fail bad("unrecognised runtime state header") }
     let alarms: Vec<Alarm> = []
@@ -332,7 +332,7 @@ pub fn runtime_decode_into(mut st: ApiState, text: str) fails { PacemakerError }
             fail bad("corrupt runtime state record at line ${i + 1u64}")
         }
     }
-    apply_declarative(mut st, FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: alarms, subs: subs, ingest_namespaces: [] })
+    apply_declarative(mut st, FileConfig { cfg: TelltaleConfig.defaults(), metrics_bind: .None, alarms: alarms, subs: subs, ingest_namespaces: [] })
     for i in 0..rules.len() {
         let r = rules[i]
         if st.adv.rules.len() < API_MAX_ENTRIES && !has_rule(st.adv.rules, r) {
@@ -344,14 +344,14 @@ pub fn runtime_decode_into(mut st: ApiState, text: str) fails { PacemakerError }
 /// State file path inside `dir`.
 pub fn runtime_state_path(dir: str) -> str { "${dir}/runtime.state" }
 
-fn lstat_opt(path: str, label: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { PacemakerError } {
+fn lstat_opt(path: str, label: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { TelltaleError } {
     match (try { std.sys.Fs.lstat(path)? }) {
         .Ok(s) => .Some(s),
         .Err(e) => if e.kind == .NotFound { .None } else { fail .SinkFailed { reason: "${label} '${path}': ${e}" } },
     }
 }
 
-fn check_state_dir(st: std.sys.Stat, dir: str, label: str) fails { PacemakerError } {
+fn check_state_dir(st: std.sys.Stat, dir: str, label: str) fails { TelltaleError } {
     if st.kind == .Symlink { fail .SinkFailed { reason: "${label} dir '${dir}' must not be a symlink" } }
     if st.kind != .Dir { fail .SinkFailed { reason: "${label} dir '${dir}' is not a directory" } }
     if (st.mode & 511u16) != 448u16 {
@@ -360,7 +360,7 @@ fn check_state_dir(st: std.sys.Stat, dir: str, label: str) fails { PacemakerErro
 }
 
 /// Atomically writes `text` to `path` with mode 0600 inside a verified non-symlink 0700 `dir`.
-pub fn state_write_atomic(dir: str, path: str, text: str, label: str) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn state_write_atomic(dir: str, path: str, text: str, label: str) needs { std.sys.Fs } fails { TelltaleError } {
     let dir_st = match lstat_opt(dir, label)? {
         .Some(s) => s,
         .None => {
@@ -379,7 +379,7 @@ pub fn state_write_atomic(dir: str, path: str, text: str, label: str) needs { st
 }
 
 /// Reads `path` inside a verified non-symlink 0700 `dir`; returns `.None` when missing.
-pub fn state_read_text(dir: str, path: str, label: str) -> Option<str> needs { std.sys.Fs } fails { PacemakerError } {
+pub fn state_read_text(dir: str, path: str, label: str) -> Option<str> needs { std.sys.Fs } fails { TelltaleError } {
     let .Some(dir_st) = lstat_opt(dir, label)? else { return .None }
     check_state_dir(dir_st, dir, label)?
     let .Some(fst) = lstat_opt(path, label)? else { return .None }
@@ -390,12 +390,12 @@ pub fn state_read_text(dir: str, path: str, label: str) -> Option<str> needs { s
 }
 
 /// Atomically persists `text` (from `runtime_encode`) under `dir` with mode 0600 in a non-symlink 0700 dir.
-pub fn runtime_save(dir: str, text: str) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn runtime_save(dir: str, text: str) needs { std.sys.Fs } fails { TelltaleError } {
     state_write_atomic(dir, runtime_state_path(dir), text, "runtime state")?
 }
 
 /// Loads persisted runtime state from `dir`; a missing dir/file is a no-op.
-pub fn runtime_load(mut st: ApiState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn runtime_load(mut st: ApiState, dir: str) needs { std.sys.Fs } fails { TelltaleError } {
     if state_read_text(dir, runtime_state_path(dir), "runtime state")? is .Some(text) {
         runtime_decode_into(mut st, text)?
     }

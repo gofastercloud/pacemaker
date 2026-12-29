@@ -1,6 +1,6 @@
 /// Lightweight pure-Blood Telltale WebUI styled with the BorderSquirrel Design System.
 /// Single-page, zero-CDN HTML/CSS/SVG dashboard served from GET / and GET /ui (<28 KiB).
-namespace pacemaker
+namespace telltale
 
 /// Strict byte budget for the rendered WebUI HTML document (28 KiB).
 pub const WEBUI_MAX_BYTES: u64 = 28672u64

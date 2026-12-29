@@ -1,5 +1,5 @@
 /// Deterministic alarm/notify tests (synthetic timestamps; no sleeps).
-namespace pacemaker
+namespace telltale
 
 fn engine_gt() -> AlarmEngine {
     let e = AlarmEngine.new()

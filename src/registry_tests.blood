@@ -1,5 +1,5 @@
 /// Deterministic tests for `MetricRegistry` (no wall-clock sleeps).
-namespace pacemaker
+namespace telltale
 
 fn lbl(k: str, v: str) -> MetricLabel {
     MetricLabel { key: k.clone(), value: v.clone() }

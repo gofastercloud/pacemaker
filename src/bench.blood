@@ -1,5 +1,5 @@
 /// Reproducible `telltale bench` CLI parsing, stats helpers, honest formatters, and entrypoint.
-namespace pacemaker
+namespace telltale
 
 /// Configuration for `telltale bench`.
 @derive(Eq, Show)
@@ -188,8 +188,8 @@ fn fmt_row_text(r: BenchSampleResult) -> str {
     "  ${r.name}  ok=${r.ok}/${r.attempted}  ops/s=${r.ops_per_sec.to_u64()}  min=${fmt_us(r.min_ns)}  p50=${fmt_us(r.p50_ns)}  p95=${fmt_us(r.p95_ns)}  p99=${fmt_us(r.p99_ns)}  max=${fmt_us(r.max_ns)}${flag}\n    note: ${r.note}\n"
 }
 
-fn append_section(mut out: str, title: str, results: [BenchSampleResult], cat: str) {
-    out.push("${title}\n")
+fn format_section(title: str, results: [BenchSampleResult], cat: str) -> str {
+    let out = "${title}\n"
     let count = 0u64
     for i in 0..results.len() {
         if results[i].category == cat {
@@ -198,6 +198,7 @@ fn append_section(mut out: str, title: str, results: [BenchSampleResult], cat: s
         }
     }
     if count == 0u64 { out.push("  (skipped)\n") }
+    out
 }
 
 /// Formats benchmark results as clear human-readable text separating in-process and e2e sections.
@@ -205,9 +206,9 @@ pub fn format_bench_text(results: [BenchSampleResult], cfg: BenchConfig, peak_rs
     let os = if std.os.target() == .Linux { "linux" } else { "macos" }
     let out = "telltale bench (os=${os}, iters=${cfg.iters}, series=${cfg.series}, e2e_iters=${cfg.e2e_iters}, scrape_iters=${cfg.scrape_iters})\n"
     out.push("peak_rss_kib=${peak_rss_kib} (${rss_source})\n\n")
-    append_section(mut out, "== In-Process Microbenchmarks (memory-only; NO UDS/HTTP/IPC/probe I/O) ==", results, "in-process")
+    out.push(format_section("== In-Process Microbenchmarks (memory-only; NO UDS/HTTP/IPC/probe I/O) ==", results, "in-process"))
     out.push("\n")
-    append_section(mut out, "== End-to-End Benchmarks (live 0700 UDS HTTP/1.1 & host probe + /metrics scrape) ==", results, "e2e")
+    out.push(format_section("== End-to-End Benchmarks (live 0700 UDS HTTP/1.1 & host probe + /metrics scrape) ==", results, "e2e"))
     out.push("\nCaveats:\n")
     out.push("  - In-process timings exclude socket connect/close, UID peer-cred checks, HTTP/1.1 parsing, and OS probe subprocesses.\n")
     out.push("  - E2E UDS benchmark uses a live 0700 socket with synchronous same-process pump() and Connection: close (excludes cross-process scheduler wake-up).\n")

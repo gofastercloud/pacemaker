@@ -1,5 +1,5 @@
 /// Local API core: transport-independent router over `MetricRegistry`, subscriptions and alarms.
-namespace pacemaker
+namespace telltale
 
 /// Max subscriptions / alarms (bounds memory).
 pub const API_MAX_ENTRIES: u64 = 64u64

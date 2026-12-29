@@ -2,7 +2,7 @@
 /// Validates gauges/counters, enforces bounded cardinality, writes non-blocking into
 /// `MetricRegistry` ring buffers, updates online Welford/EWMA/MAD anomaly detection,
 /// and renders Prometheus text exposition for `/metrics`.
-namespace pacemaker
+namespace telltale
 
 /// Default max distinct external series tracked for anomaly detection and `/metrics`.
 pub const INGEST_MAX_SERIES: u64 = 256u64

@@ -1,9 +1,9 @@
 /// Benchmark runners: honest in-process microbenchmarks and live 0700 UDS / host `/metrics` e2e runners.
-namespace pacemaker
+namespace telltale
 
 /// Silent event sink so live `TelltaleEngine.step` benchmarks do not emit lines to stdout.
 layer BenchNullSink: EventSink {
-    fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
+    fn emit_line(_line: str, _uds_path: Option<str>) fails { TelltaleError } {
         ()
     }
 }
@@ -34,10 +34,23 @@ pub fn is_ingest_http_200_ok(raw: str) -> bool {
 
 /// Returns true ONLY for a valid HTTP/1.1 200 OK Prometheus `/metrics` scrape response.
 pub fn is_http_200_metrics_ok(raw: str) -> bool {
-    match parse_response(raw) {
-        .Some(resp) => resp.status == 200u16 && resp.body.contains("telltale_load_1m"),
-        .None => false,
+    let .Some(resp) = parse_response(raw) else { return false }
+    if resp.status != 200u16 {
+        return false
     }
+    let prefix = "telltale_load_1m "
+    let lines = resp.body.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            let parsed = try { std.num.parse_f64(val)? }
+            if parsed is .Ok(v) && v >= 0.0 {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn bench_snap(ts_ns: u64, load: f64) -> SystemSnapshot {
@@ -257,7 +270,7 @@ pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys
 /// Live `TelltaleEngine.step` host probe + loopback HTTP/1.1 `GET /metrics` scrape benchmark.
 /// Counts ONLY HTTP 200 ok scrapes in timed throughput/percentile population.
 pub fn run_host_step_scrape_e2e(cfg: BenchConfig) -> BenchSampleResult needs { ProbeBackend, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
-    let pcfg = PacemakerConfig.defaults()
+    let pcfg = TelltaleConfig.defaults()
     pcfg.anomalies_only = true
     let engine = TelltaleEngine.new(pcfg)
     engine.metrics_init = true

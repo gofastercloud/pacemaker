@@ -1,5 +1,5 @@
 /// Bounded per-series ring buffer for the pluggable `MetricRegistry`.
-namespace pacemaker
+namespace telltale
 
 /// Fixed-capacity circular buffer of `SeriesPoint`s (O(1) push, no unbounded growth).
 @derive(Eq, Show)

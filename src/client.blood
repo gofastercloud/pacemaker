@@ -1,6 +1,6 @@
 /// telltale.client: transport-agnostic request builders and response parsers for the local API.
 /// Callers write `ClientRequest.to_http()` to the UDS / loopback socket and feed bytes back to `parse_response`.
-namespace pacemaker
+namespace telltale
 
 /// A request ready to send.
 @derive(Eq, Show)

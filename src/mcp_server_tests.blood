@@ -1,5 +1,5 @@
 /// Deterministic MCP tool tests: every tool runs in-process against the real API router (no sockets, no sleeps).
-namespace pacemaker
+namespace telltale
 
 fn fresh_state() -> ApiState {
     ApiState.new(MetricRegistry.with_defaults())
@@ -12,7 +12,7 @@ fn id_in(body: str) -> u64 {
 }
 
 test "catalog exposes the 11 telltale tools with unique names" {
-    let tools = pacemaker_tools()?
+    let tools = telltale_tools()?
     assert(tools.len() == 11u64)
     let names: Vec<str> = []
     for i in 0..tools.len() {
@@ -138,7 +138,7 @@ test "query series defaults to n=20 and catalog schema uses compact descriptions
     assert(parse_points(q.body).len() == DEFAULT_QUERY_POINTS)
     assert(DEFAULT_QUERY_POINTS == 20u64)
 
-    let tools = pacemaker_tools()?
+    let tools = telltale_tools()?
     let desc_bytes = 0u64
     let saw_query = false
     for i in 0..tools.len() {

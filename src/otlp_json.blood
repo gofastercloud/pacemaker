@@ -1,6 +1,6 @@
 /// Zero-SDK OTLP/HTTP JSON receiver (`POST /v1/metrics`) for `gen_ai.*` instruments.
 /// JSON only (Protobuf payloads are rejected fail-closed with HTTP 415).
-namespace pacemaker
+namespace telltale
 
 /// Standard OpenTelemetry environment variable pointing at the OTLP HTTP endpoint.
 pub const OTLP_ENV_ENDPOINT: str = "OTEL_EXPORTER_OTLP_ENDPOINT"
@@ -296,17 +296,21 @@ fn apply_latency_point(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: st
     rep.accepted_points += 1u64; rx.accepted_points += 1u64
 }
 
-fn take_budget(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, mut budget: u64) -> bool {
-    if budget == 0u64 {
+priv struct IngestBudget {
+    remaining: u64,
+}
+
+fn take_budget(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, mut budget: IngestBudget) -> bool {
+    if budget.remaining == 0u64 {
         rep.rejected_points += 1u64
         rx.rejected_points += 1u64
         return false
     }
-    budget -= 1u64
+    budget.remaining -= 1u64
     true
 }
 
-fn ingest_num_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, res_service: str, pts: Vec<OtlpNumberPoint>, mut budget: u64) {
+fn ingest_num_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, res_service: str, pts: Vec<OtlpNumberPoint>, mut budget: IngestBudget) {
     for i in 0..pts.len() {
         if !take_budget(mut rx, mut rep, mut budget) { continue }
         let attrs = pts[i].attributes.clone() ?? []
@@ -321,7 +325,7 @@ fn ingest_num_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str,
     }
 }
 
-fn ingest_hist_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, res_service: str, pts: Vec<OtlpHistPoint>, mut budget: u64) {
+fn ingest_hist_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, res_service: str, pts: Vec<OtlpHistPoint>, mut budget: IngestBudget) {
     for i in 0..pts.len() {
         if !take_budget(mut rx, mut rep, mut budget) { continue }
         let attrs = pts[i].attributes.clone() ?? []
@@ -342,7 +346,7 @@ fn is_supported_gen_ai_metric(name: str) -> bool {
         || name == "gen_ai.server.time_per_output_token"
 }
 
-fn ingest_metric(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, res_service: str, m: OtlpMetric, mut budget: u64) {
+fn ingest_metric(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, res_service: str, m: OtlpMetric, mut budget: IngestBudget) {
     if !is_supported_gen_ai_metric(m.name) {
         rep.ignored_metrics += 1u64
         rx.ignored_metrics += 1u64
@@ -367,7 +371,7 @@ pub fn OtlpReceiver.ingest_json(mut rx: OtlpReceiver, body: str) -> Result<OtlpI
         bad => return .Err("invalid OTLP JSON: ${bad.format()}")
     }
     let rep = OtlpIngestReport { accepted_points: 0u64, rejected_points: 0u64, ignored_metrics: 0u64, duplicates_dropped: 0u64, partial_usage_points: 0u64 }
-    let budget = OTLP_MAX_POINTS_PER_REQ
+    let budget = IngestBudget { remaining: OTLP_MAX_POINTS_PER_REQ }
     let rms = req.resourceMetrics ?? []
     for i in 0..rms.len() {
         let res_attrs = match rms[i].resource.clone() { .Some(r) => r.attributes ?? [], .None => [] }

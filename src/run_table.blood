@@ -1,7 +1,7 @@
 /// Bounded LRU Active Run Table with aggregate rollup and fixed-bucket log histograms.
 /// Evicted runs leave aggregate counters and global latency histograms intact while
 /// keeping resident memory strictly bounded.
-namespace pacemaker
+namespace telltale
 
 /// Default maximum active runs kept resident in the LRU table.
 pub const RUN_TABLE_DEFAULT_MAX: u64 = 128u64
@@ -138,11 +138,15 @@ pub fn ActiveRunTable.len(t: ActiveRunTable) -> u64 {
 }
 
 fn find_lru_run_slot(entries: Vec<RunEntry>) -> u64 {
+    if entries.is_empty() {
+        return 0u64
+    }
     let best_idx = 0u64
-    let best_seq = entries[0u64].last_seq
-    for i in 1..entries.len() {
-        if entries[i].last_seq < best_seq {
-            best_seq = entries[i].last_seq
+    let best_seq = 0u64
+    for i in 0..entries.len() {
+        let seq = entries[i].last_seq
+        if i == 0u64 || seq < best_seq {
+            best_seq = seq
             best_idx = i
         }
     }

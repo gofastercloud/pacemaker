@@ -1,5 +1,5 @@
 /// Fixed-capacity O(1) circular history buffer for continuous `telltale` samples.
-namespace pacemaker
+namespace telltale
 
 /// Bounded ring buffer storing up to `capacity` `SystemSnapshot`s with zero unbounded growth.
 @derive(Eq, Show)

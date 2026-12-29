@@ -1,6 +1,6 @@
 /// Pure SHA-256, constant-time compare, auth header parsing, principals, and filter helpers.
 /// Zero IO, zero external dependencies, zero plaintext credential persistence or logging.
-namespace pacemaker
+namespace telltale
 
 const U32_MASK: u64 = 4294967295u64
 const HEX_DIGITS: str = "0123456789abcdef"

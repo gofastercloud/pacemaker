@@ -1,5 +1,5 @@
 /// Deterministic client tests; round-trip against the real router, no sleeps.
-namespace pacemaker
+namespace telltale
 
 test "builders validate and encode" {
     let l: Vec<MetricLabel> = [MetricLabel { key: "core", value: "0" }]

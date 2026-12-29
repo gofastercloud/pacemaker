@@ -1,6 +1,6 @@
 /// Generic alarm engine: hysteresis, per-alarm cooldown and dedup fingerprints. Works for any metric series
 /// (host load, AI-harness quota remaining, burn rate); no product-specific knowledge.
-namespace pacemaker
+namespace telltale
 
 /// Max rules held by one engine (bounds memory).
 pub const ALARM_MAX_RULES: u64 = 256u64

@@ -1,7 +1,7 @@
 /// Optional fixed-size 4-16 MiB circular disk flight-recorder ring surviving OOM and kernel panics.
 /// Uses dual checksummed A/B superblocks, fixed-size CRC32-protected slots, `O_NOFOLLOW`,
 /// and forward post-superblock recovery to tolerate torn writes and panics mid-flush.
-namespace pacemaker
+namespace telltale
 
 /// Minimum, maximum, default, and slot bounds for the circular disk flight-recorder ring.
 pub const DISK_RING_MIN_BYTES: u64 = 4_194_304u64
@@ -259,7 +259,7 @@ priv fn pick_superblock(fd: std.os.Fd) -> Option<RingSuperblock> needs { std.sys
     }
 }
 
-priv fn write_superblock_ab(fd: std.os.Fd, sb: RingSuperblock) needs { std.sys.Fs } fails { PacemakerError } {
+priv fn write_superblock_ab(fd: std.os.Fd, sb: RingSuperblock) needs { std.sys.Fs } fails { TelltaleError } {
     let bytes = encode_superblock(sb)
     let off = if (sb.next_seq % 2u64) == 0u64 { 0u64 } else { DISK_RING_SUPERBLOCK_BYTES }
     let _ = std.sys.Fs.write_at(fd, off, bytes.view_of()) catch {
@@ -306,7 +306,7 @@ pub fn DiskFlightRing.open(
     file_bytes: u64,
     slot_bytes: u64,
     sync_each_write: bool,
-) -> DiskFlightRing needs { std.sys.Fs } fails { PacemakerError } {
+) -> DiskFlightRing needs { std.sys.Fs } fails { TelltaleError } {
     match validate_disk_ring_size(file_bytes) {
         .Ok(_) => (),
         .Err(msg) => fail .InvalidConfig { reason: msg },
@@ -363,7 +363,7 @@ pub fn DiskFlightRing.append(
     kind: FlightRecordKind,
     ts_ns: u64,
     payload: str,
-) -> u64 needs { std.sys.Fs } fails { PacemakerError } {
+) -> u64 needs { std.sys.Fs } fails { TelltaleError } {
     if ring.fd < 0 { fail .SinkFailed { reason: "disk ring is closed" } }
     let seq = if ring.sb.next_seq == 0u64 { 1u64 } else { ring.sb.next_seq }
     let slot_sz = ring.sb.slot_bytes.to_u64()
@@ -392,7 +392,7 @@ pub fn DiskFlightRing.append(
 }
 
 /// Flushes buffered data blocks and metadata (`Ordered` or `Stable`) to durable storage.
-pub fn DiskFlightRing.sync(mut ring: DiskFlightRing, mode: std.os.SyncMode) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn DiskFlightRing.sync(mut ring: DiskFlightRing, mode: std.os.SyncMode) needs { std.sys.Fs } fails { TelltaleError } {
     if ring.fd < 0 { fail .SinkFailed { reason: "disk ring is closed" } }
     let fd = std.os.from_raw(ring.fd)
     let res = try { std.sys.Fs.sync(fd, mode) catch { e => fail .SinkFailed { reason: "disk ring sync: ${e}" } } }

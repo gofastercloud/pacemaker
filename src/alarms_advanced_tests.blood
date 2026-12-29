@@ -1,5 +1,5 @@
 /// Deterministic advanced-alarm tests: time is injected via point timestamps; no sleeps.
-namespace pacemaker
+namespace telltale
 
 const S: u64 = 1000000000u64
 

@@ -1,5 +1,5 @@
 /// Core data types, configuration, snapshots, and anomaly events for `telltale`.
-namespace pacemaker
+namespace telltale
 
 /// Metric channel tracked by the statistical anomaly detector.
 @derive(Eq, Show, Copy, std.Json)
@@ -63,7 +63,7 @@ pub enum OutputFormat {
 
 /// Configurable runtime options for `telltale`.
 @derive(Eq, Show, std.Json)
-pub struct PacemakerConfig {
+pub struct TelltaleConfig {
     pub interval_ms: u64,
     pub history_capacity: u64,
     pub warmup_samples: u64,
@@ -84,8 +84,8 @@ pub struct PacemakerConfig {
 }
 
 /// Default `telltale` configuration (1 Hz sampling, 3600s history ring, statistical detection).
-pub fn PacemakerConfig.defaults() -> PacemakerConfig {
-    PacemakerConfig {
+pub fn TelltaleConfig.defaults() -> TelltaleConfig {
+    TelltaleConfig {
         interval_ms: 1000u64,
         history_capacity: 3600u64,
         warmup_samples: 30u64,
@@ -188,7 +188,7 @@ pub struct AnomalyEvent {
 
 /// Typed error returned by `telltale` probes, parsers, or CLI options.
 @derive(Eq, Show)
-pub enum PacemakerError {
+pub enum TelltaleError {
     InvalidConfig { reason: str },
     ProbeFailed { reason: str },
     SinkFailed { reason: str },

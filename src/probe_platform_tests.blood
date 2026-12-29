@@ -1,5 +1,5 @@
 /// Deterministic parser, formatter, and exporter tests for `probe_platform.blood` (zero wall-clock sleeps).
-namespace pacemaker
+namespace telltale
 
 /// Trimmed excerpt of real `ioreg -r -d 1 -w 0 -c AGXAccelerator` output on Apple M5.
 priv const IOREG_FIXTURE: str = "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1000004dc, registered, matched, active, busy 0 (6009 ms), retain 96>\n  {\n    \"IOMatchedAtBoot\" = Yes\n    \"PerformanceStatistics\" = {\"In use system memory (driver)\"=0,\"Alloc system memory\"=2697379840,\"Tiler Utilization %\"=25,\"recoveryCount\"=0,\"lastRecoveryTime\"=0,\"Renderer Utilization %\"=30,\"TiledSceneBytes\"=622592,\"Device Utilization %\"=30,\"SplitSceneCount\"=0,\"Allocated PB Size\"=111673344,\"In use system memory\"=1184169984}\n    \"model\" = \"Apple M5\"\n    \"gpu-core-count\" = 10\n  }\n"
@@ -349,7 +349,7 @@ test "record_snapshot and MetricsExporter propagate proc_capacity and omit unava
 
 test "SystemProbe proc_capacity enforces scope parity on live host" {
     provide { std.sys.Host, SystemProbe } {
-        let cfg = PacemakerConfig.defaults()
+        let cfg = TelltaleConfig.defaults()
         let empty_snap = try { ProbeBackend.collect(cfg, 100u64)? }
         let .Ok(s0) = empty_snap else { assert(false); return }
         let .Some(cap0) = s0.proc_capacity else { assert(false); return }
@@ -364,7 +364,7 @@ test "SystemProbe proc_capacity enforces scope parity on live host" {
             assert(cap0.limit is .Some(l) && l > 0u64)
 
             // Non-empty proc_prefixes reuses the single ps fork and counts only current UID.
-            let cfg_ps = PacemakerConfig.defaults()
+            let cfg_ps = TelltaleConfig.defaults()
             cfg_ps.proc_prefixes.push("launchd")
             let ps_snap = try { ProbeBackend.collect(cfg_ps, 101u64)? }
             let .Ok(s1) = ps_snap else { assert(false); return }

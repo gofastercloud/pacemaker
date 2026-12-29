@@ -1,5 +1,5 @@
 /// Silent Learning Mode: builds Welford/EWMA/MAD baselines while statistical alerts are suppressed, persisted atomically.
-namespace pacemaker
+namespace telltale
 
 /// Maximum recent samples retained per metric for the MAD estimate.
 pub const LEARN_WINDOW_CAP: u64 = 64u64
@@ -137,7 +137,7 @@ pub fn LearningState.seed_detector(st: LearningState, mut det: AnomalyDetector) 
 }
 
 /// Parses `30s`, `15m`, `2h`, `1d` (bare number = seconds) into seconds.
-pub fn parse_duration_secs(raw: str) -> u64 fails { PacemakerError } {
+pub fn parse_duration_secs(raw: str) -> u64 fails { TelltaleError } {
     let s = raw.trim()
     if s.is_empty() {
         fail .InvalidConfig { reason: "empty --learn duration" }
@@ -178,15 +178,15 @@ priv fn encode_baseline(key: str, b: Baseline) -> str {
     "${key}=${b.welford.count};${b.welford.mean};${b.welford.m2};${b.ewma.count};${b.ewma.mean};${b.ewma.var};${w}\n"
 }
 
-priv fn pf(s: str) -> f64 fails { PacemakerError } {
+priv fn pf(s: str) -> f64 fails { TelltaleError } {
     std.num.parse_f64(s) catch { _ => fail .InvalidConfig { reason: "corrupt learning state value '${s}'" } }
 }
 
-priv fn pu(s: str) -> u64 fails { PacemakerError } {
+priv fn pu(s: str) -> u64 fails { TelltaleError } {
     std.num.parse_u64(s) catch { _ => fail .InvalidConfig { reason: "corrupt learning state value '${s}'" } }
 }
 
-priv fn decode_baseline(v: str) -> Baseline fails { PacemakerError } {
+priv fn decode_baseline(v: str) -> Baseline fails { TelltaleError } {
     let f = v.split(";")
     if f.len() != 7u64 {
         fail .InvalidConfig { reason: "corrupt learning baseline" }
@@ -212,7 +212,7 @@ pub fn LearningState.encode(st: LearningState) -> str {
 }
 
 /// Restores persisted progress into `st`. A changed `--learn` duration keeps samples but re-evaluates maturity.
-pub fn LearningState.decode_into(mut st: LearningState, text: str) fails { PacemakerError } {
+pub fn LearningState.decode_into(mut st: LearningState, text: str) fails { TelltaleError } {
     let lines = text.split("\n")
     if lines.len() == 0u64 || lines[0] != "telltale-learning-v1" {
         fail .InvalidConfig { reason: "unrecognised learning state header" }
@@ -249,12 +249,12 @@ pub fn learning_state_path(dir: str) -> str {
 }
 
 /// Atomically persists `st` under `dir` with mode 0600 inside a verified non-symlink 0700 dir.
-pub fn LearningState.save(st: LearningState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn LearningState.save(st: LearningState, dir: str) needs { std.sys.Fs } fails { TelltaleError } {
     state_write_atomic(dir, learning_state_path(dir), st.encode(), "learning state")?
 }
 
 /// Loads persisted state from `dir` if present; a missing dir/file is a no-op, a corrupt file is an error.
-pub fn LearningState.load(mut st: LearningState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn LearningState.load(mut st: LearningState, dir: str) needs { std.sys.Fs } fails { TelltaleError } {
     if state_read_text(dir, learning_state_path(dir), "learning state")? is .Some(text) {
         st.decode_into(text)?
     }

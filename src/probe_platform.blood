@@ -1,6 +1,6 @@
 /// Pure parsers, `MetricRegistry` recording, and Prometheus rendering for macOS GPU/thermal and Linux cgroup v2
 /// probes (zero I/O).
-namespace pacemaker
+namespace telltale
 
 /// Marker opening the `PerformanceStatistics` dictionary in `ioreg -c AGXAccelerator` output.
 pub const PERF_STATS_MARKER: str = "\"PerformanceStatistics\" = {"

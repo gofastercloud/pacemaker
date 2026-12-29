@@ -1,6 +1,6 @@
 /// Deterministic decoder tests and live host consistency checks for `probe_native.blood`
 /// (zero wall-clock sleeps, zero `pub` items).
-namespace pacemaker
+namespace telltale
 
 priv fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
     buf[off] = (v & 255u32).to_u8()
@@ -217,7 +217,7 @@ test "live native probes match bounded subprocess fallbacks within drift toleran
         }
 
         // End-to-end NativeSystemProbe collect returns valid snapshot.
-        let cfg = PacemakerConfig.defaults()
+        let cfg = TelltaleConfig.defaults()
         let snap_res = try { ProbeBackend.collect(cfg, 42u64)? }
         assert(snap_res is .Ok(s) && s.ts_ns == 42u64 && s.cpu_cores >= 1u64 && s.mem_total_mib > 0u64)
     }

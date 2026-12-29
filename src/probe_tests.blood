@@ -1,5 +1,5 @@
 /// Security and error-propagation tests for `probe.blood` (zero wall-clock sleeps).
-namespace pacemaker
+namespace telltale
 
 test "run_cmd_stdout propagates spawn and non-zero exit errors instead of swallowing them" {
     provide { std.sys.Host } {
@@ -179,7 +179,7 @@ test "probe_static_host_facts and SystemProbe return valid host facts" {
             assert(facts.cpu_cores >= 1u64)
             assert(facts.mem_bytes > 0u64)
         }
-        let cfg = PacemakerConfig.defaults()
+        let cfg = TelltaleConfig.defaults()
         let snap = try { ProbeBackend.collect(cfg, 12345u64)? }
         assert(snap is .Ok(s) && s.cpu_cores >= 1u64 && s.ts_ns == 12345u64)
     }

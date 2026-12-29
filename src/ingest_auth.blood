@@ -1,5 +1,5 @@
 /// Metric namespace isolation, per-namespace quotas, AuthN/AuthZ, denial counters, and TOML grant parsing.
-namespace pacemaker
+namespace telltale
 
 /// Default per-namespace custom series limit (within global `INGEST_MAX_SERIES`).
 pub const INGEST_DEFAULT_NS_MAX_SERIES: u64 = 64u64
@@ -317,7 +317,7 @@ pub fn IngestAuth.prune_sse(mut a: IngestAuth, alive_fds: Vec<i32>) {
     a.sse_scopes = kept
 }
 
-fn parse_grant_hashes(v: toml.Value, key: str) -> Vec<str> fails { PacemakerError } {
+fn parse_grant_hashes(v: toml.Value, key: str) -> Vec<str> fails { TelltaleError } {
     let raw: Vec<str> = match v {
         .Str { v: s } => [s.clone()],
         .Array(_) => as_str_list(v, key)?,
@@ -331,7 +331,7 @@ fn parse_grant_hashes(v: toml.Value, key: str) -> Vec<str> fails { PacemakerErro
     out
 }
 
-fn parse_grant_scopes(es: Vec<toml.Entry>) -> (bool, bool) fails { PacemakerError } {
+fn parse_grant_scopes(es: Vec<toml.Entry>) -> (bool, bool) fails { TelltaleError } {
     let .Some(v) = entry_val(es, "scopes") else { return (true, true) }
     let items = as_str_list(v, "scopes")?
     if items.is_empty() { fail bad("[[ingest.namespaces]] scopes cannot be empty") }
@@ -346,7 +346,7 @@ fn parse_grant_scopes(es: Vec<toml.Entry>) -> (bool, bool) fails { PacemakerErro
     (r, w)
 }
 
-fn parse_grant_uids(es: Vec<toml.Entry>) -> Vec<u64> fails { PacemakerError } {
+fn parse_grant_uids(es: Vec<toml.Entry>) -> Vec<u64> fails { TelltaleError } {
     let .Some(v) = entry_val(es, "uids") else { return [] }
     let .Array(items) = v else { fail bad("uids must be an array of integers") }
     let out: Vec<u64> = []
@@ -358,7 +358,7 @@ fn parse_grant_uids(es: Vec<toml.Entry>) -> Vec<u64> fails { PacemakerError } {
     out
 }
 
-fn build_ns_grant(es: Vec<toml.Entry>) -> NamespaceGrant fails { PacemakerError } {
+fn build_ns_grant(es: Vec<toml.Entry>) -> NamespaceGrant fails { TelltaleError } {
     check_entries(es, ["name", "max_series", "scopes", "uids", "credential_sha256", "token_sha256"], "[[ingest.namespaces]]")?
     let ns = toml_req_str(es, "name", "[[ingest.namespaces]]")?
     if !is_valid_namespace_name(ns) { fail bad("invalid or reserved namespace '${ns}'") }
@@ -385,7 +385,7 @@ fn build_ns_grant(es: Vec<toml.Entry>) -> NamespaceGrant fails { PacemakerError 
 }
 
 /// Parses `[ingest]` table containing `[[ingest.namespaces]]` grants.
-pub fn parse_ingest_table(val: toml.Value) -> Vec<NamespaceGrant> fails { PacemakerError } {
+pub fn parse_ingest_table(val: toml.Value) -> Vec<NamespaceGrant> fails { TelltaleError } {
     let .Table(top) = val else { fail bad("[ingest] must be a table") }
     check_entries(top, ["namespaces"], "[ingest]")?
     let .Some(ns_val) = entry_val(top, "namespaces") else { return [] }

@@ -1,6 +1,6 @@
 /// Zero-fork native OS probes (`statvfs`, `getloadavg`, `sysctlbyname`, `mach_host_self`, `host_statistics64`)
 /// with strict fail-closed decoders so callers can safely fall back to bounded subprocesses.
-namespace pacemaker
+namespace telltale
 
 /// Read-only libc/Mach FFI surface matching the owner-approved symbols in `package.blood`.
 extern service NativeOsCalls {

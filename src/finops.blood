@@ -1,7 +1,7 @@
 /// Pure numeric agent FinOps behavioural vitals (zero raw logs or prompts).
 /// Provides `context_rebuild_ratio` thrash detection and a self-calibrating rolling-window
 /// Quota & Budget Envelope with a `cost_usd_micros/min` spend-velocity circuit breaker.
-namespace pacemaker
+namespace telltale
 
 const FINOPS_NS_PER_S: u64 = 1000000000u64
 const FINOPS_NS_PER_MIN: u64 = 60000000000u64

@@ -1,6 +1,6 @@
 /// Deterministic tests for metric namespace isolation, quotas, AuthN/AuthZ, and denial counters.
 /// Zero wall-clock sleeps and zero plaintext credential literals.
-namespace pacemaker
+namespace telltale
 
 fn mk_auth_scheme() -> str {
     let s = "Be"
@@ -139,10 +139,10 @@ test "parse_file_config parses [[ingest.namespaces]] and rejects unsafe or inval
 }
 
 test "configure_daemon_auth wires Engine, ApiState, and MetricsServer with strict namespace enforcement" {
-    let eng = TelltaleEngine.new(PacemakerConfig.defaults())
+    let eng = TelltaleEngine.new(TelltaleConfig.defaults())
     let st = ApiState.new(MetricRegistry.with_defaults())
     let cred = mk_cred("wire")
-    let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [mk_grant("alpha", 2u64, true, true, [501u64], cred)] }
+    let fc = FileConfig { cfg: TelltaleConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [mk_grant("alpha", 2u64, true, true, [501u64], cred)] }
     configure_daemon_auth(mut eng, mut st, fc, .Some(501u32))
     assert(st.ingest.auth.configured && st.ingest.auth.enforce_namespace && st.ingest.auth.has_grants())
     assert(eng.metrics_auth.configured && eng.metrics_auth.has_grants())

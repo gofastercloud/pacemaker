@@ -1,5 +1,5 @@
 /// Online statistics toolkit: Welford z-score, EWMA, robust MAD, least-squares slope, percentiles, hysteresis.
-namespace pacemaker
+namespace telltale
 
 /// Online Welford mean/variance tracker with cooldown hysteresis.
 @derive(Eq, Show)

@@ -1,7 +1,7 @@
 /// Advanced alarm rules: predictive runway (linear time-to-exhaustion), sustained `for_s` anti-flap,
 /// composite AND/OR over several conditions, and fingerprint snooze/mute TTL windows.
 /// Time is always injected (`now_ns`), so behaviour is deterministic and testable without sleeps.
-namespace pacemaker
+namespace telltale
 
 /// Points used for the linear fit of a runway condition.
 pub const RUNWAY_FIT_POINTS: u64 = 64u64

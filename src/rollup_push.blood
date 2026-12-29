@@ -1,6 +1,6 @@
 /// Optional 60s rolled-up OTLP/HTTP JSON push strictly for unreachable edge and CI nodes.
 /// Prometheus pull remains the Cloud default; pushing from reachable Cloud nodes is rejected fail-closed.
-namespace pacemaker
+namespace telltale
 
 /// Minimum and default rollup interval in seconds (60 s).
 pub const ROLLUP_PUSH_INTERVAL_S: u64 = 60u64
@@ -246,9 +246,9 @@ pub fn RollupWindow.should_flush(w: RollupWindow, now_ns: u64) -> bool {
     now_ns >= due_ns
 }
 
-priv fn push_gauge_dp(mut out: str, stat: str, val: f64, ts_ns: u64, first: bool) {
-    if !first { out.push(",") }
-    out.push("{\"attributes\":[{\"key\":\"rollup\",\"value\":{\"stringValue\":\"${stat}\"}}],\"timeUnixNano\":\"${ts_ns}\",\"asDouble\":${val}}")
+priv fn fmt_gauge_dp(stat: str, val: f64, ts_ns: u64, first: bool) -> str {
+    let prefix = if first { "" } else { "," }
+    "${prefix}{\"attributes\":[{\"key\":\"rollup\",\"value\":{\"stringValue\":\"${stat}\"}}],\"timeUnixNano\":\"${ts_ns}\",\"asDouble\":${val}}"
 }
 
 /// Serialises and drains the current rollup window into OTLP/HTTP JSON (`ExportMetricsServiceRequest`).
@@ -265,11 +265,11 @@ pub fn RollupWindow.drain_otlp_json(mut w: RollupWindow, now_ns: u64) -> Option<
         let b = w.buckets[i]
         let avg = if b.count > 0u64 { b.sum / b.count.to_f64() } else { 0.0 }
         out.push("{\"name\":${std.json.encode(b.name)},\"gauge\":{\"dataPoints\":[")
-        push_gauge_dp(mut out, "last", b.last, b.last_ts_ns, true)
-        push_gauge_dp(mut out, "avg", avg, b.last_ts_ns, false)
-        push_gauge_dp(mut out, "min", b.min, b.last_ts_ns, false)
-        push_gauge_dp(mut out, "max", b.max, b.last_ts_ns, false)
-        push_gauge_dp(mut out, "count", b.count.to_f64(), b.last_ts_ns, false)
+        out.push(fmt_gauge_dp("last", b.last, b.last_ts_ns, true))
+        out.push(fmt_gauge_dp("avg", avg, b.last_ts_ns, false))
+        out.push(fmt_gauge_dp("min", b.min, b.last_ts_ns, false))
+        out.push(fmt_gauge_dp("max", b.max, b.last_ts_ns, false))
+        out.push(fmt_gauge_dp("count", b.count.to_f64(), b.last_ts_ns, false))
         out.push("]}}")
     }
     out.push("]}]}]}")

@@ -1,6 +1,6 @@
 /// Shared bounded non-blocking HTTP/1.1 wire transport helpers for `telltale`.
 /// Zero external dependencies and zero cross-module references to private `api_http` helpers.
-namespace pacemaker
+namespace telltale
 
 /// HTTP header size, I/O deadline, retry, and backoff bounds.
 pub const METRICS_MAX_HEADER_BYTES: u64 = 8192u64

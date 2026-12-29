@@ -1,6 +1,6 @@
 /// Opt-in AI harness usage & burn-rate collectors (`agy usage`, `opencode stats`, local Claude JSONL).
 /// Strictly zero OAuth / credential access: invokes only public CLI stats commands or reads local JSONL logs.
-namespace pacemaker
+namespace telltale
 
 /// Default finite bounds for harness subprocesses and local Claude JSONL reads.
 pub const HARNESS_CMD_TIMEOUT_MS: u64 = 5000u64
@@ -292,7 +292,7 @@ pub fn HarnessTracker.record_reports(
     out
 }
 
-priv fn run_harness_cmd(program: str, args: [str]) -> str needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+priv fn run_harness_cmd(program: str, args: [str]) -> str needs { std.sys.Process, std.sys.Clock } fails { TelltaleError } {
     run_cmd_stdout_bounded(program, args, HARNESS_CMD_TIMEOUT_MS, HARNESS_CMD_MAX_BYTES)?
 }
 

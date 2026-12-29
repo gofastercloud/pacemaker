@@ -1,6 +1,6 @@
 /// Bounded LRU streaming token deduplication by `provider_response_id`,
 /// `cachedContentTokenCount -> 0` normalisation, and `partial_usage` tagging.
-namespace pacemaker
+namespace telltale
 
 /// Default maximum `provider_response_id` entries retained in the dedup LRU cache.
 pub const DEDUP_DEFAULT_CAPACITY: u64 = 512u64

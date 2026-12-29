@@ -1,14 +1,14 @@
 /// Swappable host telemetry `ProbeBackend` and decoupled `EventSink` services.
-namespace pacemaker
+namespace telltale
 
 /// Swappable telemetry collector seam (mockable for 100% deterministic tests).
 pub service ProbeBackend default SystemProbe {
-    fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError };
+    fn collect(cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError };
 }
 
 /// Decoupled event output sink (stdout NDJSON/compact + optional UDS wake-up notification).
 pub service EventSink default SystemEventSink {
-    fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError };
+    fn emit_line(line: str, notify_uds: Option<str>) fails { TelltaleError };
 }
 
 /// Static host facts cached once at boot (`hw.ncpu` and `hw.memsize` on macOS).
@@ -19,7 +19,7 @@ pub struct StaticHostFacts {
 }
 
 /// Reads a UTF-8 text file up to `max_bytes` bytes (bounded memory, never unbounded `read_text`).
-pub fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { PacemakerError } {
+pub fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { TelltaleError } {
     if max_bytes == 0u64 {
         return ""
     }
@@ -65,7 +65,7 @@ pub fn probe_static_host_facts_native() -> StaticHostFacts needs { std.sys.Proce
 }
 
 /// Collects mount capacity stats via bounded `df -k --`.
-pub fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+pub fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock } fails { TelltaleError } {
     let out = Vec.new<MountStat>()
     for i in 0..watch_mounts.len() {
         let mp = watch_mounts[i]
@@ -78,7 +78,7 @@ pub fn collect_mounts(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Pro
 }
 
 /// Zero-fork-first variant of `collect_mounts` using `statvfs(2)` with bounded `df -k --` fallback.
-pub fn collect_mounts_native(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock, NativeOsCalls } fails { PacemakerError } {
+pub fn collect_mounts_native(watch_mounts: [str]) -> Vec<MountStat> needs { std.sys.Process, std.sys.Clock, NativeOsCalls } fails { TelltaleError } {
     let out = Vec.new<MountStat>()
     for i in 0..watch_mounts.len() {
         let mp = watch_mounts[i]
@@ -94,7 +94,7 @@ pub fn collect_mounts_native(watch_mounts: [str]) -> Vec<MountStat> needs { std.
     out
 }
 
-priv fn collect_procs(prefixes: [str], target_uid: Option<u32>) -> (Vec<ProcStat>, Option<u64>) needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+priv fn collect_procs(prefixes: [str], target_uid: Option<u32>) -> (Vec<ProcStat>, Option<u64>) needs { std.sys.Process, std.sys.Clock } fails { TelltaleError } {
     if prefixes.len() == 0u64 {
         return ([], .None)
     }
@@ -168,7 +168,7 @@ priv fn collect_macos_snapshot_with(
     loads_opt: Option<(f64, f64, f64)>,
     limit_opt: Option<u64>,
     mem_opt: Option<MemSummary>,
-) -> SystemSnapshot needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
+) -> SystemSnapshot needs { std.sys.Process, std.sys.Clock } fails { TelltaleError } {
     let cores = if facts.cpu_cores == 0u64 { 1u64 } else { facts.cpu_cores }
     let mem_bytes = facts.mem_bytes
     let l1 = 0.0
@@ -243,7 +243,7 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
     let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
 
-    fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+    fn collect(cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         let mounts = collect_mounts(cfg.watch_mounts.view_of())?
         let dirs = collect_dirs(cfg.dir_budgets.view_of())?
         let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
@@ -261,7 +261,7 @@ pub layer NativeSystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, s
     let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
 
-    fn collect(cfg: PacemakerConfig, now_ns: u64) -> SystemSnapshot fails { PacemakerError } {
+    fn collect(cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         let mounts = collect_mounts_native(cfg.watch_mounts.view_of())?
         let dirs = collect_dirs(cfg.dir_budgets.view_of())?
         let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
@@ -287,7 +287,7 @@ pub layer NativeSystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, s
 
 /// Sends a best-effort wake-up line over a local UDS socket after verifying it is not a symlink
 /// and that the connected peer shares `expected_uid`.
-pub fn notify_uds_line_with_uid(sock: str, payload: str, expected_uid: u32) needs { std.sys.Unix, std.sys.Fs } fails { PacemakerError } {
+pub fn notify_uds_line_with_uid(sock: str, payload: str, expected_uid: u32) needs { std.sys.Unix, std.sys.Fs } fails { TelltaleError } {
     let st = std.sys.Fs.lstat(sock) catch {
         e => {
             if e.kind == .NotFound {
@@ -323,7 +323,7 @@ pub fn notify_uds_line_with_uid(sock: str, payload: str, expected_uid: u32) need
 
 /// Sends a best-effort wake-up line over a local UDS socket after verifying it is not a symlink
 /// and that the connected peer shares the current effective UID.
-pub fn notify_uds_line(sock: str, payload: str) needs { std.sys.Unix, std.sys.Fs } fails { PacemakerError } {
+pub fn notify_uds_line(sock: str, payload: str) needs { std.sys.Unix, std.sys.Fs } fails { TelltaleError } {
     let (pair_a, pair_b) = std.sys.Unix.pair() catch {
         e => fail .SinkFailed { reason: "failed verifying current uid for notify_uds '${sock}': ${e}" }
     }
@@ -342,7 +342,7 @@ pub fn notify_uds_line(sock: str, payload: str) needs { std.sys.Unix, std.sys.Fs
 
 /// Production `EventSink` writing lines to stdout (and optionally notifying a decoupled UDS path via native `std.sys.Unix`).
 pub layer SystemEventSink: EventSink needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
-    fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError } {
+    fn emit_line(line: str, notify_uds: Option<str>) fails { TelltaleError } {
         let payload = "${line}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(payload).view_of()) catch {
             _ => fail .SinkFailed { reason: "failed writing telltale output to stdout" }

@@ -1,5 +1,5 @@
 /// Stateful `TelltaleEngine`, formatters, CLI flag parsing, and continuous daemon runner.
-namespace pacemaker
+namespace telltale
 
 /// Outcome of a single `TelltaleEngine.step` tick.
 @derive(Eq, Show)
@@ -12,7 +12,7 @@ pub struct StepResult {
 /// Continuous monitoring engine holding bounded history ring, detectors, and optional Prometheus exporter.
 @derive(Eq, Show)
 pub struct TelltaleEngine {
-    pub cfg: PacemakerConfig,
+    pub cfg: TelltaleConfig,
     pub ring: HistoryRing,
     pub detector: AnomalyDetector,
     pub harness_tracker: HarnessTracker,
@@ -27,7 +27,7 @@ pub struct TelltaleEngine {
 }
 
 /// Creates a new `TelltaleEngine` for `cfg`.
-pub fn TelltaleEngine.new(cfg: PacemakerConfig) -> TelltaleEngine {
+pub fn TelltaleEngine.new(cfg: TelltaleConfig) -> TelltaleEngine {
     TelltaleEngine {
         cfg: cfg.clone(),
         ring: HistoryRing.new(cfg.history_capacity),
@@ -45,7 +45,7 @@ pub fn TelltaleEngine.new(cfg: PacemakerConfig) -> TelltaleEngine {
 }
 
 /// Restores persisted learning baselines (once) and seeds the detector from them.
-pub fn TelltaleEngine.init_learning(mut engine: TelltaleEngine) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn TelltaleEngine.init_learning(mut engine: TelltaleEngine) needs { std.sys.Fs } fails { TelltaleError } {
     if engine.learning_loaded {
         return
     }
@@ -78,7 +78,7 @@ priv fn TelltaleEngine.persist_learning(mut engine: TelltaleEngine, matured: boo
 /// Marks `engine.metrics_init = true` ONLY after `MetricsServer.from_env()?` succeeds.
 pub fn TelltaleEngine.init_metrics(
     mut engine: TelltaleEngine,
-) needs { std.sys.Env, std.sys.Net } fails { PacemakerError } {
+) needs { std.sys.Env, std.sys.Net } fails { TelltaleError } {
     if engine.metrics_init {
         return
     }
@@ -111,7 +111,7 @@ pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
 pub fn TelltaleEngine.step(
     mut engine: TelltaleEngine,
     now_ns: u64,
-) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { TelltaleError } {
     let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
     engine.step_with_registry(now_ns, mut reg)?
 }
@@ -121,7 +121,7 @@ pub fn TelltaleEngine.step_with_registry(
     mut engine: TelltaleEngine,
     now_ns: u64,
     mut reg: MetricRegistry,
-) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { TelltaleError } {
     // Initialize metrics server BEFORE mutating ring/exporter; sets metrics_init only on success.
     if !engine.metrics_init {
         engine.init_metrics()?
@@ -185,15 +185,15 @@ pub enum CliMode {
     Version,
 }
 
-/// Parsed CLI invocation combining `CliMode` and `PacemakerConfig`.
+/// Parsed CLI invocation combining `CliMode` and `TelltaleConfig`.
 @derive(Eq, Show)
 pub struct CliArgs {
     pub mode: CliMode,
-    pub cfg: PacemakerConfig,
+    pub cfg: TelltaleConfig,
 }
 
 /// Parses `--watch-dir PATH:MAX_MIB` into a `DirBudget`.
-pub fn parse_dir_budget(raw: str) -> DirBudget fails { PacemakerError } {
+pub fn parse_dir_budget(raw: str) -> DirBudget fails { TelltaleError } {
     let parts = raw.split(":")
     if parts.len() != 2u64 || parts[0].trim().is_empty() {
         fail .InvalidConfig { reason: "watch-dir must be PATH:MAX_MIB (got '${raw}')" }
@@ -204,7 +204,7 @@ pub fn parse_dir_budget(raw: str) -> DirBudget fails { PacemakerError } {
     DirBudget { path: parts[0].trim().clone(), max_mib: max_mib }
 }
 
-priv fn apply_harness_flag(flag: str, val: str, mut cfg: HarnessConfig) fails { PacemakerError } {
+priv fn apply_harness_flag(flag: str, val: str, mut cfg: HarnessConfig) fails { TelltaleError } {
     if flag == "--harness" {
         let h = val.trim()
         if h == "agy" {
@@ -239,7 +239,7 @@ priv fn apply_harness_flag(flag: str, val: str, mut cfg: HarnessConfig) fails { 
     }
 }
 
-priv fn parse_u64_flag(flag: str, val: str, min_val: u64) -> u64 fails { PacemakerError } {
+priv fn parse_u64_flag(flag: str, val: str, min_val: u64) -> u64 fails { TelltaleError } {
     let v = std.num.parse_u64(val) catch {
         _ => fail .InvalidConfig { reason: "invalid ${flag} '${val}'" }
     }
@@ -265,7 +265,7 @@ priv fn is_value_flag(a: str) -> bool {
         || a == "--config"
 }
 
-priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { PacemakerError } {
+priv fn apply_value_flag(flag: str, val: str, mut cfg: TelltaleConfig) fails { TelltaleError } {
     match flag {
         "--interval-ms" => cfg.interval_ms = parse_u64_flag(flag, val, 100u64)?,
         "--history" => cfg.history_capacity = parse_u64_flag(flag, val, 1u64)?,
@@ -285,12 +285,12 @@ priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { 
 }
 
 /// Parses `telltale` CLI arguments into `CliArgs`.
-pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
-    parse_cli_args_with(args, PacemakerConfig.defaults())?
+pub fn parse_cli_args(args: [str]) -> CliArgs fails { TelltaleError } {
+    parse_cli_args_with(args, TelltaleConfig.defaults())?
 }
 
 /// Parses CLI arguments over `base` (e.g. a loaded `telltale.toml`); flags override the file.
-pub fn parse_cli_args_with(args: [str], base: PacemakerConfig) -> CliArgs fails { PacemakerError } {
+pub fn parse_cli_args_with(args: [str], base: TelltaleConfig) -> CliArgs fails { TelltaleError } {
     let mode = CliMode.Once
     let cfg = base.clone()
     let i: u64 = 0u64

@@ -1,7 +1,7 @@
 /// Agent safety tripwires (zero raw logs or prompts):
 /// - Hash-only `RetryLoopDetector` over validated 64-hex `output_sha256` digests.
 /// - Fail-closed latched liveness `DeadmanTripwire` with caller-injected timestamps.
-namespace pacemaker
+namespace telltale
 
 const DEADMAN_NS_PER_S: u64 = 1000000000u64
 const DEADMAN_MAX_REASON_LEN: u64 = 48u64
@@ -165,7 +165,7 @@ pub fn DeadmanState.as_str(s: DeadmanState) -> str {
     }
 }
 
-/// Maps `DeadmanState` onto Pacemaker's domain-neutral `PressureState`.
+/// Maps `DeadmanState` onto Telltale's domain-neutral `PressureState`.
 pub fn DeadmanState.to_pressure_state(s: DeadmanState) -> PressureState {
     match s {
         .Armed => .Nominal,

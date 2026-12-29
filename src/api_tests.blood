@@ -1,5 +1,5 @@
 /// Deterministic API tests (no wall-clock sleeps; socketpairs instead of timers).
-namespace pacemaker
+namespace telltale
 
 fn new_state() -> ApiState {
     let st = ApiState.new(MetricRegistry.with_defaults())

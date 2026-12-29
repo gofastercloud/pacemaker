@@ -1,5 +1,5 @@
 /// CLI verb tests: argument parsing and tool-call mapping, checked end to end against the in-process router.
-namespace pacemaker
+namespace telltale
 
 fn argv_of(parts: [str]) -> Vec<str> {
     let out: Vec<str> = []

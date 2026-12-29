@@ -1,6 +1,6 @@
 /// Deterministic fixture tests for opt-in AI harness usage & burn-rate collectors.
 /// Zero wall-clock sleeps and zero OAuth/credential access.
-namespace pacemaker
+namespace telltale
 
 test "parse_agy_usage_json extracts quota buckets and handles errors" {
     let fixture = "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.25,\"reset_time\":\"2026-12-31T11:34:31Z\"},{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9,\"reset_time\":\"2026-12-28T05:36:10Z\"}]},{\"name\":\"Claude and GPT models\",\"buckets\":[{\"id\":\"3p-5h\",\"window\":\"5h\",\"remaining_fraction\":1}]}]}}}"
@@ -102,7 +102,7 @@ test "HarnessTracker computes token, cost, and quota burn rates deterministicall
 }
 
 test "HarnessTracker.is_due respects opt-out default and poll interval gating" {
-    let cfg = PacemakerConfig.defaults()
+    let cfg = TelltaleConfig.defaults()
     assert(!cfg.harness.any_enabled())
     let tracker = HarnessTracker.new()
     assert(!tracker.is_due(cfg.harness, 1_000_000_000u64))

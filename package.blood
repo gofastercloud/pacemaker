@@ -3,7 +3,7 @@ Package {
     name: "bordersquirrel_telltale"
     version: "0.1.0"
     toolchain: "0.0.26"
-    entry: "pacemaker.main"
+    entry: "telltale.main"
     // `telltale mcp` serves MCP over the process stdin/stdout, so the stdio transport needs .Stdio.
     // bandage-ignore-next-line new-access -- MCP stdio transport reads requests from and writes replies to stdout
     deps: [Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "toml", source: .Blood }]

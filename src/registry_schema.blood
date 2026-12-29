@@ -1,5 +1,5 @@
 /// Strict metric/label validation, collision-safe series keys, and schema discovery.
-namespace pacemaker
+namespace telltale
 
 /// Max metric name length in bytes.
 pub const MAX_METRIC_NAME_LEN: u64 = 128u64

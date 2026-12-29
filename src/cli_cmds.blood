@@ -1,6 +1,6 @@
 /// telltale CLI verbs: `capsule | status | query | ingest | alarms | snooze | learn | mcp`.
 /// Each verb is a thin wrapper that builds the same tool call the MCP server exposes, then prints the JSON reply.
-namespace pacemaker
+namespace telltale
 
 /// Verb names recognised as the first argument (anything else falls through to the daemon flags).
 pub fn is_cli_verb(s: str) -> bool {

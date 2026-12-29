@@ -1,6 +1,6 @@
 /// Deterministic unit tests for pure numeric/hash FinOps vitals and fail-closed deadman tripwire.
 /// Zero wall-clock sleeps, zero timing assertions, zero `pub` items.
-namespace pacemaker
+namespace telltale
 
 const FT_NS_S: u64 = 1000000000u64
 const FT_NS_MIN: u64 = 60000000000u64

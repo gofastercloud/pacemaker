@@ -1,6 +1,6 @@
 /// Multi-transport alarm/subscription delivery: renders events for UDS (JSON lines), SSE and webhook (HTTP POST)
 /// and writes them to connected fds. Rendering and queueing are pure so tests need no sockets or sleeps.
-namespace pacemaker
+namespace telltale
 
 /// Max queued, undelivered messages per notifier (oldest dropped first).
 pub const NOTIFY_MAX_QUEUE: u64 = 256u64

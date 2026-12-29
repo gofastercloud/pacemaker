@@ -1,5 +1,5 @@
 /// Deterministic tests for the stats toolkit (no sleeps).
-namespace pacemaker
+namespace telltale
 
 fn near(a: f64, b: f64) -> bool {
     std.f64.abs(a - b) < 0.0001

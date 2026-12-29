@@ -1,6 +1,6 @@
 /// Optional pure-Blood upstream OTLP/HTTP JSON rollup exporter mirroring `otel.http` semantics.
 /// Wired into `OtlpReceiver` / `RunRollupSnapshot` with bounded spool RSS and fail-closed guards.
-namespace pacemaker
+namespace telltale
 
 pub const OTLP_TRANSPORT_DEFAULT_SPOOL_CAP: u64 = 16u64
 pub const OTLP_TRANSPORT_HARD_SPOOL_CAP: u64 = 32u64

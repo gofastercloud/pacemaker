@@ -1,5 +1,5 @@
 /// telltale.mcp_client: one-shot HTTP/1.1 calls over the local UDS API, shared by `telltale mcp` and CLI verbs.
-namespace pacemaker
+namespace telltale
 
 /// Upper bound on one daemon response (bounds memory; a 3600-point query is far smaller).
 pub const DAEMON_MAX_RESPONSE_BYTES: u64 = 4194304u64

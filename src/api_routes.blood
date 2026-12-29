@@ -1,5 +1,5 @@
 /// Local API route handlers split from `api.blood`.
-namespace pacemaker
+namespace telltale
 
 fn series_err(name: str, labels: Vec<MetricLabel>) -> Option<str> {
     let _ = validate_series(name, labels.view_of()) catch {

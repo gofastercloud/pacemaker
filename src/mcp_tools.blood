@@ -1,6 +1,6 @@
 /// telltale.mcp_tools: the 11 MCP tool definitions and their mapping onto local API requests.
 /// The same plans back the CLI verbs, so both surfaces stay in lockstep.
-namespace pacemaker
+namespace telltale
 
 /// Argument problem reported to the caller as a tool or CLI error (never a crash).
 @derive(Eq, Show)
@@ -44,7 +44,7 @@ fn tool_def(name: str, desc: str, schema_raw: str, read_only: bool) -> mcp.Tool 
 pub const DEFAULT_QUERY_POINTS: u64 = 20u64
 
 /// The MCP tool catalog served by `telltale mcp` (11 tools, compact schemas validated by `mcp.Schema`).
-pub fn pacemaker_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+pub fn telltale_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     let out: Vec<mcp.Tool> = []
     let empty = r#"{"type":"object","properties":{}}"#
     let metric = r#""name":{"type":"string"}"#
@@ -65,7 +65,7 @@ pub fn pacemaker_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 }
 
 /// Consolidated 5-verb MCP catalog served by `telltale mcp` to minimise per-turn schema tokens.
-pub fn pacemaker_compact_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+pub fn telltale_compact_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     let out: Vec<mcp.Tool> = []
     let empty = r#"{"type":"object","properties":{}}"#
     let metric = r#""name":{"type":"string"}"#
@@ -82,7 +82,7 @@ pub fn pacemaker_compact_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
 /// Entry for consolidated 5-verb `telltale mcp`: serves MCP over stdin/stdout via the daemon UDS API.
 pub fn serve_mcp_compact(uds: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
     let session = try {
-        let tools = pacemaker_compact_tools()?
+        let tools = telltale_compact_tools()?
         let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
         mcp.Session.new(mcp.Session.Config.new("telltale", "0.3.0"), catalog)?
     }

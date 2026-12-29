@@ -1,5 +1,5 @@
 /// Fail-closed auth, UDS ownership/mode, loopback CSRF, and byte-accurate HTTP reader helpers.
-namespace pacemaker
+namespace telltale
 
 /// Sentinel returned by legacy `current_uid()` on failure (never `0u32` / root).
 pub const API_INVALID_UID: u32 = 4294967295u32
@@ -10,7 +10,7 @@ const POSIX_PERM_MASK: u16 = 511u16
 const POSIX_MODE_0700: u16 = 448u16
 
 /// Current process UID via socketpair peer credential; fails closed on any error.
-pub fn current_uid_checked() -> u32 needs { std.sys.Unix, std.sys.Fs } fails { PacemakerError } {
+pub fn current_uid_checked() -> u32 needs { std.sys.Unix, std.sys.Fs } fails { TelltaleError } {
     let (a, b) = std.sys.Unix.pair() catch {
         e => fail .SinkFailed { reason: "current_uid socketpair failed: ${e}" }
     }
@@ -28,7 +28,7 @@ pub fn current_uid_checked() -> u32 needs { std.sys.Unix, std.sys.Fs } fails { P
 }
 
 /// Validates UDS inode kind, POSIX socket type (`S_IFSOCK`), and exact mode `0700`.
-pub fn check_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { PacemakerError } {
+pub fn check_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { TelltaleError } {
     if kind == .Symlink { fail .SinkFailed { reason: "api uds path '${path}' is a symlink" } }
     if kind != .Other { fail .SinkFailed { reason: "api uds path '${path}' is not a socket" } }
     if (mode & POSIX_S_IFMT) != POSIX_S_IFSOCK { fail .SinkFailed { reason: "api uds path '${path}' is not a unix socket" } }
@@ -36,14 +36,14 @@ pub fn check_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { Pace
 }
 
 /// Validates UDS inode kind, POSIX socket type, mode `0700`, and owner UID.
-pub fn check_uds_stat(kind: std.sys.FileKind, mode: u16, owner_uid: u32, expected_uid: u32, path: str) fails { PacemakerError } {
+pub fn check_uds_stat(kind: std.sys.FileKind, mode: u16, owner_uid: u32, expected_uid: u32, path: str) fails { TelltaleError } {
     check_uds_mode(kind, mode, path)?
     if owner_uid != expected_uid { fail .SinkFailed { reason: "api uds path '${path}' owned by uid ${owner_uid}, expected ${expected_uid}" } }
 }
 
 /// Checks an existing UDS path: requires `S_IFSOCK` mode `0700`, rejects live sockets (checking peer UID),
 /// and returns `true` only for a stale (`ECONNREFUSED`) socket. (`std.sys.Stat` omits `st_uid` without `.Ffi`.)
-pub fn verify_existing_uds_ok(path: str, expected_uid: u32) -> bool needs { std.sys.Fs, std.sys.Unix } fails { PacemakerError } {
+pub fn verify_existing_uds_ok(path: str, expected_uid: u32) -> bool needs { std.sys.Fs, std.sys.Unix } fails { TelltaleError } {
     let (skind, smode) = match (try { std.sys.Fs.lstat(path)? }) {
         .Err(e) => if e.kind == .NotFound { return false } else { fail .SinkFailed { reason: "api uds lstat '${path}': ${e}" } },
         .Ok(s) => { check_uds_mode(s.kind, s.mode, path)?; (s.kind, s.mode) },
@@ -69,7 +69,7 @@ pub fn verify_existing_uds_ok(path: str, expected_uid: u32) -> bool needs { std.
 }
 
 /// Verifies a newly bound UDS path is a `S_IFSOCK` inode with mode `0700` (unlinks on failure).
-pub fn verify_created_uds(path: str) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn verify_created_uds(path: str) needs { std.sys.Fs } fails { TelltaleError } {
     let s = std.sys.Fs.lstat(path) catch { e => fail .SinkFailed { reason: "api uds post-bind lstat '${path}': ${e}" } }
     let chk = try { check_uds_mode(s.kind, s.mode, path)? }
     if chk is .Err(e) { let _ = std.sys.Fs.remove(path) catch { _ => () }; fail e }

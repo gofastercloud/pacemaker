@@ -1,5 +1,5 @@
 /// Entrypoint for the standalone `telltale` CLI and continuous daemon.
-namespace pacemaker
+namespace telltale
 
 pub fn main() -> u8 {
     let argv = provide { std.sys.Host } { std.os.args() }
@@ -9,7 +9,7 @@ pub fn main() -> u8 {
     if argv.len() > 0u64 && is_cli_verb(argv[0]) {
         return provide { std.sys.Host } { cli_main(argv) }
     }
-    let fcfg = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
+    let fcfg = FileConfig { cfg: TelltaleConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
     let parsed = provide { std.sys.Host } {
         let raw_args = std.os.args()
         if find_config_path(raw_args.view_of()) is .Some(path) {
@@ -109,7 +109,7 @@ pub fn main() -> u8 {
 }
 
 /// Reads optional API endpoints from `TELLTALE_API_UDS` (path) and `TELLTALE_API_HTTP_PORT` (loopback only).
-fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
+fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
     let uds = std.sys.Env.var_non_empty("TELLTALE_API_UDS")
     let port: Option<u16> = .None
     if std.sys.Env.var_non_empty("TELLTALE_API_HTTP_PORT") is .Some(raw) {
@@ -314,7 +314,7 @@ fn record_snapshot(mut st: ApiState, s: SystemSnapshot) {
 }
 
 /// Loads persisted runtime alarms/subscriptions, then layers declarative ones from the config file.
-fn restore_runtime(mut st: ApiState, fc: FileConfig, dir: Option<str>) needs { std.sys.Fs } fails { PacemakerError } {
+fn restore_runtime(mut st: ApiState, fc: FileConfig, dir: Option<str>) needs { std.sys.Fs } fails { TelltaleError } {
     apply_declarative(mut st, fc)
     if dir is .Some(d) {
         runtime_load(mut st, d)?

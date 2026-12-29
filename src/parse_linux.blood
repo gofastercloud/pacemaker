@@ -1,5 +1,5 @@
 /// Pure zero-subprocess Linux `/proc` telemetry parsers for `telltale`.
-namespace pacemaker
+namespace telltale
 
 /// Splits `s` on ASCII whitespace into non-empty tokens.
 pub fn split_ws(s: str) -> Vec<str> {

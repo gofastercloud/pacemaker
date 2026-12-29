@@ -1,5 +1,5 @@
 /// Deterministic tests for external metric push ingestion (zero wall-clock sleeps).
-namespace pacemaker
+namespace telltale
 
 test "ingest validates names, labels, values, types, and mismatches" {
     let eng = IngestEngine.with_defaults()

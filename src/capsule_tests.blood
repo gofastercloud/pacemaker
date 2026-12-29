@@ -1,6 +1,6 @@
 /// Deterministic tests for GET /v1/capsule, `telltale capsule`, 5-verb MCP consolidation,
 /// and domain-neutral PressureTracker / SSE pressure state wiring (no sleeps, no pub items).
-namespace pacemaker
+namespace telltale
 
 const T_NS_S: u64 = 1000000000u64
 
@@ -128,8 +128,8 @@ test "telltale capsule CLI verb maps to telltale_capsule and returns digest" {
 }
 
 test "consolidated 5-verb MCP catalog shrinks schema bytes and handles all ops" {
-    let compact = pacemaker_compact_tools()?
-    let legacy = pacemaker_tools()?
+    let compact = telltale_compact_tools()?
+    let legacy = telltale_tools()?
     assert(compact.len() == 5u64)
     let names: Vec<str> = []
     for i in 0..compact.len() {

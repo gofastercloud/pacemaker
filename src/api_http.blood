@@ -1,5 +1,5 @@
 /// Local API transports: minimal HTTP/1.1 over a UID-scoped 0700 UDS and optional loopback TCP, plus SSE.
-namespace pacemaker
+namespace telltale
 
 /// Max accepted request size (headers + body).
 pub const API_MAX_REQUEST: u64 = 16384u64
@@ -67,7 +67,7 @@ fn send_resp_and_close(move fd: std.os.Fd, resp: str) needs { std.sys.Fs, std.sy
 }
 
 /// Starts listeners. UDS is verified/created as a same-UID mode 0700 socket; HTTP binds 127.0.0.1 only.
-pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
+pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
     let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
     if uds_path is .Some(p) {
         let my_uid = current_uid_checked()?

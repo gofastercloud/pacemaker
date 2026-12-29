@@ -1,5 +1,5 @@
 /// Deterministic `telltale.toml` and runtime-persistence tests (no sleeps).
-namespace pacemaker
+namespace telltale
 
 fn sample_toml() -> str {
     "# demo\ninterval_ms = 2000\nretention = 500 # samples\nlearn = \"2h\"\nstate_dir = \"/tmp/x\"\nprometheus_bind = \"127.0.0.1:9109\"\nwatch_dirs = [\"/var/log:512\"]\nwatch_procs = [\"nginx\", \"postgres\"]\nharness = [\"agy\", \"claude\"]\nclaude_dir = \"/tmp/c\"\nz_threshold = 4.5\n\n[[alarm]]\nname = \"host_load_1m\"\nop = \"gt\"\nthreshold = 8.5\nlabels = [\"host=a\"]\n\n[[subscription]]\nname = \"host_cpu_busy_pct\"\n"
@@ -43,7 +43,7 @@ test "pkg/toml handles literal strings, escapes, multiline arrays, and integer u
 
 test "empty config yields defaults and CLI flags override file" {
     let fc = parse_file_config("")?
-    assert(fc.cfg == PacemakerConfig.defaults())
+    assert(fc.cfg == TelltaleConfig.defaults())
     let f2 = parse_file_config(sample_toml())?
     let a = parse_cli_args_with(["--watch", "--interval-ms", "300", "--config", "x.toml"], f2.cfg)?
     assert(a.cfg.interval_ms == 300u64 && a.cfg.history_capacity == 500u64)

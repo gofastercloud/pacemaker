@@ -1,5 +1,5 @@
 /// Anomaly detector over stats.blood primitives (Welford z-score + linear drift slope) with hard emergency backstops.
-namespace pacemaker
+namespace telltale
 
 /// Stateful anomaly detector combining online z-score, directory drift slope, and hard backstops.
 @derive(Eq, Show)
@@ -58,7 +58,7 @@ pub fn compute_dir_slope_mib_per_min(recent: [SystemSnapshot], dir_path: str) ->
 /// Evaluates `snap` against statistical baselines + drift slope + emergency backstops.
 pub fn AnomalyDetector.evaluate(
     mut det: AnomalyDetector,
-    cfg: PacemakerConfig,
+    cfg: TelltaleConfig,
     ring: HistoryRing,
     snap: SystemSnapshot,
 ) -> Vec<AnomalyEvent> {
@@ -69,7 +69,7 @@ pub fn AnomalyDetector.evaluate(
 /// emergency backstops stay active unless `mute_backstops`.
 pub fn AnomalyDetector.evaluate_gated(
     mut det: AnomalyDetector,
-    cfg: PacemakerConfig,
+    cfg: TelltaleConfig,
     ring: HistoryRing,
     snap: SystemSnapshot,
     learning: bool,
@@ -90,7 +90,7 @@ pub fn AnomalyDetector.evaluate_gated(
 
 priv fn AnomalyDetector.evaluate_raw(
     mut det: AnomalyDetector,
-    cfg: PacemakerConfig,
+    cfg: TelltaleConfig,
     ring: HistoryRing,
     snap: SystemSnapshot,
 ) -> Vec<AnomalyEvent> {

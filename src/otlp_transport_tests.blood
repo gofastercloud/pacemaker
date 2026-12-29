@@ -1,6 +1,6 @@
 /// Deterministic unit tests for the pure-Blood OTLP/HTTP JSON rollup exporter.
 /// Zero wall-clock sleeps, zero pub items, and benign non-secret test fixtures only.
-namespace pacemaker
+namespace telltale
 
 fn ot_closed_loopback_addr() -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Fs } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) catch {

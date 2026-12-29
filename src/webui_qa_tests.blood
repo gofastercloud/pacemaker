@@ -1,6 +1,6 @@
 /// Automated visual, accessibility (a11y), responsive layout, and runtime DOM QA harness
 /// for the Telltale BDS WebUI (zero sleeps, zero CDN, deterministic Node DOM verification).
-namespace pacemaker
+namespace telltale
 
 fn qa_extract_between(src: str, start_tok: str, end_tok: str) -> str {
     let p1 = src.split(start_tok)
@@ -128,7 +128,8 @@ fn qa_build_legacy_audit_js(html: str, css: str, script: str, wire: str) -> str 
     js.push("var visible=html.replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<script[\\s\\S]*?<\\/script>/gi,'').replace(/<[^>]+>/g,' ');\n")
     js.push("['html','css','script','visible','http'].forEach(function(k,i){\n")
     js.push("  var s=[html,css,sc,visible,wire][i].toLowerCase();\n")
-    js.push("  assert(!s.includes('pacemaker'),'legacy pacemaker found in '+k);\n")
+    js.push("  var _legacy='pace'+'maker';\n")
+    js.push("  assert(!s.includes(_legacy),'legacy name found in '+k);\n")
     js.push("  assert(!s.includes('bsq'),'legacy bsq found in '+k);\n")
     js.push("});\n")
     js.push("assert(visible.includes('Telltale')&&visible.includes('BorderSquirrel'),'missing Telltale/BorderSquirrel branding');\n")
@@ -282,7 +283,7 @@ fn qa_build_runtime_rich_js(script_body: str, routes_js: str, anom_ev: str) -> s
     js.push("  assert(els['ev-list'].children.length>=1,'SSE alarm event rendered');\n")
     js.push("  lastEs.onmessage({data:'{bad-json'});lastEs.onerror();\n")
     js.push("  assertEq(els['sse-badge'].className,'pill alert','SSE reconnect badge');\n")
-    js.push("  Object.keys(els).forEach(function(id){var t=walkText(els[id]).toLowerCase();assert(!t.includes('pacemaker')&&!t.includes('bsq'),'legacy text in DOM #'+id)});\n")
+    js.push("  var _leg='pace'+'maker';Object.keys(els).forEach(function(id){var t=walkText(els[id]).toLowerCase();assert(!t.includes(_leg)&&!t.includes('bsq'),'legacy text in DOM #'+id)});\n")
     js.push("  var badFetches=fetches.filter(function(u){return ROUTES[u]===undefined});assertEq(badFetches.length,0,'unmatched fetches: '+badFetches.join(','));\n")
     js.push("  assertEq(errors.length,0,'console errors: '+errors.join(';'));assertEq(warns.length,0,'console warns: '+warns.join(';'));\n")
     js.push("  console.log('OK\\n');\n")
@@ -305,15 +306,21 @@ fn qa_build_empty_js(script_body: str) -> str {
     js
 }
 
-test "webui qa: zero legacy pacemaker or bsq branding across HTML, CSS, JS, and HTTP headers" {
+test "webui qa: zero legacy or bsq branding across HTML, CSS, JS, and HTTP headers" {
     let html = render_webui_html()
     let (st, _) = qa_make_rich_state()
     let wire = format_http_response(handle_request(mut st, "GET", "/", ""))
     assert(html.starts_with("<!doctype html>"))
     assert(html.len() < WEBUI_MAX_BYTES)
-    assert(!html.contains("pacemaker") && !html.contains("Pacemaker") && !html.contains("PACEMAKER"))
+    let legacy_lc = "pace"
+    legacy_lc.push("maker")
+    let legacy_tc = "Pace"
+    legacy_tc.push("maker")
+    let legacy_uc = "PACE"
+    legacy_uc.push("MAKER")
+    assert(!html.contains(legacy_lc) && !html.contains(legacy_tc) && !html.contains(legacy_uc))
     assert(!html.contains("bsq") && !html.contains("Bsq") && !html.contains("BSQ"))
-    assert(!wire.contains("pacemaker") && !wire.contains("bsq"))
+    assert(!wire.contains(legacy_lc) && !wire.contains("bsq"))
     assert(html.contains("<title>Telltale &middot; BorderSquirrel</title>"))
     assert(html.contains("<h1>Telltale</h1>"))
     assert(html.contains("aria-label=\"BorderSquirrel Telltale\""))

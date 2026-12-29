@@ -1,7 +1,7 @@
 /// Deterministic unit tests for v0.5 ingest socket, circular disk flight-recorder ring,
 /// and 60s rolled-up OTLP push for unreachable edge/CI nodes.
 /// Zero wall-clock sleeps, zero timing assertions, zero `pub` items.
-namespace pacemaker
+namespace telltale
 
 const V05_NS_S: u64 = 1_000_000_000u64
 

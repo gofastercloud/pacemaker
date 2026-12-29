@@ -1,5 +1,5 @@
 /// Deterministic unit tests for `telltale` (zero wall-clock sleeps, fixture-backed).
-namespace pacemaker
+namespace telltale
 
 fn sample_snap(ts_ns: u64, load1: f64, mem_free: f64, dir_mib: u64) -> SystemSnapshot {
     SystemSnapshot {
@@ -78,7 +78,7 @@ test "macOS sysctl, vm_stat, df -k, du -sk, and ps parsers work on real fixtures
 }
 
 test "Statistical z-score detects sudden CPU load spike after warmup and respects cooldown" {
-    let cfg = PacemakerConfig.defaults()
+    let cfg = TelltaleConfig.defaults()
     cfg.warmup_samples = 10u64
     cfg.z_threshold = 3.5
     cfg.cooldown_samples = 3u64
@@ -108,7 +108,7 @@ test "Statistical z-score detects sudden CPU load spike after warmup and respect
 }
 
 test "Drift-slope detector catches directory leak before hard emergency backstop" {
-    let cfg = PacemakerConfig.defaults()
+    let cfg = TelltaleConfig.defaults()
     cfg.warmup_samples = 50u64
     cfg.drift_slope_mib_per_min = 50.0
     let ring = HistoryRing.new(64u64)

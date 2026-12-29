@@ -1,9 +1,9 @@
 /// telltale.mcp_server: stdio Model Context Protocol server (`telltale mcp`) that bridges tool calls to the daemon UDS API.
-namespace pacemaker
+namespace telltale
 
 /// Builds the MCP session that advertises the 11 telltale tools.
 fn new_session() -> mcp.Session fails { mcp.Error } {
-    let tools = pacemaker_tools()?
+    let tools = telltale_tools()?
     let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
     mcp.Session.new(mcp.Session.Config.new("telltale", "0.1.0"), catalog)?
 }

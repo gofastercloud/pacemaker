@@ -1,5 +1,5 @@
 /// Pluggable `MetricRegistry`: dynamic per-series bounded rings with schema discovery.
-namespace pacemaker
+namespace telltale
 
 /// Registry of named, labelled series. `series_index` maps canonical key -> slot in `rings`.
 pub struct MetricRegistry {
