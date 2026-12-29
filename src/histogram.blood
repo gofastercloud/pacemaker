@@ -1,0 +1,231 @@
+/// Fixed-bucket logarithmic histogram with O(1) memory and p50/p95/p99 estimation.
+/// Uses 2 sub-buckets per doubling (1.0x and 1.5x per octave) plus an overflow bucket
+/// so exact boundaries need zero transcendental math calls.
+namespace pacemaker
+
+/// Total number of fixed buckets in every `LogHistogram` (64 * 8 B = 512 B).
+pub const HIST_BUCKET_COUNT: u64 = 64u64
+
+/// Last bucket index, reserved for values above the largest finite upper bound.
+pub const HIST_OVERFLOW_BUCKET: u64 = 63u64
+
+/// Default base upper bound for token/millisecond histograms.
+pub const HIST_TOKEN_BASE: f64 = 1.0
+
+/// Default base upper bound for sub-second latency histograms (1 ms).
+pub const HIST_SECONDS_BASE: f64 = 0.001
+
+/// Compact fixed-bucket log histogram summary with min/max and p50/p95/p99 estimates.
+@derive(Eq, Show)
+pub struct HistogramSummary {
+    pub count: u64,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+}
+
+/// Serialises a `HistogramSummary` as compact JSON.
+pub fn HistogramSummary.to_json(s: HistogramSummary) -> str {
+    "{\"count\":${s.count},\"sum\":${s.sum},\"min\":${s.min},\"max\":${s.max},\"p50\":${s.p50},\"p95\":${s.p95},\"p99\":${s.p99}}"
+}
+
+/// Fixed-bucket logarithmic histogram (64 `u64` buckets, zero growth after creation).
+@derive(Eq, Show)
+pub struct LogHistogram {
+    pub base: f64,
+    pub buckets: Vec<u64>,
+    pub count: u64,
+    pub sum: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+}
+
+/// Returns a safe positive finite base (defaults to `HIST_TOKEN_BASE` on bad input).
+fn safe_hist_base(base: f64) -> f64 {
+    if is_finite_f64(base) && base > 0.0 { base } else { HIST_TOKEN_BASE }
+}
+
+/// Creates an empty `LogHistogram` scaled at `base` (clamped to `1.0` if invalid).
+pub fn LogHistogram.new(base: f64) -> LogHistogram {
+    LogHistogram {
+        base: safe_hist_base(base),
+        buckets: Vec.filled<u64>(HIST_BUCKET_COUNT, 0u64),
+        count: 0u64,
+        sum: 0.0,
+        min_val: 0.0,
+        max_val: 0.0,
+    }
+}
+
+/// Creates an empty histogram scaled for token counts or milliseconds (`base = 1.0`).
+pub fn LogHistogram.for_tokens() -> LogHistogram {
+    LogHistogram.new(HIST_TOKEN_BASE)
+}
+
+/// Creates an empty histogram scaled for latencies in seconds (`base = 0.001`).
+pub fn LogHistogram.for_seconds() -> LogHistogram {
+    LogHistogram.new(HIST_SECONDS_BASE)
+}
+
+/// Returns the inclusive upper bound of bucket `idx` (0..=62); overflow bucket returns `-1.0`.
+pub fn hist_bucket_upper(base: f64, idx: u64) -> f64 {
+    if idx >= HIST_OVERFLOW_BUCKET {
+        return -1.0
+    }
+    let b = safe_hist_base(base)
+    let octave = idx / 2u64
+    let half = idx % 2u64
+    let val = if half == 0u64 { b } else { b * 1.5 }
+    for _i in 0..octave {
+        val = val * 2.0
+    }
+    val
+}
+
+/// Maps a finite non-negative `value` to its fixed bucket index (`0..=63`).
+pub fn hist_bucket_for(base: f64, value: f64) -> u64 {
+    let b = safe_hist_base(base)
+    if value <= b {
+        return 0u64
+    }
+    let octave_base = b
+    for octave in 0..31u64 {
+        let lo_idx = octave * 2u64
+        if value <= octave_base {
+            return lo_idx
+        }
+        let mid = octave_base * 1.5
+        if value <= mid {
+            return lo_idx + 1u64
+        }
+        octave_base = octave_base * 2.0
+    }
+    if value <= octave_base { 62u64 } else { HIST_OVERFLOW_BUCKET }
+}
+
+/// Records one non-negative finite observation; returns `false` and ignores invalid input.
+pub fn LogHistogram.record(mut h: LogHistogram, value: f64) -> bool {
+    if !is_finite_f64(value) || value < 0.0 {
+        return false
+    }
+    let idx = hist_bucket_for(h.base, value)
+    h.buckets[idx] = h.buckets[idx] + 1u64
+    if h.count == 0u64 {
+        h.min_val = value
+        h.max_val = value
+    } else {
+        if value < h.min_val { h.min_val = value }
+        if value > h.max_val { h.max_val = value }
+    }
+    h.count += 1u64
+    h.sum = h.sum + value
+    true
+}
+
+/// Estimates quantile `q` in `[0.0, 1.0]` using linear interpolation clamped to `[min, max]`.
+pub fn LogHistogram.quantile(h: LogHistogram, q: f64) -> Option<f64> {
+    if h.count == 0u64 {
+        return .None
+    }
+    let qc = if !is_finite_f64(q) || q <= 0.0 {
+        return .Some(h.min_val)
+    } else if q >= 1.0 {
+        return .Some(h.max_val)
+    } else {
+        q
+    }
+    let target = qc * h.count.to_f64()
+    let cum = 0u64
+    for i in 0..HIST_BUCKET_COUNT {
+        let bcount = h.buckets[i]
+        if bcount == 0u64 {
+            continue
+        }
+        let prev = cum
+        cum += bcount
+        if cum.to_f64() >= target {
+            if i == HIST_OVERFLOW_BUCKET {
+                return .Some(h.max_val)
+            }
+            let raw_lo = if i == 0u64 { 0.0 } else { hist_bucket_upper(h.base, i - 1u64) }
+            let raw_hi = hist_bucket_upper(h.base, i)
+            let lo = if raw_lo < h.min_val { h.min_val } else { raw_lo }
+            let hi = if raw_hi > h.max_val { h.max_val } else { raw_hi }
+            if hi <= lo {
+                return .Some(lo)
+            }
+            let frac = (target - prev.to_f64()) / bcount.to_f64()
+            let fcl = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+            return .Some(lo + fcl * (hi - lo))
+        }
+    }
+    .Some(h.max_val)
+}
+
+/// Estimated 50th percentile (median), or `.None` when empty.
+pub fn LogHistogram.p50(h: LogHistogram) -> Option<f64> {
+    h.quantile(0.5)
+}
+
+/// Estimated 95th percentile, or `.None` when empty.
+pub fn LogHistogram.p95(h: LogHistogram) -> Option<f64> {
+    h.quantile(0.95)
+}
+
+/// Estimated 99th percentile, or `.None` when empty.
+pub fn LogHistogram.p99(h: LogHistogram) -> Option<f64> {
+    h.quantile(0.99)
+}
+
+/// Returns a complete `HistogramSummary` (zeros when empty).
+pub fn LogHistogram.summary(h: LogHistogram) -> HistogramSummary {
+    if h.count == 0u64 {
+        return HistogramSummary { count: 0u64, sum: 0.0, min: 0.0, max: 0.0, p50: 0.0, p95: 0.0, p99: 0.0 }
+    }
+    HistogramSummary {
+        count: h.count,
+        sum: h.sum,
+        min: h.min_val,
+        max: h.max_val,
+        p50: h.p50() ?? h.min_val,
+        p95: h.p95() ?? h.max_val,
+        p99: h.p99() ?? h.max_val,
+    }
+}
+
+/// Merges `src` into `dst` when both share the same `base` scale; returns `false` on mismatch.
+pub fn LogHistogram.merge(mut dst: LogHistogram, src: LogHistogram) -> bool {
+    if dst.base != src.base {
+        return false
+    }
+    if src.count == 0u64 {
+        return true
+    }
+    for i in 0..HIST_BUCKET_COUNT {
+        dst.buckets[i] = dst.buckets[i] + src.buckets[i]
+    }
+    if dst.count == 0u64 {
+        dst.min_val = src.min_val
+        dst.max_val = src.max_val
+    } else {
+        if src.min_val < dst.min_val { dst.min_val = src.min_val }
+        if src.max_val > dst.max_val { dst.max_val = src.max_val }
+    }
+    dst.count += src.count
+    dst.sum = dst.sum + src.sum
+    true
+}
+
+/// Resets all buckets and summary counters to empty without reallocating.
+pub fn LogHistogram.reset(mut h: LogHistogram) {
+    for i in 0..HIST_BUCKET_COUNT {
+        h.buckets[i] = 0u64
+    }
+    h.count = 0u64
+    h.sum = 0.0
+    h.min_val = 0.0
+    h.max_val = 0.0
+}

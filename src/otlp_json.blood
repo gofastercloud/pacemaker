@@ -1,0 +1,409 @@
+/// Zero-SDK OTLP/HTTP JSON receiver (`POST /v1/metrics`) for `gen_ai.*` instruments.
+/// JSON only (Protobuf payloads are rejected fail-closed with HTTP 415).
+namespace pacemaker
+
+/// Standard OpenTelemetry environment variable pointing at the OTLP HTTP endpoint.
+pub const OTLP_ENV_ENDPOINT: str = "OTEL_EXPORTER_OTLP_ENDPOINT"
+
+/// OTLP/HTTP metrics ingestion route path.
+pub const OTLP_METRICS_PATH: str = "/v1/metrics"
+
+/// Maximum accepted OTLP/HTTP JSON request body size (1 MiB, bounds RSS).
+pub const OTLP_MAX_BODY_BYTES: u64 = 1_048_576u64
+
+/// Maximum number of datapoints processed per HTTP request (bounds CPU/memory per call).
+pub const OTLP_MAX_POINTS_PER_REQ: u64 = 1024u64
+
+/// OTLP attribute value (supports string, integer, double, and boolean JSON fields).
+@derive(Eq, Show, std.Json)
+pub struct OtlpAnyValue {
+    pub stringValue: Option<str> = .None,
+    pub intValue: Option<str> = .None,
+    pub doubleValue: Option<f64> = .None,
+    pub boolValue: Option<bool> = .None,
+}
+
+/// Single OTLP key/value attribute pair.
+@derive(Eq, Show, std.Json)
+pub struct OtlpAttr {
+    pub key: str,
+    pub value: OtlpAnyValue,
+}
+
+/// OTLP number datapoint (used by `sum` and `gauge` instruments).
+@derive(Eq, Show, std.Json)
+pub struct OtlpNumberPoint {
+    pub attributes: Option<Vec<OtlpAttr>> = .None,
+    pub timeUnixNano: Option<str> = .None,
+    pub asInt: Option<str> = .None,
+    pub asDouble: Option<f64> = .None,
+}
+
+/// OTLP histogram datapoint (reads `sum` and `count` without unbounded bucket arrays).
+@derive(Eq, Show, std.Json)
+pub struct OtlpHistPoint {
+    pub attributes: Option<Vec<OtlpAttr>> = .None,
+    pub timeUnixNano: Option<str> = .None,
+    pub count: Option<str> = .None,
+    pub sum: Option<f64> = .None,
+}
+
+/// OTLP resource, sum, gauge, histogram, scope, and top-level request wrappers.
+@derive(Eq, Show, std.Json)
+pub struct OtlpResource { pub attributes: Option<Vec<OtlpAttr>> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpSum { pub dataPoints: Option<Vec<OtlpNumberPoint>> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpGauge { pub dataPoints: Option<Vec<OtlpNumberPoint>> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpHistogram { pub dataPoints: Option<Vec<OtlpHistPoint>> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpMetric {
+    pub name: str,
+    pub unit: Option<str> = .None,
+    pub sum: Option<OtlpSum> = .None,
+    pub gauge: Option<OtlpGauge> = .None,
+    pub histogram: Option<OtlpHistogram> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpScopeMetrics { pub metrics: Option<Vec<OtlpMetric>> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpResourceMetrics {
+    pub resource: Option<OtlpResource> = .None,
+    pub scopeMetrics: Option<Vec<OtlpScopeMetrics>> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OtlpMetricsRequest { pub resourceMetrics: Option<Vec<OtlpResourceMetrics>> = .None }
+
+/// Summary of one OTLP/HTTP JSON ingestion call.
+@derive(Eq, Show)
+pub struct OtlpIngestReport {
+    pub accepted_points: u64,
+    pub rejected_points: u64,
+    pub ignored_metrics: u64,
+    pub duplicates_dropped: u64,
+    pub partial_usage_points: u64,
+}
+
+/// Zero-SDK OTLP/HTTP JSON receiver combining dedup cache, run table, and histograms.
+pub struct OtlpReceiver {
+    pub dedup: ResponseDedup,
+    pub runs: ActiveRunTable,
+    pub accepted_points: u64,
+    pub rejected_points: u64,
+    pub ignored_metrics: u64,
+    pub requests_total: u64,
+    pub requests_rejected: u64,
+}
+
+/// Creates an `OtlpReceiver` with default bounded capacities.
+pub fn OtlpReceiver.new() -> OtlpReceiver {
+    OtlpReceiver {
+        dedup: ResponseDedup.with_defaults(),
+        runs: ActiveRunTable.with_defaults(),
+        accepted_points: 0u64,
+        rejected_points: 0u64,
+        ignored_metrics: 0u64,
+        requests_total: 0u64,
+        requests_rejected: 0u64,
+    }
+}
+
+/// Creates an `OtlpReceiver` with explicit dedup and active-run LRU capacities.
+pub fn OtlpReceiver.with_limits(dedup_cap: u64, run_cap: u64) -> OtlpReceiver {
+    OtlpReceiver {
+        dedup: ResponseDedup.new(dedup_cap),
+        runs: ActiveRunTable.new(run_cap),
+        accepted_points: 0u64,
+        rejected_points: 0u64,
+        ignored_metrics: 0u64,
+        requests_total: 0u64,
+        requests_rejected: 0u64,
+    }
+}
+
+/// Resolves `OTEL_EXPORTER_OTLP_ENDPOINT` into the metrics endpoint URL; fails closed on invalid schemes.
+pub fn resolve_otlp_metrics_url(endpoint: str) -> Result<str, str> {
+    let trimmed = endpoint.trim()
+    if trimmed.is_empty() {
+        return .Err("empty OTEL_EXPORTER_OTLP_ENDPOINT")
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return .Err("OTEL_EXPORTER_OTLP_ENDPOINT must use http:// or https://")
+    }
+    let clean = trimmed
+    while clean.ends_with("/") {
+        clean = clean[0u64..(clean.len() - 1u64)].clone()
+    }
+    if clean.ends_with(OTLP_METRICS_PATH) {
+        .Ok(clean)
+    } else {
+        .Ok("${clean}${OTLP_METRICS_PATH}")
+    }
+}
+
+/// Reads and validates `OTEL_EXPORTER_OTLP_ENDPOINT` from the environment (`.None` when unset).
+pub fn otlp_endpoint_from_env() -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var(OTLP_ENV_ENDPOINT) ?? return .None
+    match resolve_otlp_metrics_url(raw) {
+        .Ok(url) => .Some(url),
+        .Err(_) => .None,
+    }
+}
+
+/// Returns `true` when the `Content-Type` header signals Protobuf or gRPC (rejected by JSON-only receiver).
+pub fn is_protobuf_content_type(ct: str) -> bool {
+    let bs = std.bytes.of_str(ct)
+    for i in 0..bs.len() {
+        if bs[i] >= 65u8 && bs[i] <= 90u8 { bs[i] = bs[i] + 32u8 }
+    }
+    let low = std.text.from_utf8_lossy(bs.view_of())
+    low.contains("protobuf") || low.contains("x-protobuf") || low.contains("grpc")
+}
+
+fn looks_like_json_object(body: str) -> bool {
+    let t = body.trim()
+    t.starts_with("{") && t.ends_with("}")
+}
+
+fn attr_str(attrs: Vec<OtlpAttr>, key: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        if attrs[i].key != key { continue }
+        if attrs[i].value.stringValue.clone() is .Some(s) { return .Some(s) }
+        if attrs[i].value.intValue.clone() is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+fn attr_bool(attrs: Vec<OtlpAttr>, key: str) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i].key != key { continue }
+        if attrs[i].value.boolValue is .Some(b) { return b }
+        if attrs[i].value.stringValue.clone() is .Some(s) { return s == "true" || s == "1" }
+    }
+    false
+}
+
+fn parse_u64_nonneg(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.starts_with("-") { return .Some(0u64) }
+    .Some(std.num.parse_u64(t) catch { _ => return .None })
+}
+
+fn attr_u64(attrs: Vec<OtlpAttr>, key: str) -> Option<u64> {
+    for i in 0..attrs.len() {
+        if attrs[i].key != key { continue }
+        if attrs[i].value.intValue.clone() is .Some(s) { return parse_u64_nonneg(s) }
+        if attrs[i].value.stringValue.clone() is .Some(s) { return parse_u64_nonneg(s) }
+        if attrs[i].value.doubleValue is .Some(d) {
+            if !is_finite_f64(d) { return .None }
+            return .Some(if d <= 0.0 { 0u64 } else { d.to_u64() })
+        }
+    }
+    .None
+}
+
+fn parse_ts_ns(raw: Option<str>) -> u64 {
+    let .Some(s) = raw else { return 0u64 }
+    std.num.parse_u64(s.trim()) catch { _ => 0u64 }
+}
+
+fn extract_num_value(as_int: Option<str>, as_double: Option<f64>) -> Option<f64> {
+    if as_double is .Some(d) {
+        return if is_finite_f64(d) { .Some(d) } else { .None }
+    }
+    if as_int is .Some(s) {
+        return .Some(std.num.parse_f64(s.trim()) catch { _ => return .None })
+    }
+    .None
+}
+
+fn extract_u64_value(as_int: Option<str>, as_double: Option<f64>) -> Option<u64> {
+    if as_int is .Some(s) {
+        let t = s.trim()
+        if t.starts_with("-") { return .None }
+        return .Some(std.num.parse_u64(t) catch { _ => return .None })
+    }
+    if as_double is .Some(d) {
+        if !is_finite_f64(d) || d < 0.0 { return .None }
+        return .Some(d.to_u64())
+    }
+    .None
+}
+
+fn first_attr_str(attrs: Vec<OtlpAttr>, keys: [str]) -> Option<str> {
+    for i in 0..keys.len() {
+        if attr_str(attrs, keys[i]) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+fn pick_meta(attrs: Vec<OtlpAttr>, res_service: str) -> (str, str, str, bool) {
+    let fallback_id = if res_service.is_empty() { RUN_DEFAULT_ID } else { res_service.clone() }
+    let run_id = first_attr_str(attrs, ["gen_ai.conversation.id", "gen_ai.request.id", "run_id", "service.instance.id"]) ?? fallback_id
+    let system = first_attr_str(attrs, ["gen_ai.system", "gen_ai.provider.name"]) ?? ""
+    let model = first_attr_str(attrs, ["gen_ai.request.model", "gen_ai.response.model"]) ?? ""
+    let is_err = match attr_str(attrs, "error.type") {
+        .Some(e) => !e.trim().is_empty(),
+        .None => false,
+    }
+    (run_id, system, model, is_err)
+}
+
+fn pick_response_id(attrs: Vec<OtlpAttr>) -> Option<str> {
+    first_attr_str(attrs, ["provider_response_id", "gen_ai.response.id"])
+}
+
+fn apply_token_point(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, attrs: Vec<OtlpAttr>, res_service: str, val_opt: Option<u64>, ts_ns: u64) {
+    let (run_id, system, model, _is_err) = pick_meta(attrs, res_service)
+    let rid = pick_response_id(attrs)
+    let explicit_partial = attr_bool(attrs, "partial_usage")
+    let has_cached_attr = attr_str(attrs, "cachedContentTokenCount").is_some()
+    let cached_opt: Option<u64> = if has_cached_attr { .Some(normalise_cached_tokens_str(attr_str(attrs, "cachedContentTokenCount"))) } else { .None }
+    let in_opt: Option<u64> = attr_u64(attrs, "gen_ai.usage.input_tokens")
+    let out_opt: Option<u64> = attr_u64(attrs, "gen_ai.usage.output_tokens")
+    let token_type = attr_str(attrs, "gen_ai.token.type") ?? ""
+    if val_opt is .Some(v) {
+        if token_type == "input" || token_type == "prompt" { in_opt = .Some(v) }
+        else if token_type == "output" || token_type == "completion" { out_opt = .Some(v) }
+        else if token_type == "cache_read" || token_type == "cached" || token_type == "cached_content" { cached_opt = .Some(v) }
+        else if in_opt.is_none() && out_opt.is_none() { explicit_partial = true }
+    } else if in_opt.is_none() && out_opt.is_none() && cached_opt.is_none() {
+        rep.rejected_points += 1u64; rx.rejected_points += 1u64; return
+    }
+    let out = rx.dedup.observe(classify_token_usage(in_opt, out_opt, cached_opt, rid, explicit_partial))
+    if out.duplicate_dropped { rep.duplicates_dropped += 1u64 }
+    if out.partial_usage { rep.partial_usage_points += 1u64 }
+    rx.runs.record_tokens(run_id, system, model, out.input_delta, out.output_delta, out.cached_delta, out.partial_usage, ts_ns)
+    rep.accepted_points += 1u64; rx.accepted_points += 1u64
+}
+
+fn apply_latency_point(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, attrs: Vec<OtlpAttr>, res_service: str, secs_opt: Option<f64>, ts_ns: u64) {
+    let .Some(secs) = secs_opt else { rep.rejected_points += 1u64; rx.rejected_points += 1u64; return }
+    if !is_finite_f64(secs) || secs < 0.0 { rep.rejected_points += 1u64; rx.rejected_points += 1u64; return }
+    let (run_id, system, model, is_err) = pick_meta(attrs, res_service)
+    if name == "gen_ai.client.operation.duration" { rx.runs.record_duration(run_id, system, model, secs, is_err, ts_ns) }
+    else if name == "gen_ai.server.time_to_first_token" { rx.runs.record_ttft(run_id, system, model, secs, ts_ns) }
+    else if name == "gen_ai.server.time_per_output_token" { rx.runs.record_tpot(run_id, system, model, secs, ts_ns) }
+    else { rep.rejected_points += 1u64; rx.rejected_points += 1u64; return }
+    rep.accepted_points += 1u64; rx.accepted_points += 1u64
+}
+
+fn take_budget(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, mut budget: u64) -> bool {
+    if budget == 0u64 {
+        rep.rejected_points += 1u64
+        rx.rejected_points += 1u64
+        return false
+    }
+    budget -= 1u64
+    true
+}
+
+fn ingest_num_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, res_service: str, pts: Vec<OtlpNumberPoint>, mut budget: u64) {
+    for i in 0..pts.len() {
+        if !take_budget(mut rx, mut rep, mut budget) { continue }
+        let attrs = pts[i].attributes.clone() ?? []
+        let ts_ns = parse_ts_ns(pts[i].timeUnixNano.clone())
+        if name == "gen_ai.client.token.usage" {
+            let v = extract_u64_value(pts[i].asInt.clone(), pts[i].asDouble)
+            apply_token_point(mut rx, mut rep, attrs, res_service, v, ts_ns)
+        } else {
+            let v = extract_num_value(pts[i].asInt.clone(), pts[i].asDouble)
+            apply_latency_point(mut rx, mut rep, name, attrs, res_service, v, ts_ns)
+        }
+    }
+}
+
+fn ingest_hist_points(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, name: str, res_service: str, pts: Vec<OtlpHistPoint>, mut budget: u64) {
+    for i in 0..pts.len() {
+        if !take_budget(mut rx, mut rep, mut budget) { continue }
+        let attrs = pts[i].attributes.clone() ?? []
+        let ts_ns = parse_ts_ns(pts[i].timeUnixNano.clone())
+        if name == "gen_ai.client.token.usage" {
+            let v = extract_u64_value(.None, pts[i].sum)
+            apply_token_point(mut rx, mut rep, attrs, res_service, v, ts_ns)
+        } else {
+            apply_latency_point(mut rx, mut rep, name, attrs, res_service, pts[i].sum, ts_ns)
+        }
+    }
+}
+
+fn is_supported_gen_ai_metric(name: str) -> bool {
+    name == "gen_ai.client.token.usage"
+        || name == "gen_ai.client.operation.duration"
+        || name == "gen_ai.server.time_to_first_token"
+        || name == "gen_ai.server.time_per_output_token"
+}
+
+fn ingest_metric(mut rx: OtlpReceiver, mut rep: OtlpIngestReport, res_service: str, m: OtlpMetric, mut budget: u64) {
+    if !is_supported_gen_ai_metric(m.name) {
+        rep.ignored_metrics += 1u64
+        rx.ignored_metrics += 1u64
+        return
+    }
+    if m.sum.clone() is .Some(s) {
+        ingest_num_points(mut rx, mut rep, m.name, res_service, s.dataPoints ?? [], mut budget)
+    }
+    if m.gauge.clone() is .Some(g) {
+        ingest_num_points(mut rx, mut rep, m.name, res_service, g.dataPoints ?? [], mut budget)
+    }
+    if m.histogram.clone() is .Some(h) {
+        ingest_hist_points(mut rx, mut rep, m.name, res_service, h.dataPoints ?? [], mut budget)
+    }
+}
+
+/// Decodes and ingests an OTLP/HTTP JSON `ExportMetricsServiceRequest` body.
+pub fn OtlpReceiver.ingest_json(mut rx: OtlpReceiver, body: str) -> Result<OtlpIngestReport, str> {
+    if body.len() > OTLP_MAX_BODY_BYTES { return .Err("payload too large") }
+    if !looks_like_json_object(body) { return .Err("expected JSON object body") }
+    let req = std.json.decode<OtlpMetricsRequest>(body) catch {
+        bad => return .Err("invalid OTLP JSON: ${bad.format()}")
+    }
+    let rep = OtlpIngestReport { accepted_points: 0u64, rejected_points: 0u64, ignored_metrics: 0u64, duplicates_dropped: 0u64, partial_usage_points: 0u64 }
+    let budget = OTLP_MAX_POINTS_PER_REQ
+    let rms = req.resourceMetrics ?? []
+    for i in 0..rms.len() {
+        let res_attrs = match rms[i].resource.clone() { .Some(r) => r.attributes ?? [], .None => [] }
+        let res_service = attr_str(res_attrs, "service.name") ?? ""
+        let sms = rms[i].scopeMetrics ?? []
+        for j in 0..sms.len() {
+            let ms = sms[j].metrics ?? []
+            for k in 0..ms.len() {
+                ingest_metric(mut rx, mut rep, res_service, ms[k].clone(), mut budget)
+            }
+        }
+    }
+    .Ok(rep)
+}
+
+/// Handles an HTTP request targeting `POST /v1/metrics` (JSON only; rejects Protobuf with 415).
+pub fn OtlpReceiver.handle_http(mut rx: OtlpReceiver, method: str, path: str, content_type: str, body: str) -> ApiResponse {
+    rx.requests_total += 1u64
+    if path != OTLP_METRICS_PATH { rx.requests_rejected += 1u64; return ApiResponse { status: 404u16, body: "{\"error\":\"not found\"}" } }
+    if method != "POST" { rx.requests_rejected += 1u64; return ApiResponse { status: 405u16, body: "{\"error\":\"method not allowed\"}" } }
+    if is_protobuf_content_type(content_type) { rx.requests_rejected += 1u64; return ApiResponse { status: 415u16, body: "{\"error\":\"protobuf not supported; use application/json\"}" } }
+    if body.len() > OTLP_MAX_BODY_BYTES { rx.requests_rejected += 1u64; return ApiResponse { status: 413u16, body: "{\"error\":\"payload too large\"}" } }
+    match rx.ingest_json(body) {
+        .Ok(rep) => if rep.rejected_points > 0u64 {
+            ApiResponse { status: 200u16, body: "{\"partialSuccess\":{\"rejectedDataPoints\":\"${rep.rejected_points}\",\"errorMessage\":\"some data points rejected\"}}" }
+        } else {
+            ApiResponse { status: 200u16, body: "{}" }
+        },
+        .Err(msg) => {
+            rx.requests_rejected += 1u64
+            ApiResponse { status: 400u16, body: "{\"error\":${std.json.encode(msg)}}" }
+        }
+    }
+}
+
+/// Returns a compact JSON status snapshot including dedup counters and run rollup.
+pub fn OtlpReceiver.status_json(rx: OtlpReceiver) -> str {
+    "{\"requests_total\":${rx.requests_total},\"requests_rejected\":${rx.requests_rejected},\"accepted_points\":${rx.accepted_points},\"rejected_points\":${rx.rejected_points},\"ignored_metrics\":${rx.ignored_metrics},\"dedup\":${rx.dedup.stats_json()},\"runs\":${rx.runs.rollup().to_json()}}"
+}

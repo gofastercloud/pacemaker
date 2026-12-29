@@ -1,0 +1,257 @@
+/// Bounded LRU streaming token deduplication by `provider_response_id`,
+/// `cachedContentTokenCount -> 0` normalisation, and `partial_usage` tagging.
+namespace pacemaker
+
+/// Default maximum `provider_response_id` entries retained in the dedup LRU cache.
+pub const DEDUP_DEFAULT_CAPACITY: u64 = 512u64
+
+/// Hard upper ceiling on dedup cache capacity to bound RSS well under 5 MiB.
+pub const DEDUP_MAX_CAPACITY: u64 = 4096u64
+
+/// Maximum accepted `provider_response_id` byte length (longer IDs are rejected as missing).
+pub const DEDUP_MAX_ID_LEN: u64 = 256u64
+
+/// Normalised token usage tuple with explicit `cachedContentTokenCount -> 0` and `partial_usage` flags.
+@derive(Eq, Show)
+pub struct NormalisedUsage {
+    pub provider_response_id: str,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cached_normalised: bool,
+    pub partial_usage: bool,
+}
+
+/// Normalises an optional unsigned token count to `0` when omitted.
+fn normalise_token_count(raw: Option<u64>) -> u64 {
+    raw ?? 0u64
+}
+
+/// Normalises an optional unsigned `cachedContentTokenCount` value to `0` when omitted.
+pub fn normalise_cached_tokens(raw: Option<u64>) -> u64 {
+    normalise_token_count(raw)
+}
+
+/// Normalises an optional signed `cachedContentTokenCount` value, clamping missing or negative values to `0`.
+pub fn normalise_cached_tokens_i64(raw: Option<i64>) -> u64 {
+    match raw {
+        .Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() },
+        .None => 0u64,
+    }
+}
+
+/// Parses an optional string-encoded `cachedContentTokenCount` attribute, returning `0` when missing, empty, or negative.
+pub fn normalise_cached_tokens_str(raw: Option<str>) -> u64 {
+    let .Some(s) = raw else { return 0u64 }
+    let t = s.trim()
+    if t.is_empty() || t == "null" || t.starts_with("-") {
+        return 0u64
+    }
+    std.num.parse_u64(t) catch { _ => 0u64 }
+}
+
+/// Builds a `NormalisedUsage` record, applying `cachedContentTokenCount -> 0` normalisation
+/// and tagging `partial_usage` whenever input, output, or `provider_response_id` is absent.
+pub fn classify_token_usage(
+    input: Option<u64>,
+    output: Option<u64>,
+    cached: Option<u64>,
+    response_id: Option<str>,
+    explicit_partial: bool,
+) -> NormalisedUsage {
+    let rid = match response_id {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() || trimmed.len() > DEDUP_MAX_ID_LEN { "" } else { trimmed }
+        }
+        .None => "",
+    }
+    let cached_normalised = cached.is_none()
+    let partial = explicit_partial || input.is_none() || output.is_none() || rid.is_empty()
+    NormalisedUsage {
+        provider_response_id: rid,
+        input_tokens: normalise_token_count(input),
+        output_tokens: normalise_token_count(output),
+        cached_tokens: normalise_cached_tokens(cached),
+        cached_normalised: cached_normalised,
+        partial_usage: partial,
+    }
+}
+
+/// High-water token snapshot retained per `provider_response_id`.
+@derive(Eq, Show)
+pub struct DedupEntry {
+    pub id: str,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub partial_usage: bool,
+    pub last_seq: u64,
+    pub seen_count: u64,
+}
+
+/// Outcome returned by `ResponseDedup.observe`.
+@derive(Eq, Show)
+pub struct DedupOutcome {
+    pub input_delta: u64,
+    pub output_delta: u64,
+    pub cached_delta: u64,
+    pub deduplicated: bool,
+    pub duplicate_dropped: bool,
+    pub partial_usage: bool,
+    pub evicted: bool,
+}
+
+/// Bounded LRU deduplicator for streaming GenAI token counts keyed by `provider_response_id`.
+pub struct ResponseDedup {
+    pub capacity: u64,
+    pub index: Map<str, u64>,
+    pub entries: Vec<DedupEntry>,
+    pub seq: u64,
+    pub unique_responses: u64,
+    pub duplicates_dropped: u64,
+    pub incremental_updates: u64,
+    pub missing_id_count: u64,
+    pub evictions: u64,
+}
+
+fn clamp_dedup_capacity(cap: u64) -> u64 {
+    if cap == 0u64 {
+        DEDUP_DEFAULT_CAPACITY
+    } else if cap > DEDUP_MAX_CAPACITY {
+        DEDUP_MAX_CAPACITY
+    } else {
+        cap
+    }
+}
+
+/// Creates a bounded `ResponseDedup` LRU cache.
+pub fn ResponseDedup.new(capacity: u64) -> ResponseDedup {
+    let cap = clamp_dedup_capacity(capacity)
+    ResponseDedup {
+        capacity: cap,
+        index: Map.new<str, u64>(),
+        entries: Vec.with_capacity<DedupEntry>(if cap > 512u64 { 512u64 } else { cap }),
+        seq: 0u64,
+        unique_responses: 0u64,
+        duplicates_dropped: 0u64,
+        incremental_updates: 0u64,
+        missing_id_count: 0u64,
+        evictions: 0u64,
+    }
+}
+
+/// Creates a `ResponseDedup` cache with `DEDUP_DEFAULT_CAPACITY`.
+pub fn ResponseDedup.with_defaults() -> ResponseDedup {
+    ResponseDedup.new(DEDUP_DEFAULT_CAPACITY)
+}
+
+/// Number of response IDs currently retained in the LRU cache.
+pub fn ResponseDedup.len(d: ResponseDedup) -> u64 {
+    d.entries.len()
+}
+
+fn find_lru_dedup_slot(entries: Vec<DedupEntry>) -> u64 {
+    let best_idx = 0u64
+    let best_seq = entries[0u64].last_seq
+    for i in 1..entries.len() {
+        if entries[i].last_seq < best_seq {
+            best_seq = entries[i].last_seq
+            best_idx = i
+        }
+    }
+    best_idx
+}
+
+fn monotonic_delta(prev: u64, cur: u64) -> u64 {
+    if cur > prev { cur - prev } else { 0u64 }
+}
+
+/// Applies streaming token deduplication for one `NormalisedUsage` observation.
+/// Repeated `provider_response_id` observations emit only monotonic positive deltas
+/// so cumulative stream chunks and duplicate final reports are never double-counted.
+pub fn ResponseDedup.observe(mut d: ResponseDedup, u: NormalisedUsage) -> DedupOutcome {
+    if u.provider_response_id.is_empty() {
+        d.missing_id_count += 1u64
+        return DedupOutcome {
+            input_delta: u.input_tokens,
+            output_delta: u.output_tokens,
+            cached_delta: u.cached_tokens,
+            deduplicated: false,
+            duplicate_dropped: false,
+            partial_usage: true,
+            evicted: false,
+        }
+    }
+    d.seq += 1u64
+    let seq = d.seq
+    if d.index.lookup(u.provider_response_id) is .Some(slot) {
+        let prev = d.entries[slot].clone()
+        let in_delta = monotonic_delta(prev.input_tokens, u.input_tokens)
+        let out_delta = monotonic_delta(prev.output_tokens, u.output_tokens)
+        let cache_delta = monotonic_delta(prev.cached_tokens, u.cached_tokens)
+        let all_zero = in_delta == 0u64 && out_delta == 0u64 && cache_delta == 0u64
+        let updated = DedupEntry {
+            id: prev.id,
+            input_tokens: prev.input_tokens + in_delta,
+            output_tokens: prev.output_tokens + out_delta,
+            cached_tokens: prev.cached_tokens + cache_delta,
+            partial_usage: prev.partial_usage && u.partial_usage,
+            last_seq: seq,
+            seen_count: prev.seen_count + 1u64,
+        }
+        d.entries[slot] = updated
+        if all_zero {
+            d.duplicates_dropped += 1u64
+        } else {
+            d.incremental_updates += 1u64
+        }
+        return DedupOutcome {
+            input_delta: in_delta,
+            output_delta: out_delta,
+            cached_delta: cache_delta,
+            deduplicated: true,
+            duplicate_dropped: all_zero,
+            partial_usage: u.partial_usage,
+            evicted: false,
+        }
+    }
+    let entry = DedupEntry {
+        id: u.provider_response_id.clone(),
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        cached_tokens: u.cached_tokens,
+        partial_usage: u.partial_usage,
+        last_seq: seq,
+        seen_count: 1u64,
+    }
+    let evicted = false
+    if d.entries.len() < d.capacity {
+        let slot = d.entries.len()
+        d.entries.push(entry)
+        d.index.insert(u.provider_response_id.clone(), slot)
+    } else {
+        let victim = find_lru_dedup_slot(d.entries)
+        let old_id = d.entries[victim].id.clone()
+        let _ = d.index.remove(old_id)
+        d.entries[victim] = entry
+        d.index.insert(u.provider_response_id.clone(), victim)
+        d.evictions += 1u64
+        evicted = true
+    }
+    d.unique_responses += 1u64
+    DedupOutcome {
+        input_delta: u.input_tokens,
+        output_delta: u.output_tokens,
+        cached_delta: u.cached_tokens,
+        deduplicated: false,
+        duplicate_dropped: false,
+        partial_usage: u.partial_usage,
+        evicted: evicted,
+    }
+}
+
+/// Returns a compact JSON snapshot of dedup counters and cache occupancy.
+pub fn ResponseDedup.stats_json(d: ResponseDedup) -> str {
+    "{\"size\":${d.entries.len()},\"capacity\":${d.capacity},\"unique_responses\":${d.unique_responses},\"duplicates_dropped\":${d.duplicates_dropped},\"incremental_updates\":${d.incremental_updates},\"missing_id_count\":${d.missing_id_count},\"evictions\":${d.evictions}}"
+}

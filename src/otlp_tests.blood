@@ -1,0 +1,215 @@
+/// Deterministic unit tests for fixed-bucket log histograms, streaming token dedup,
+/// Active Run Table LRU rollup, and OTLP/HTTP JSON GenAI receiver (zero sleeps, zero pub items).
+namespace pacemaker
+
+fn close_enough(a: f64, b: f64, tol: f64) -> bool {
+    abs_f64(a - b) <= tol
+}
+
+fn sample_token_payload(
+    rid: str,
+    run_id: str,
+    tok_type: str,
+    amount: str,
+    extra_attrs: str,
+) -> str {
+    "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"demo\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gen_ai.client.token.usage\",\"sum\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.system\",\"value\":{\"stringValue\":\"openai\"}},{\"key\":\"gen_ai.request.model\",\"value\":{\"stringValue\":\"gpt-4o\"}},{\"key\":\"gen_ai.token.type\",\"value\":{\"stringValue\":\"${tok_type}\"}},{\"key\":\"provider_response_id\",\"value\":{\"stringValue\":\"${rid}\"}},{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"${run_id}\"}}${extra_attrs}],\"timeUnixNano\":\"1700000000000000000\",\"asInt\":\"${amount}\"}]}}]}]}]}"
+}
+
+test "log histogram rejects invalid inputs and handles empty state" {
+    let h = LogHistogram.for_tokens()
+    assert(h.buckets.len() == HIST_BUCKET_COUNT)
+    assert(h.p50() is .None)
+    assert(h.p95() is .None)
+    assert(h.p99() is .None)
+    assert(!h.record(-1.0))
+    let nan = 0.0 / 0.0
+    assert(!h.record(nan))
+    let inf = 1.0 / 0.0
+    assert(!h.record(inf))
+    assert(h.count == 0u64)
+    let empty_s = h.summary()
+    assert(empty_s.count == 0u64 && empty_s.to_json().contains("\"p99\":0"))
+}
+
+test "log histogram estimates p50, p95, p99 monotonically and merges" {
+    let h1 = LogHistogram.for_tokens()
+    let h2 = LogHistogram.for_tokens()
+    for i in 1..101u64 {
+        let v = i.to_f64()
+        if i <= 50u64 {
+            assert(h1.record(v))
+        } else {
+            assert(h2.record(v))
+        }
+    }
+    let bad_scale = LogHistogram.for_seconds()
+    assert(!h1.merge(bad_scale))
+    assert(h1.merge(h2))
+    let s = h1.summary()
+    assert(s.count == 100u64)
+    assert(close_enough(s.min, 1.0, 0.01))
+    assert(close_enough(s.max, 100.0, 0.01))
+    assert(s.p50 <= s.p95 && s.p95 <= s.p99)
+    assert(s.p50 >= 30.0 && s.p50 <= 70.0)
+    assert(s.p95 >= 70.0 && s.p95 <= 100.0)
+    assert(s.p99 >= 80.0 && s.p99 <= 100.0)
+    h1.reset()
+    assert(h1.count == 0u64 && h1.p50() is .None)
+}
+
+test "log histogram handles overflow and sub-second latency scales" {
+    let h = LogHistogram.for_seconds()
+    assert(h.record(0.0005))
+    assert(h.record(0.02))
+    assert(h.record(0.5))
+    assert(h.record(10_000_000.0))
+    let s = h.summary()
+    assert(s.count == 4u64)
+    assert(s.min == 0.0005 && s.max == 10_000_000.0)
+    assert(s.p99 == 10_000_000.0)
+    assert(hist_bucket_for(HIST_TOKEN_BASE, 1.0) == 0u64)
+    assert(hist_bucket_for(HIST_TOKEN_BASE, 1e12) == HIST_OVERFLOW_BUCKET)
+    assert(hist_bucket_upper(HIST_TOKEN_BASE, HIST_OVERFLOW_BUCKET) == -1.0)
+}
+
+test "cachedContentTokenCount normalises to zero and tags partial_usage" {
+    assert(normalise_cached_tokens(.None) == 0u64)
+    assert(normalise_cached_tokens(.Some(25u64)) == 25u64)
+    assert(normalise_cached_tokens_i64(.None) == 0u64)
+    assert(normalise_cached_tokens_i64(.Some(-5i64)) == 0u64)
+    assert(normalise_cached_tokens_i64(.Some(12i64)) == 12u64)
+    assert(normalise_cached_tokens_str(.None) == 0u64)
+    assert(normalise_cached_tokens_str(.Some("")) == 0u64)
+    assert(normalise_cached_tokens_str(.Some("-3")) == 0u64)
+    assert(normalise_cached_tokens_str(.Some("null")) == 0u64)
+    assert(normalise_cached_tokens_str(.Some("19")) == 19u64)
+
+    let missing_cached = classify_token_usage(.Some(10u64), .Some(20u64), .None, .Some("r1"), false)
+    assert(missing_cached.cached_tokens == 0u64 && missing_cached.cached_normalised && !missing_cached.partial_usage)
+
+    let partial_out = classify_token_usage(.Some(10u64), .None, .Some(4u64), .Some("r2"), false)
+    assert(partial_out.partial_usage && partial_out.cached_tokens == 4u64 && !partial_out.cached_normalised)
+
+    let no_rid = classify_token_usage(.Some(10u64), .Some(20u64), .Some(0u64), .None, false)
+    assert(no_rid.partial_usage)
+}
+
+test "response dedup emits monotonic deltas and evicts LRU" {
+    let d = ResponseDedup.new(2u64)
+    let o1 = d.observe(classify_token_usage(.Some(10u64), .Some(5u64), .None, .Some("resp-a"), false))
+    assert(o1.input_delta == 10u64 && o1.output_delta == 5u64 && !o1.deduplicated && !o1.evicted)
+
+    // Cumulative streaming chunk: emits only delta (15, 7)
+    let o2 = d.observe(classify_token_usage(.Some(25u64), .Some(12u64), .Some(3u64), .Some("resp-a"), false))
+    assert(o2.input_delta == 15u64 && o2.output_delta == 7u64 && o2.cached_delta == 3u64)
+    assert(o2.deduplicated && !o2.duplicate_dropped)
+
+    // Exact duplicate replay: emits zero delta and increments duplicates_dropped
+    let o3 = d.observe(classify_token_usage(.Some(25u64), .Some(12u64), .Some(3u64), .Some("resp-a"), false))
+    assert(o3.input_delta == 0u64 && o3.output_delta == 0u64 && o3.duplicate_dropped)
+
+    // Insert B, touch A, then insert C -> B must be evicted (LRU)
+    let _ = d.observe(classify_token_usage(.Some(1u64), .Some(1u64), .None, .Some("resp-b"), false))
+    let _ = d.observe(classify_token_usage(.Some(25u64), .Some(12u64), .Some(3u64), .Some("resp-a"), false))
+    let o4 = d.observe(classify_token_usage(.Some(2u64), .Some(2u64), .None, .Some("resp-c"), false))
+    assert(o4.evicted && d.len() == 2u64 && d.evictions == 1u64)
+    assert(d.stats_json().contains("\"evictions\":1"))
+
+    // Missing response ID is never deduplicated and always tagged partial_usage
+    let o5 = d.observe(classify_token_usage(.Some(7u64), .Some(3u64), .None, .None, false))
+    assert(o5.input_delta == 7u64 && o5.partial_usage && d.missing_id_count == 1u64)
+}
+
+test "active run table enforces LRU bound while preserving aggregate rollup" {
+    let t = ActiveRunTable.new(2u64)
+    t.record_tokens("run-1", "openai", "gpt-4o", 100u64, 50u64, 10u64, false, 10u64)
+    t.record_duration("run-1", "openai", "gpt-4o", 0.25, false, 11u64)
+    t.record_tokens("run-2", "anthropic", "claude", 40u64, 20u64, 0u64, true, 12u64)
+    t.record_duration("run-2", "anthropic", "claude", 0.80, true, 13u64)
+    // Touch run-1 so run-2 becomes LRU
+    t.record_ttft("run-1", "openai", "gpt-4o", 0.05, 14u64)
+    t.record_tpot("run-1", "openai", "gpt-4o", 0.02, 15u64)
+    t.record_tokens("run-3", "gemini", "flash", 10u64, 5u64, 0u64, false, 16u64)
+
+    assert(t.len() == 2u64)
+    assert(t.get("run-2") is .None)
+    let mru = t.active_ids_mru()
+    assert(mru.len() == 2u64 && mru[0] == "run-3" && mru[1] == "run-1")
+    let r = t.rollup()
+    assert(r.evicted_runs == 1u64 && r.total_runs_seen == 3u64)
+    assert(r.active_input_tokens == 110u64 && r.total_input_tokens == 150u64)
+    assert(r.total_output_tokens == 75u64 && r.total_cached_tokens == 10u64)
+    assert(r.total_operations == 2u64 && r.total_errors == 1u64 && r.total_partial_usage == 1u64)
+    assert(r.duration.count == 2u64 && r.ttft.count == 1u64 && r.tpot.count == 1u64)
+    assert(r.to_json().contains("\"evicted_runs\":1"))
+    let .Some(e1) = t.get("run-1") else { assert(false) }
+    assert(e1.to_json().contains("\"run_id\":\"run-1\""))
+}
+
+test "otlp endpoint resolver reads env and fails closed on invalid schemes" {
+    assert(resolve_otlp_metrics_url("http://127.0.0.1:4318") == .Ok("http://127.0.0.1:4318/v1/metrics"))
+    assert(resolve_otlp_metrics_url("https://otel.example.com/") == .Ok("https://otel.example.com/v1/metrics"))
+    assert(resolve_otlp_metrics_url("http://127.0.0.1:4318/v1/metrics") == .Ok("http://127.0.0.1:4318/v1/metrics"))
+    assert(resolve_otlp_metrics_url("grpc://127.0.0.1:4317") is .Err)
+    assert(resolve_otlp_metrics_url("") is .Err)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set(OTLP_ENV_ENDPOINT, "http://127.0.0.1:4318")
+        assert(otlp_endpoint_from_env() == .Some("http://127.0.0.1:4318/v1/metrics"))
+        std.sys.Env.TestControl.set(OTLP_ENV_ENDPOINT, "ftp://bad")
+        assert(otlp_endpoint_from_env() is .None)
+    }
+}
+
+test "otlp receiver rejects protobuf, wrong method, wrong path, and bad json" {
+    let rx = OtlpReceiver.new()
+    assert(rx.handle_http("POST", "/other", "application/json", "{}").status == 404u16)
+    assert(rx.handle_http("GET", "/v1/metrics", "application/json", "{}").status == 405u16)
+    assert(rx.handle_http("POST", "/v1/metrics", "application/x-protobuf", "bin").status == 415u16)
+    assert(rx.handle_http("POST", "/v1/metrics", "Application/X-Protobuf", "bin").status == 415u16)
+    assert(rx.handle_http("POST", "/v1/metrics", "application/json", "not-json").status == 400u16)
+    assert(rx.requests_total == 5u64 && rx.requests_rejected == 5u64)
+}
+
+test "otlp receiver ingests gen_ai metrics with dedup, normalisation, and histograms" {
+    let rx = OtlpReceiver.with_limits(16u64, 8u64)
+    let p1 = sample_token_payload("resp-1", "conv-1", "input", "40", "")
+    let r1 = rx.handle_http("POST", "/v1/metrics", "application/json", p1)
+    assert(r1.status == 200u16 && r1.body == "{}")
+
+    // Duplicate replay with same response ID must not double-count tokens
+    let r2 = rx.handle_http("POST", "/v1/metrics", "application/json", p1)
+    assert(r2.status == 200u16)
+
+    // Cumulative streaming chunk with cachedContentTokenCount attribute
+    let p3 = sample_token_payload("resp-1", "conv-1", "input", "70", ",{\"key\":\"cachedContentTokenCount\",\"value\":{\"intValue\":\"9\"}}")
+    let r3 = rx.handle_http("POST", "/v1/metrics", "application/json", p3)
+    assert(r3.status == 200u16)
+
+    // Duration + TTFT + TPOT + ignored non-gen_ai metric
+    let lat = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gen_ai.client.operation.duration\",\"histogram\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"conv-1\"}}],\"timeUnixNano\":\"1700000000000000001\",\"count\":\"1\",\"sum\":0.42}]}},{\"name\":\"gen_ai.server.time_to_first_token\",\"gauge\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"conv-1\"}}],\"asDouble\":0.08}]}},{\"name\":\"gen_ai.server.time_per_output_token\",\"gauge\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"conv-1\"}}],\"asDouble\":0.015}]}},{\"name\":\"http.server.duration\",\"sum\":{\"dataPoints\":[]}}]}]}]}"
+    let r4 = rx.handle_http("POST", "/v1/metrics", "application/json", lat)
+    assert(r4.status == 200u16)
+
+    let roll = rx.runs.rollup()
+    assert(roll.total_input_tokens == 70u64)
+    assert(roll.total_cached_tokens == 9u64)
+    assert(roll.total_partial_usage == 3u64)
+    assert(roll.total_operations == 1u64)
+    assert(roll.duration.count == 1u64 && close_enough(roll.duration.p50, 0.42, 0.001))
+    assert(roll.ttft.count == 1u64 && roll.tpot.count == 1u64)
+    assert(rx.dedup.duplicates_dropped == 1u64)
+    assert(rx.ignored_metrics == 1u64)
+    assert(rx.status_json().contains("\"accepted_points\":6"))
+
+    // Full usage attributes (non-partial) with unknown OTLP metadata fields + error.type
+    let full = "{\"resourceMetrics\":[{\"schemaUrl\":\"https://opentelemetry.io/schemas/1.26.0\",\"scopeMetrics\":[{\"scope\":{\"name\":\"genai\"},\"metrics\":[{\"name\":\"gen_ai.client.token.usage\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"attributes\":[{\"key\":\"provider_response_id\",\"value\":{\"stringValue\":\"resp-full\"}},{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"conv-2\"}},{\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"15\"}},{\"key\":\"gen_ai.usage.output_tokens\",\"value\":{\"intValue\":\"25\"}}],\"timeUnixNano\":\"1700000000000000002\"}]}},{\"name\":\"gen_ai.client.operation.duration\",\"histogram\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"conv-2\"}},{\"key\":\"error.type\",\"value\":{\"stringValue\":\"timeout\"}}],\"count\":\"1\",\"sum\":1.25,\"bucketCounts\":[\"0\",\"1\"],\"explicitBounds\":[1.0]}]}}]}]}]}"
+    let r5 = rx.handle_http("POST", "/v1/metrics", "application/json", full)
+    assert(r5.status == 200u16 && r5.body == "{}")
+    let roll2 = rx.runs.rollup()
+    assert(roll2.total_input_tokens == 85u64 && roll2.total_output_tokens == 25u64)
+    assert(roll2.total_errors == 1u64 && roll2.total_partial_usage == 3u64)
+    let bad_neg = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gen_ai.client.operation.duration\",\"gauge\":{\"dataPoints\":[{\"asDouble\":-0.5}]}}]}]}]}"
+    let r6 = rx.handle_http("POST", "/v1/metrics", "application/json", bad_neg)
+    assert(r6.status == 200u16 && r6.body.contains("partialSuccess"))
+}

@@ -1,0 +1,317 @@
+/// Bounded LRU Active Run Table with aggregate rollup and fixed-bucket log histograms.
+/// Evicted runs leave aggregate counters and global latency histograms intact while
+/// keeping resident memory strictly bounded.
+namespace pacemaker
+
+/// Default maximum active runs kept resident in the LRU table.
+pub const RUN_TABLE_DEFAULT_MAX: u64 = 128u64
+
+/// Hard upper ceiling on active runs to keep RSS well under 5 MiB.
+pub const RUN_TABLE_HARD_MAX: u64 = 1024u64
+
+/// Default run identifier used when an OTLP datapoint carries no run/conversation ID.
+pub const RUN_DEFAULT_ID: str = "default"
+
+/// Maximum stored byte length for run IDs, system names, and model names.
+pub const RUN_MAX_KEY_LEN: u64 = 128u64
+
+/// Per-run metrics entry stored inside the bounded LRU Active Run Table.
+@derive(Eq, Show)
+pub struct RunEntry {
+    pub run_id: str,
+    pub system: str,
+    pub model: str,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub operation_count: u64,
+    pub error_count: u64,
+    pub partial_usage_count: u64,
+    pub duration_hist: LogHistogram,
+    pub last_seq: u64,
+    pub last_ts_ns: u64,
+}
+
+/// Serialises a `RunEntry` (including its duration p50/p95/p99 summary) as JSON.
+pub fn RunEntry.to_json(e: RunEntry) -> str {
+    let dur = e.duration_hist.summary().to_json()
+    "{\"run_id\":${std.json.encode(e.run_id)},\"system\":${std.json.encode(e.system)},\"model\":${std.json.encode(e.model)},\"input_tokens\":${e.input_tokens},\"output_tokens\":${e.output_tokens},\"cached_tokens\":${e.cached_tokens},\"operation_count\":${e.operation_count},\"error_count\":${e.error_count},\"partial_usage_count\":${e.partial_usage_count},\"last_ts_ns\":${e.last_ts_ns},\"duration\":${dur}}"
+}
+
+/// Aggregate rollup snapshot covering both active and evicted runs.
+@derive(Eq, Show)
+pub struct RunRollupSnapshot {
+    pub active_runs: u64,
+    pub capacity: u64,
+    pub total_runs_seen: u64,
+    pub evicted_runs: u64,
+    pub active_input_tokens: u64,
+    pub active_output_tokens: u64,
+    pub active_cached_tokens: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_operations: u64,
+    pub total_errors: u64,
+    pub total_partial_usage: u64,
+    pub duration: HistogramSummary,
+    pub ttft: HistogramSummary,
+    pub tpot: HistogramSummary,
+}
+
+/// Serialises a `RunRollupSnapshot` as compact JSON.
+pub fn RunRollupSnapshot.to_json(s: RunRollupSnapshot) -> str {
+    "{\"active_runs\":${s.active_runs},\"capacity\":${s.capacity},\"total_runs_seen\":${s.total_runs_seen},\"evicted_runs\":${s.evicted_runs},\"active_input_tokens\":${s.active_input_tokens},\"active_output_tokens\":${s.active_output_tokens},\"active_cached_tokens\":${s.active_cached_tokens},\"total_input_tokens\":${s.total_input_tokens},\"total_output_tokens\":${s.total_output_tokens},\"total_cached_tokens\":${s.total_cached_tokens},\"total_operations\":${s.total_operations},\"total_errors\":${s.total_errors},\"total_partial_usage\":${s.total_partial_usage},\"duration\":${s.duration.to_json()},\"ttft\":${s.ttft.to_json()},\"tpot\":${s.tpot.to_json()}}"
+}
+
+/// Bounded LRU Active Run Table paired with lossless cumulative aggregate rollup.
+pub struct ActiveRunTable {
+    pub capacity: u64,
+    pub index: Map<str, u64>,
+    pub entries: Vec<RunEntry>,
+    pub seq: u64,
+    pub total_runs_seen: u64,
+    pub evicted_runs: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_operations: u64,
+    pub total_errors: u64,
+    pub total_partial_usage: u64,
+    pub duration_hist: LogHistogram,
+    pub ttft_hist: LogHistogram,
+    pub tpot_hist: LogHistogram,
+}
+
+fn clamp_run_capacity(cap: u64) -> u64 {
+    if cap == 0u64 {
+        RUN_TABLE_DEFAULT_MAX
+    } else if cap > RUN_TABLE_HARD_MAX {
+        RUN_TABLE_HARD_MAX
+    } else {
+        cap
+    }
+}
+
+fn clamp_run_str(raw: str, fallback: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return fallback.clone()
+    }
+    if t.len() <= RUN_MAX_KEY_LEN {
+        return t
+    }
+    let cut = t.floor_char_boundary(RUN_MAX_KEY_LEN)
+    t[0u64..cut].clone()
+}
+
+/// Creates a bounded `ActiveRunTable`.
+pub fn ActiveRunTable.new(capacity: u64) -> ActiveRunTable {
+    let cap = clamp_run_capacity(capacity)
+    ActiveRunTable {
+        capacity: cap,
+        index: Map.new<str, u64>(),
+        entries: Vec.with_capacity<RunEntry>(if cap > 128u64 { 128u64 } else { cap }),
+        seq: 0u64,
+        total_runs_seen: 0u64,
+        evicted_runs: 0u64,
+        total_input_tokens: 0u64,
+        total_output_tokens: 0u64,
+        total_cached_tokens: 0u64,
+        total_operations: 0u64,
+        total_errors: 0u64,
+        total_partial_usage: 0u64,
+        duration_hist: LogHistogram.for_seconds(),
+        ttft_hist: LogHistogram.for_seconds(),
+        tpot_hist: LogHistogram.for_seconds(),
+    }
+}
+
+/// Creates an `ActiveRunTable` with `RUN_TABLE_DEFAULT_MAX`.
+pub fn ActiveRunTable.with_defaults() -> ActiveRunTable {
+    ActiveRunTable.new(RUN_TABLE_DEFAULT_MAX)
+}
+
+/// Number of runs currently resident in the Active Run Table.
+pub fn ActiveRunTable.len(t: ActiveRunTable) -> u64 {
+    t.entries.len()
+}
+
+fn find_lru_run_slot(entries: Vec<RunEntry>) -> u64 {
+    let best_idx = 0u64
+    let best_seq = entries[0u64].last_seq
+    for i in 1..entries.len() {
+        if entries[i].last_seq < best_seq {
+            best_seq = entries[i].last_seq
+            best_idx = i
+        }
+    }
+    best_idx
+}
+
+fn touch_or_insert_run(mut t: ActiveRunTable, raw_id: str, system: str, model: str, ts_ns: u64) -> u64 {
+    let id = clamp_run_str(raw_id, RUN_DEFAULT_ID)
+    t.seq += 1u64
+    let seq = t.seq
+    if t.index.lookup(id) is .Some(slot) {
+        let e = t.entries[slot].clone()
+        e.last_seq = seq
+        if ts_ns > e.last_ts_ns { e.last_ts_ns = ts_ns }
+        if !system.trim().is_empty() { e.system = clamp_run_str(system, "") }
+        if !model.trim().is_empty() { e.model = clamp_run_str(model, "") }
+        t.entries[slot] = e
+        return slot
+    }
+    let fresh = RunEntry {
+        run_id: id.clone(),
+        system: clamp_run_str(system, ""),
+        model: clamp_run_str(model, ""),
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        cached_tokens: 0u64,
+        operation_count: 0u64,
+        error_count: 0u64,
+        partial_usage_count: 0u64,
+        duration_hist: LogHistogram.for_seconds(),
+        last_seq: seq,
+        last_ts_ns: ts_ns,
+    }
+    t.total_runs_seen += 1u64
+    if t.entries.len() < t.capacity {
+        let slot = t.entries.len()
+        t.entries.push(fresh)
+        t.index.insert(id, slot)
+        return slot
+    }
+    let victim = find_lru_run_slot(t.entries)
+    let old_id = t.entries[victim].run_id.clone()
+    let _ = t.index.remove(old_id)
+    t.entries[victim] = fresh
+    t.index.insert(id, victim)
+    t.evicted_runs += 1u64
+    victim
+}
+
+/// Folds deduplicated token deltas into both the active run entry and global rollup counters.
+pub fn ActiveRunTable.record_tokens(
+    mut t: ActiveRunTable,
+    run_id: str,
+    system: str,
+    model: str,
+    input_delta: u64,
+    output_delta: u64,
+    cached_delta: u64,
+    partial_usage: bool,
+    ts_ns: u64,
+) {
+    let slot = touch_or_insert_run(mut t, run_id, system, model, ts_ns)
+    let e = t.entries[slot].clone()
+    e.input_tokens += input_delta
+    e.output_tokens += output_delta
+    e.cached_tokens += cached_delta
+    if partial_usage { e.partial_usage_count += 1u64 }
+    t.entries[slot] = e
+    t.total_input_tokens += input_delta
+    t.total_output_tokens += output_delta
+    t.total_cached_tokens += cached_delta
+    if partial_usage { t.total_partial_usage += 1u64 }
+}
+
+/// Records one GenAI operation duration (seconds) and optional error flag.
+pub fn ActiveRunTable.record_duration(
+    mut t: ActiveRunTable,
+    run_id: str,
+    system: str,
+    model: str,
+    seconds: f64,
+    is_error: bool,
+    ts_ns: u64,
+) {
+    let slot = touch_or_insert_run(mut t, run_id, system, model, ts_ns)
+    let e = t.entries[slot].clone()
+    e.operation_count += 1u64
+    if is_error { e.error_count += 1u64 }
+    let _ = e.duration_hist.record(seconds)
+    t.entries[slot] = e
+    t.total_operations += 1u64
+    if is_error { t.total_errors += 1u64 }
+    let _ = t.duration_hist.record(seconds)
+}
+
+/// Records one time-to-first-token (TTFT) observation in seconds.
+pub fn ActiveRunTable.record_ttft(mut t: ActiveRunTable, run_id: str, system: str, model: str, seconds: f64, ts_ns: u64) {
+    let _ = touch_or_insert_run(mut t, run_id, system, model, ts_ns)
+    let _ = t.ttft_hist.record(seconds)
+}
+
+/// Records one time-per-output-token (TPOT) observation in seconds.
+pub fn ActiveRunTable.record_tpot(mut t: ActiveRunTable, run_id: str, system: str, model: str, seconds: f64, ts_ns: u64) {
+    let _ = touch_or_insert_run(mut t, run_id, system, model, ts_ns)
+    let _ = t.tpot_hist.record(seconds)
+}
+
+/// Looks up an active run entry without mutating LRU order.
+pub fn ActiveRunTable.get(t: ActiveRunTable, run_id: str) -> Option<RunEntry> {
+    let id = clamp_run_str(run_id, RUN_DEFAULT_ID)
+    let .Some(slot) = t.index.lookup(id) else { return .None }
+    .Some(t.entries[slot].clone())
+}
+
+/// Returns active run IDs ordered most-recently-used first.
+pub fn ActiveRunTable.active_ids_mru(t: ActiveRunTable) -> Vec<str> {
+    let idxs: Vec<u64> = []
+    for i in 0..t.entries.len() {
+        idxs.push(i)
+        let j = idxs.len() - 1u64
+        while j > 0u64 && t.entries[idxs[j - 1u64]].last_seq < t.entries[idxs[j]].last_seq {
+            let tmp = idxs[j]
+            idxs[j] = idxs[j - 1u64]
+            idxs[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..idxs.len() {
+        out.push(t.entries[idxs[i]].run_id.clone())
+    }
+    out
+}
+
+struct ActiveTokenTotals {
+    input: u64,
+    output: u64,
+    cached: u64,
+}
+
+fn sum_active_tokens(entries: Vec<RunEntry>) -> ActiveTokenTotals {
+    let totals = ActiveTokenTotals { input: 0u64, output: 0u64, cached: 0u64 }
+    for i in 0..entries.len() {
+        totals.input += entries[i].input_tokens
+        totals.output += entries[i].output_tokens
+        totals.cached += entries[i].cached_tokens
+    }
+    totals
+}
+
+/// Computes the aggregate rollup snapshot across active and evicted runs.
+pub fn ActiveRunTable.rollup(t: ActiveRunTable) -> RunRollupSnapshot {
+    let active = sum_active_tokens(t.entries)
+    RunRollupSnapshot {
+        active_runs: t.entries.len(),
+        capacity: t.capacity,
+        total_runs_seen: t.total_runs_seen,
+        evicted_runs: t.evicted_runs,
+        active_input_tokens: active.input,
+        active_output_tokens: active.output,
+        active_cached_tokens: active.cached,
+        total_input_tokens: t.total_input_tokens,
+        total_output_tokens: t.total_output_tokens,
+        total_cached_tokens: t.total_cached_tokens,
+        total_operations: t.total_operations,
+        total_errors: t.total_errors,
+        total_partial_usage: t.total_partial_usage,
+        duration: t.duration_hist.summary(),
+        ttft: t.ttft_hist.summary(),
+        tpot: t.tpot_hist.summary(),
+    }
+}
