@@ -166,3 +166,195 @@ test "param decoding, bounds, and finite threshold checks" {
     }
     assert(handle_request(mut st, "GET", "/v1/query?${many}", "").status == 400u16)
 }
+
+layer FailPairUnix: std.sys.Unix {
+    fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
+    fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+}
+
+layer FailPeerUnix: std.sys.Unix {
+    fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
+    fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { (std.os.from_raw(-1), std.os.from_raw(-1)) }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { (std.os.from_raw(-1), std.os.from_raw(-1)) }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.EACCES, "") }
+}
+
+test "current_uid_checked fails closed and legacy current_uid never returns root 0" {
+    provide { std.sys.Host } {
+        let u = current_uid_checked() catch { _ => { assert(false); 0u32 } }
+        assert(u != API_INVALID_UID)
+        assert(current_uid() == u)
+    }
+    provide { FailPairUnix, std.sys.SystemFs } {
+        assert((try { current_uid_checked()? }) is .Err(_))
+        assert(current_uid() == API_INVALID_UID)
+    }
+    provide { FailPeerUnix, std.sys.SystemFs } {
+        assert((try { current_uid_checked()? }) is .Err(_))
+        assert(current_uid() == API_INVALID_UID)
+    }
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-invalid-uid-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
+            _ => { assert(false); return }
+        }
+        let st = new_state()
+        let cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(cl, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump(mut st, API_INVALID_UID)
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let n = std.sys.Fs.read_some(cl, mut buf) catch { _ => 0u64 }
+        assert(n == 0u64)
+        let _ = std.sys.Fs.close(move cl) catch { _ => () }
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}
+
+test "uds owner/mode guard rejects symlinks, non-sockets, wrong mode, wrong uid, and live listeners" {
+    // Pure stat validator checks (S_IFSOCK=49152, S_IFREG=32768, 0700=448, 0755=493).
+    assert((try { check_uds_stat(.Other, 49152u16 + 448u16, 501u32, 501u32, "/s")? }) is .Ok(_))
+    assert((try { check_uds_stat(.Symlink, 49152u16 + 448u16, 501u32, 501u32, "/s")? }) is .Err(_))
+    assert((try { check_uds_stat(.File, 32768u16 + 448u16, 501u32, 501u32, "/s")? }) is .Err(_))
+    assert((try { check_uds_stat(.Other, 32768u16 + 448u16, 501u32, 501u32, "/s")? }) is .Err(_))
+    assert((try { check_uds_stat(.Other, 49152u16 + 493u16, 501u32, 501u32, "/s")? }) is .Err(_))
+    assert((try { check_uds_stat(.Other, 49152u16 + 448u16, 502u32, 501u32, "/s")? }) is .Err(_))
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let base = "/tmp/pacemaker-uds-guard-${pid}"
+        let bad_file = "${base}.file"
+        let sym = "${base}.sym"
+        let bad_sock = "${base}.0755.sock"
+        let live_sock = "${base}.live.sock"
+        let _ = std.sys.Fs.remove(bad_file) catch { _ => () }
+        let _ = std.sys.Fs.remove(sym) catch { _ => () }
+        let _ = std.sys.Fs.remove(bad_sock) catch { _ => () }
+        let _ = std.sys.Fs.remove(live_sock) catch { _ => () }
+
+        std.sys.Fs.write(bad_file, std.bytes.of_str("x")) catch { _ => assert(false) }
+        assert((try { ApiServer.start(.Some(bad_file.clone()), .None)? }) is .Err(_))
+        std.sys.Fs.symlink(bad_file, sym) catch { _ => assert(false) }
+        assert((try { ApiServer.start(.Some(sym.clone()), .None)? }) is .Err(_))
+
+        let sfd = std.sys.Unix.listen_with_mode(bad_sock, 4, 493u32) catch { _ => { assert(false); return } }
+        let _ = std.sys.Fs.close(move sfd) catch { _ => () }
+        assert((try { ApiServer.start(.Some(bad_sock.clone()), .None)? }) is .Err(_))
+        // Non-0700 stale socket must remain untouched (not unlinked).
+        assert((try { std.sys.Fs.lstat(bad_sock)? }) is .Ok(_))
+
+        let srv_live = ApiServer.start(.Some(live_sock.clone()), .None) catch { _ => { assert(false); return } }
+        assert((try { ApiServer.start(.Some(live_sock.clone()), .None)? }) is .Err(_))
+        let _ = std.sys.Fs.close(std.os.from_raw(srv_live.uds)) catch { _ => () }
+
+        let _ = std.sys.Fs.remove(bad_file) catch { _ => () }
+        let _ = std.sys.Fs.remove(sym) catch { _ => () }
+        let _ = std.sys.Fs.remove(bad_sock) catch { _ => () }
+        let _ = std.sys.Fs.remove(live_sock) catch { _ => () }
+    }
+}
+
+test "loopback Host/Origin/Sec-Fetch-Site CSRF guard fails closed" {
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .None)
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: LOCALHOST:9408\r\nOrigin: http://localhost:9408\r\nSec-Fetch-Site: same-origin").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .None)
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: [::1]:9408\r\nSec-Fetch-Site: none").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .None)
+    // Fail closed if local_port is unavailable (.None or 0).
+    assert(check_loopback_csrf(std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9408").view_of(), "GET", "/healthz", .None) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9408").view_of(), "GET", "/healthz", .Some(0u16)) is .Some(_))
+    // DNS rebinding, wrong port, leading zero, bad authority, duplicate headers, bad origin/SFS.
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: evil.com:9408").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9999").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:09408").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: user@127.0.0.1:9408").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nHost: 127.0.0.1:9408").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("POST /v1/alarms HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://127.0.0.1:9408").view_of(), "POST", "/v1/alarms", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("POST /v1/alarms HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: http://127.0.0.1:9408/x").view_of(), "POST", "/v1/alarms", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("POST /v1/alarms HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: null").view_of(), "POST", "/v1/alarms", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nSec-Fetch-Site: cross-site").view_of(), "GET", "/v1/events", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nSec-Fetch-Site: same-site").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("POST /v1/alarms HTTP/1.1").view_of(), "POST", "/v1/alarms", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
+    assert(check_loopback_csrf(std.bytes.of_str("GET /healthz HTTP/1.1").view_of(), "GET", "/healthz", .Some(9408u16)) is .None)
+
+    provide { std.sys.Host } {
+        assert(listener_local_port(-1) is .None)
+        let st = new_state()
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let (c1, s1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c1, std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_http_conn(mut st, mut srv, s1, .None)
+        let b1 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Fs.read_some(c1, mut b1) catch { _ => 0u64 }
+        assert(std.text.from_utf8_lossy(b1.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+        let _ = std.sys.Fs.close(move c1) catch { _ => () }
+
+        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c2, std.bytes.of_str("GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://evil.test\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_http_conn(mut st, mut srv, s2, .Some(9408u16))
+        let b2 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Fs.read_some(c2, mut b2) catch { _ => 0u64 }
+        assert(std.text.from_utf8_lossy(b2.view_of()).starts_with("HTTP/1.1 403 Forbidden") && srv.sse.len() == 0u64)
+        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+    }
+}
+
+test "api_read_request tracks raw byte lengths for non-UTF-8 bodies and enforces wire bounds" {
+    let head = std.bytes.of_str("POST /v1/raw HTTP/1.1\r\nContent-Length: 5\r\n\r\n")
+    let pkt: Vec<u8> = []
+    for i in 0..head.len() { pkt.push(head[i]) }
+    // 5 raw bytes: 2 invalid UTF-8 bytes + "abc" (lossy UTF-8 would expand to 9 bytes!).
+    pkt.push(255u8); pkt.push(254u8); pkt.push(97u8); pkt.push(98u8); pkt.push(99u8)
+    let parsed = parse_http_request_bytes(pkt.view_of())
+    assert(parsed is .Some(r) && r.body.ends_with("abc"))
+    // Incomplete raw body (4 bytes instead of 5) must NOT pass even though lossy UTF-8 is > 5 bytes.
+    let short_pkt: Vec<u8> = []
+    for i in 0..(pkt.len() - 1u64) { short_pkt.push(pkt[i]) }
+    assert(parse_http_request_bytes(short_pkt.view_of()) is .None)
+    // Reject Transfer-Encoding and conflicting Content-Length.
+    assert(parse_head_meta(std.bytes.of_str("POST / HTTP/1.1\r\nTransfer-Encoding: chunked").view_of()) is .None)
+    assert(parse_head_meta(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3").view_of()) is .None)
+
+    provide { std.sys.Host } {
+        let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Net.set_nonblocking(s, true) catch { _ => () }
+        std.sys.Fs.write_all(c, pkt.view_of()) catch { _ => assert(false) }
+        let res = api_read_request(s, API_MAX_REQUEST, 1_000_000_000u64, 4u64)
+        match res {
+            .Complete { raw, head_end, content_length } => {
+                assert(content_length == 5u64 && raw.len() == head_end + 5u64)
+                assert(raw[head_end] == 255u8 && raw[head_end + 1u64] == 254u8 && raw[head_end + 4u64] == 99u8)
+            }
+            _ => assert(false),
+        }
+        let _ = std.sys.Fs.close(move c) catch { _ => () }
+        let _ = std.sys.Fs.close(move s) catch { _ => () }
+
+        // Oversized Content-Length returns 413 Payload Too Large (using shared http_reason).
+        let st = new_state()
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c2, std.bytes.of_str("POST /v1/ingest HTTP/1.1\r\nContent-Length: 99999\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s2)
+        let b2 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Fs.read_some(c2, mut b2) catch { _ => 0u64 }
+        assert(std.text.from_utf8_lossy(b2.view_of()).starts_with("HTTP/1.1 413 Payload Too Large"))
+        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+
+        // Incomplete non-UTF-8 body followed by EOF returns BadRequest (never premature Complete).
+        let (c3, s3) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Net.set_nonblocking(s3, true) catch { _ => () }
+        std.sys.Fs.write_all(c3, short_pkt.view_of()) catch { _ => assert(false) }
+        let _ = std.sys.Fs.close(move c3) catch { _ => () }
+        assert(api_read_request(s3, API_MAX_REQUEST, 1_000_000_000u64, 4u64) is .BadRequest)
+        let _ = std.sys.Fs.close(move s3) catch { _ => () }
+    }
+}

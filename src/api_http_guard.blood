@@ -1,0 +1,249 @@
+/// Fail-closed auth, UDS ownership/mode, loopback CSRF, and byte-accurate HTTP reader helpers.
+namespace pacemaker
+
+/// Sentinel returned by legacy `current_uid()` on failure (never `0u32` / root).
+pub const API_INVALID_UID: u32 = 4294967295u32
+
+const POSIX_S_IFMT: u16 = 61440u16
+const POSIX_S_IFSOCK: u16 = 49152u16
+const POSIX_PERM_MASK: u16 = 511u16
+const POSIX_MODE_0700: u16 = 448u16
+
+/// Current process UID via socketpair peer credential; fails closed on any error.
+pub fn current_uid_checked() -> u32 needs { std.sys.Unix, std.sys.Fs } fails { PacemakerError } {
+    let (a, b) = std.sys.Unix.pair() catch {
+        e => fail .SinkFailed { reason: "current_uid socketpair failed: ${e}" }
+    }
+    let peer = std.sys.Unix.peer(a) catch {
+        e => {
+            let _ = std.sys.Fs.close(move a) catch { _ => () }
+            let _ = std.sys.Fs.close(move b) catch { _ => () }
+            fail .SinkFailed { reason: "current_uid peer lookup failed: ${e}" }
+        }
+    }
+    let uid = peer.uid()
+    let _ = std.sys.Fs.close(move a) catch { _ => () }
+    let _ = std.sys.Fs.close(move b) catch { _ => () }
+    uid
+}
+
+/// Validates UDS inode kind, POSIX socket type (`S_IFSOCK`), and exact mode `0700`.
+pub fn check_uds_mode(kind: std.sys.FileKind, mode: u16, path: str) fails { PacemakerError } {
+    if kind == .Symlink { fail .SinkFailed { reason: "api uds path '${path}' is a symlink" } }
+    if kind != .Other { fail .SinkFailed { reason: "api uds path '${path}' is not a socket" } }
+    if (mode & POSIX_S_IFMT) != POSIX_S_IFSOCK { fail .SinkFailed { reason: "api uds path '${path}' is not a unix socket" } }
+    if (mode & POSIX_PERM_MASK) != POSIX_MODE_0700 { fail .SinkFailed { reason: "api uds path '${path}' must have mode 0700" } }
+}
+
+/// Validates UDS inode kind, POSIX socket type, mode `0700`, and owner UID.
+pub fn check_uds_stat(kind: std.sys.FileKind, mode: u16, owner_uid: u32, expected_uid: u32, path: str) fails { PacemakerError } {
+    check_uds_mode(kind, mode, path)?
+    if owner_uid != expected_uid { fail .SinkFailed { reason: "api uds path '${path}' owned by uid ${owner_uid}, expected ${expected_uid}" } }
+}
+
+/// Checks an existing UDS path: requires `S_IFSOCK` mode `0700`, rejects live sockets (checking peer UID),
+/// and returns `true` only for a stale (`ECONNREFUSED`) socket. (`std.sys.Stat` omits `st_uid` without `.Ffi`.)
+pub fn verify_existing_uds_ok(path: str, expected_uid: u32) -> bool needs { std.sys.Fs, std.sys.Unix } fails { PacemakerError } {
+    let (skind, smode) = match (try { std.sys.Fs.lstat(path)? }) {
+        .Err(e) => if e.kind == .NotFound { return false } else { fail .SinkFailed { reason: "api uds lstat '${path}': ${e}" } },
+        .Ok(s) => { check_uds_mode(s.kind, s.mode, path)?; (s.kind, s.mode) },
+    }
+    match (try { std.sys.Unix.connect(path)? }) {
+        .Ok(fd) => {
+            let pr = try { std.sys.Unix.peer(fd)? }
+            let _ = std.sys.Fs.close(move fd) catch { _ => () }
+            match pr {
+                .Ok(peer) => {
+                    check_uds_stat(skind, smode, peer.uid(), expected_uid, path)?
+                    fail .SinkFailed { reason: "api uds path '${path}' already in use" }
+                }
+                .Err(e) => fail .SinkFailed { reason: "api uds peer check '${path}': ${e}" },
+            }
+        }
+        .Err(e) => match e.kind {
+            .Other { code } => if code == std.os.ECONNREFUSED { true } else { fail .SinkFailed { reason: "api uds probe '${path}': ${e}" } },
+            .NotFound => false,
+            _ => fail .SinkFailed { reason: "api uds probe '${path}': ${e}" },
+        },
+    }
+}
+
+/// Verifies a newly bound UDS path is a `S_IFSOCK` inode with mode `0700` (unlinks on failure).
+pub fn verify_created_uds(path: str) needs { std.sys.Fs } fails { PacemakerError } {
+    let s = std.sys.Fs.lstat(path) catch { e => fail .SinkFailed { reason: "api uds post-bind lstat '${path}': ${e}" } }
+    let chk = try { check_uds_mode(s.kind, s.mode, path)? }
+    if chk is .Err(e) { let _ = std.sys.Fs.remove(path) catch { _ => () }; fail e }
+}
+
+/// Returns the bound TCP port of `raw_http_fd`, or `.None` on failure (never falls back to `0`).
+pub fn listener_local_port(raw_http_fd: i32) -> Option<u16> needs { std.sys.Net } {
+    if raw_http_fd < 0 { return .None }
+    let listener = std.os.from_raw(raw_http_fd)
+    let res = try { std.sys.Net.local_port(listener)? }
+    let _ = std.os.into_raw(move listener)
+    match res { .Ok(port) => if port > 0u16 { .Some(port) } else { .None }, .Err(_) => .None }
+}
+
+priv fn parse_strict_port(raw: str) -> Option<u16> {
+    let bs = std.bytes.of_str(raw)
+    if bs.is_empty() || bs.len() > 5u64 || bs[0] == 48u8 { return .None }
+    let acc = 0u64
+    for i in 0..bs.len() {
+        if bs[i] < 48u8 || bs[i] > 57u8 { return .None }
+        acc = acc * 10u64 + (bs[i] - 48u8).to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 { .None } else { .Some(acc.to_u16()) }
+}
+
+priv fn bad_authority_char(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b <= 32u8 || b == 127u8 || b == 47u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 92u8 { return true }
+    }
+    false
+}
+
+/// Checks whether an HTTP `Host` authority matches loopback on `expected_port`.
+pub fn is_allowed_loopback_host(authority: str, expected_port: u16) -> bool {
+    if expected_port == 0u16 || authority.is_empty() || bad_authority_char(authority) { return false }
+    if authority.starts_with("[") {
+        let parts = authority.split("]")
+        if parts.len() != 2u64 || "${parts[0]}]" != "[::1]" { return false }
+        if parts[1].is_empty() { return expected_port == 80u16 }
+        if !parts[1].starts_with(":") { return false }
+        return parse_strict_port(parts[1][1u64..parts[1].len()].clone()) == .Some(expected_port)
+    }
+    let parts = authority.split(":")
+    if parts.len() > 2u64 { return false }
+    let host = parts[0].lower()
+    if host != "127.0.0.1" && host != "localhost" { return false }
+    if parts.len() == 1u64 { return expected_port == 80u16 }
+    parse_strict_port(parts[1].clone()) == .Some(expected_port)
+}
+
+/// Checks whether an HTTP `Origin` header matches `http://` loopback on `expected_port`.
+pub fn is_allowed_loopback_origin(origin: str, expected_port: u16) -> bool {
+    if expected_port == 0u16 || origin.len() <= 7u64 || origin[0u64..7u64].lower() != "http://" { return false }
+    is_allowed_loopback_host(origin[7u64..origin.len()].clone(), expected_port)
+}
+
+/// Validates loopback `Host`, `Origin`, and `Sec-Fetch-Site` headers; returns `.Some(reason)` to reject with 403.
+pub fn check_loopback_csrf(head_bytes: [u8], method: str, path: str, expected_port: Option<u16>) -> Option<str> {
+    let .Some(port) = expected_port else { return .Some("loopback port unavailable") }
+    if port == 0u16 { return .Some("loopback port unavailable") }
+    let lines = std.text.from_utf8_lossy(head_bytes).split("\r\n")
+    let host: Option<str> = .None
+    let origin: Option<str> = .None
+    let sfs: Option<str> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let kv = line.split(":")
+        if kv.len() < 2u64 || kv[0].is_empty() || kv[0].contains(" ") || kv[0].contains("\t") { return .Some("malformed header") }
+        let val = kv[1].clone()
+        for j in 2..kv.len() { val.push(":"); val.push(kv[j]) }
+        let key = kv[0].lower()
+        let tv = val.trim().clone()
+        if key == "host" {
+            if host is .Some(_) { return .Some("duplicate host header") }
+            host = .Some(tv)
+        } else if key == "origin" {
+            if origin is .Some(_) { return .Some("duplicate origin header") }
+            origin = .Some(tv)
+        } else if key == "sec-fetch-site" {
+            if sfs is .Some(_) { return .Some("duplicate sec-fetch-site header") }
+            sfs = .Some(tv)
+        }
+    }
+    if sfs is .Some(v) && v.lower() != "same-origin" && v.lower() != "none" { return .Some("forbidden sec-fetch-site") }
+    if host is .Some(h) && !is_allowed_loopback_host(h, port) { return .Some("forbidden host header") }
+    if origin is .Some(o) && !is_allowed_loopback_origin(o, port) { return .Some("forbidden origin header") }
+    if host is .None && !((method == "GET" || method == "HEAD") && (path == "/healthz" || is_webui_path(path)) && origin is .None && sfs is .None) {
+        return .Some("missing host header")
+    }
+    .None
+}
+
+/// Outcome of reading a complete HTTP request into raw bytes.
+@derive(Eq, Show)
+pub enum ApiReadResult { Complete { raw: Vec<u8>, head_end: u64, content_length: u64 }, BadRequest, TooLarge, Timeout, Closed }
+
+/// Returns byte index immediately after the first `\r\n\r\n`, or `.None`.
+pub fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4u64 { return .None }
+    for i in 0..(raw.len() - 3u64) {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+/// Parses request line and `Content-Length` from raw header bytes (rejecting `Transfer-Encoding` and conflicts).
+pub fn parse_head_meta(head: [u8]) -> Option<(str, str, u64)> {
+    let lines = std.text.from_utf8_lossy(head).split("\r\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0].split(" ")
+    if first.len() != 3u64 || !first[2].starts_with("HTTP/1.") { return .None }
+    let want: Option<u64> = .None
+    for i in 1..lines.len() {
+        let kv = lines[i].split(":")
+        if kv.len() < 2u64 { return .None }
+        let key = kv[0].trim().lower()
+        if key == "transfer-encoding" { return .None }
+        if key == "content-length" {
+            let vraw = kv[1].trim()
+            let bs = std.bytes.of_str(vraw)
+            if bs.is_empty() { return .None }
+            for j in 0..bs.len() { if bs[j] < 48u8 || bs[j] > 57u8 { return .None } }
+            let v = std.num.parse_u64(vraw) catch { _ => return .None }
+            if want is .Some(prev) && prev != v { return .None }
+            want = .Some(v)
+        }
+    }
+    .Some((first[0].clone(), first[1].clone(), want ?? 0u64))
+}
+
+/// Reads one HTTP/1.x request from non-blocking `fd`, tracking raw byte lengths without lossy UTF-8 truncation.
+pub fn api_read_request(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64, max_polls: u64) -> ApiReadResult needs { std.sys.Net, std.sys.Clock } {
+    let raw: Vec<u8> = []
+    let head_end: Option<u64> = .None
+    let content_len = 0u64
+    let polls = 0u64
+    let start_ns = std.sys.Clock.now()
+    while true {
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= deadline_ns { return .Timeout }
+        if raw.len() >= max_bytes { return .TooLarge }
+        let buf = std.bytes.Bytes.with_capacity(max_bytes - raw.len())
+        let res = try { std.sys.Net.recv_upto(fd, mut buf, max_bytes - raw.len())? }
+        match res {
+            .Ok(0u64) => return if head_end is .Some(he) && raw.len() >= he && (raw.len() - he) >= content_len {
+                .Complete { raw: raw, head_end: he, content_length: content_len }
+            } else if raw.is_empty() { .Closed } else { .BadRequest },
+            .Ok(n) => {
+                for i in 0..n { raw.push(buf.byte(i)) }
+                if head_end is .None && find_header_end(raw.view_of()) is .Some(he) {
+                    if he > METRICS_MAX_HEADER_BYTES { return .TooLarge }
+                    let .Some((_m, _t, cl)) = parse_head_meta(raw.view_of()[0u64..(he - 4u64)]) else { return .BadRequest }
+                    if cl > max_bytes - he { return .TooLarge }
+                    head_end = .Some(he)
+                    content_len = cl
+                }
+                if head_end is .Some(he) && (raw.len() - he) >= content_len {
+                    return .Complete { raw: raw, head_end: he, content_length: content_len }
+                }
+            }
+            .Err(e) => if e.kind is .WouldBlock {
+                polls += 1u64
+                if polls >= max_polls { return .Timeout }
+                let rem_ns = if deadline_ns > elapsed_ns { deadline_ns - elapsed_ns } else { 0u64 }
+                let step_ns = if rem_ns < METRICS_POLL_BACKOFF_NS { rem_ns } else { METRICS_POLL_BACKOFF_NS }
+                if step_ns > 0u64 { std.sys.Clock.sleep(std.time.nanos(step_ns)) }
+            } else { return .Closed },
+        }
+    }
+    .Timeout
+}
