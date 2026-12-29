@@ -11,10 +11,6 @@ pub service EventSink default SystemEventSink {
     fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError };
 }
 
-/// Default finite timeout (ms) and output cap (bytes) for OS telemetry probes.
-pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5000u64
-pub const DEFAULT_PROBE_MAX_BYTES: u64 = 262144u64
-
 /// Static host facts cached once at boot (`hw.ncpu` and `hw.memsize` on macOS).
 @derive(Eq, Show, Copy)
 pub struct StaticHostFacts {
@@ -46,136 +42,6 @@ pub fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } 
         out.push_bytes(chunk.view_range(0u64, take))
     }
     out.into_str_lossy()
-}
-
-/// Drains `IoChild` stdout up to `max_bytes` within `deadline_ns`, aborting on timeout or cap overflow.
-priv fn read_child_stdout_bounded(
-    move child0: std.sys.IoChild,
-    program: str,
-    timeout_ms: u64,
-    deadline_ns: u64,
-    max_bytes: u64,
-) -> (std.sys.IoChild, str) needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
-    let child = move child0
-    let out = std.bytes.Bytes.new()
-    while true {
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= deadline_ns {
-            child.abort()
-            fail .ProbeFailed { reason: "command '${program}' timed out after ${timeout_ms}ms" }
-        }
-        let rem_ns = deadline_ns - now_ns
-        let cap_rem = max_bytes - out.len() + 1u64
-        let want = if cap_rem < 8192u64 { cap_rem } else { 8192u64 }
-        let chunk = std.bytes.Bytes.with_capacity(want)
-        let read_res = try { child.read_stdout_within(mut chunk, rem_ns)? }
-        match read_res {
-            .Err(e) => {
-                child.abort()
-                if e.kind == .TimedOut {
-                    fail .ProbeFailed { reason: "command '${program}' timed out after ${timeout_ms}ms" }
-                }
-                fail .ProbeFailed { reason: "failed reading stdout from '${program}': ${e}" }
-            }
-            .Ok(n) => {
-                if n == 0u64 {
-                    break
-                }
-                if out.len() + n > max_bytes {
-                    child.abort()
-                    fail .ProbeFailed { reason: "command '${program}' exceeded output cap of ${max_bytes} bytes" }
-                }
-                out.push_bytes(chunk.view_of())
-            }
-        }
-    }
-    (move child, out.into_str_lossy())
-}
-
-/// Waits for `IoChild` exit within the remaining `deadline_ns` via `try_wait`/`wait_within`, killing on timeout.
-priv fn wait_child_within_deadline(
-    move child0: std.sys.IoChild,
-    program: str,
-    timeout_ms: u64,
-    deadline_ns: u64,
-) -> std.sys.Exit needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
-    let child = move child0
-    let exit_opt: Option<std.sys.Exit> = .None
-    while true {
-        let try_res = try { child.try_wait()? }
-        match try_res {
-            .Ok(Some(st)) => {
-                exit_opt = .Some(st)
-                break
-            }
-            .Ok(None) => ()
-            .Err(e) => {
-                child.abort()
-                fail .ProbeFailed { reason: "failed waiting for '${program}': ${e}" }
-            }
-        }
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= deadline_ns {
-            break
-        }
-        let rem_ns = deadline_ns - now_ns
-        let wait_res = try { child.wait_within(rem_ns)? }
-        match wait_res {
-            .Ok(Some(st)) => {
-                exit_opt = .Some(st)
-                break
-            }
-            .Ok(None) => break
-            .Err(e) => {
-                child.abort()
-                fail .ProbeFailed { reason: "failed waiting for '${program}': ${e}" }
-            }
-        }
-    }
-    if exit_opt is .Some(st) {
-        let _ = child.wait() catch { _ => st }
-        return st
-    }
-    child.abort()
-    fail .ProbeFailed { reason: "command '${program}' timed out after ${timeout_ms}ms" }
-}
-
-/// Runs an external command with a single end-to-end finite deadline across stdout read and child wait,
-/// plus a bounded stdout byte cap.
-pub fn run_cmd_stdout_bounded(
-    program: str,
-    args: [str],
-    timeout_ms: u64,
-    max_bytes: u64,
-) -> str needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
-    let cmd = std.sys.command(program)
-    for i in 0..args.len() {
-        cmd.args.push(args[i].clone())
-    }
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Capture,
-        stderr: .Null,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }
-    let start_ns = std.sys.Clock.now()
-    let timeout_ns = timeout_ms * 1000000u64
-    let deadline_ns = start_ns + timeout_ns
-    let child0 = std.sys.spawn_io(cmd, opts) catch {
-        e => fail .ProbeFailed { reason: "failed running '${program}': ${e}" }
-    }
-    let (child1, stdout_str) = read_child_stdout_bounded(move child0, program, timeout_ms, deadline_ns, max_bytes)?
-    let status = wait_child_within_deadline(move child1, program, timeout_ms, deadline_ns)?
-    if status is .Code { code: 0u8 } {
-        return stdout_str
-    }
-    fail .ProbeFailed { reason: "command '${program}' failed with ${status}" }
-}
-
-pub fn run_cmd_stdout(program: str, args: [str]) -> str needs { std.sys.Process, std.sys.Clock } fails { PacemakerError } {
-    run_cmd_stdout_bounded(program, args, DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_MAX_BYTES)?
 }
 
 /// Queries static host facts (`hw.ncpu`, `hw.memsize`) once at boot on macOS in a single sysctl fork.
@@ -224,21 +90,6 @@ pub fn collect_mounts_native(watch_mounts: [str]) -> Vec<MountStat> needs { std.
         if parse_df_k(raw, mp) is .Some(ms) {
             out.push(ms)
         }
-    }
-    out
-}
-
-pub fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { PacemakerError } {
-    let out = Vec.new<DirStat>()
-    for i in 0..budgets.len() {
-        let b = budgets[i]
-        let exists = std.sys.Fs.exists(b.path) catch { _ => false }
-        if !exists {
-            continue
-        }
-        let raw = run_cmd_stdout("du", ["-sk", "--", b.path.clone()])?
-        let used_mib = parse_du_sk_mib(raw)
-        out.push(DirStat { path: b.path.clone(), used_mib: used_mib, max_mib: b.max_mib })
     }
     out
 }
@@ -387,7 +238,7 @@ priv fn collect_macos_snapshot_with(
 /// Production `ProbeBackend` supporting direct Linux `/proc` and lightweight macOS `sysctl`/`vm_stat`.
 /// Kept free of `NativeOsCalls` so callers outside owned files (`src/main.blood`, `src/probe_tests.blood`,
 /// `src/probe_platform_tests.blood`) remain compatible; use `NativeSystemProbe` for zero-fork FFI probes.
-pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix } {
+pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Stdio } {
     let facts: StaticHostFacts = probe_static_host_facts()
     let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
@@ -405,7 +256,7 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
 
 /// Zero-fork-first `ProbeBackend` using `NativeOsCalls` (`statvfs`, `getloadavg`, `sysctlbyname`,
 /// `mach_host_self`, `host_statistics64`) with fail-closed `.None` fallback to bounded subprocesses.
-pub layer NativeSystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, NativeOsCalls } {
+pub layer NativeSystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Stdio, NativeOsCalls } {
     let facts: StaticHostFacts = probe_static_host_facts_native()
     let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })

@@ -1,0 +1,74 @@
+/// Watched-directory disk-usage collection with graceful degradation on transient `du` failures.
+namespace pacemaker
+
+/// Parses `du -sk <path>` stdout into MiB, returning `None` when no valid leading KiB integer is present.
+priv fn parse_du_sk_mib_checked(raw: str) -> Option<u64> {
+    let toks = split_ws(raw)
+    if toks.is_empty() {
+        return .None
+    }
+    let kib = std.num.parse_u64(toks[0]) catch { _ => return .None }
+    .Some(kib / 1024u64)
+}
+
+/// Resolves a `du -sk` invocation result into MiB.
+/// - Exit 0: parses stdout KiB total (preserving existing fallback to 0 MiB on empty output).
+/// - Exit 1: accepts a valid leading KiB total (handles transient ENOENT / vanished entries inside a watched dir).
+/// - Any other exit status or malformed/empty exit-1 stdout: returns `None` so callers skip only that dir budget.
+pub fn resolve_du_sk_mib(status: std.sys.Exit, raw: str) -> Option<u64> {
+    if status is .Code { code: 0u8 } {
+        return .Some(parse_du_sk_mib(raw))
+    }
+    if status is .Code { code: 1u8 } {
+        return parse_du_sk_mib_checked(raw)
+    }
+    .None
+}
+
+/// Runs a single watched-directory `du` probe command, logging a warning and returning `None`
+/// rather than aborting the entire host probe step on transient failures.
+pub fn collect_dir_from_cmd(
+    budget: DirBudget,
+    program: str,
+    args: [str],
+) -> Option<DirStat> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let res = try { run_cmd_output_bounded(program, args, DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_MAX_BYTES)? }
+    match res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("pacemaker warning: skipping dir '${budget.path}': ${e}")
+            .None
+        }
+        .Ok((status, raw)) => {
+            match resolve_du_sk_mib(status, raw) {
+                .Some(used_mib) => {
+                    if !(status is .Code { code: 0u8 }) {
+                        std.sys.Stdio.eprintln("pacemaker warning: du exited with ${status} for '${budget.path}'; using reported total (${used_mib} MiB)")
+                    }
+                    .Some(DirStat { path: budget.path.clone(), used_mib: used_mib, max_mib: budget.max_mib })
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("pacemaker warning: skipping dir '${budget.path}': du exited with ${status} without valid KiB total")
+                    .None
+                }
+            }
+        }
+    }
+}
+
+/// Collects disk-usage stats for existing watched directories via bounded `du -sk --`.
+/// Transient `du` exit(1) results with valid stdout KiB totals are accepted; any other per-directory
+/// failure logs a warning and skips only that directory so CPU/mem/swap/GPU/proc metrics are preserved.
+pub fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { PacemakerError } {
+    let out = Vec.new<DirStat>()
+    for i in 0..budgets.len() {
+        let b = budgets[i]
+        let exists = std.sys.Fs.exists(b.path) catch { _ => false }
+        if !exists {
+            continue
+        }
+        if collect_dir_from_cmd(b, "du", ["-sk", "--", b.path.clone()]) is .Some(stat) {
+            out.push(stat)
+        }
+    }
+    out
+}
