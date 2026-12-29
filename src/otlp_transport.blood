@@ -1,0 +1,419 @@
+/// Optional pure-Blood upstream OTLP/HTTP JSON rollup exporter mirroring `otel.http` semantics.
+/// Wired into `OtlpReceiver` / `RunRollupSnapshot` with bounded spool RSS and fail-closed guards.
+namespace pacemaker
+
+pub const OTLP_TRANSPORT_DEFAULT_SPOOL_CAP: u64 = 16u64
+pub const OTLP_TRANSPORT_HARD_SPOOL_CAP: u64 = 32u64
+pub const OTLP_TRANSPORT_DEFAULT_SPOOL_BYTES: u64 = 262_144u64
+pub const OTLP_TRANSPORT_MAX_SPOOL_BYTES: u64 = 524_288u64
+pub const OTLP_TRANSPORT_DEFAULT_MAX_ATTEMPTS: u64 = 3u64
+pub const OTLP_TRANSPORT_HARD_MAX_ATTEMPTS: u64 = 8u64
+pub const OTLP_TRANSPORT_DEFAULT_SERVICE: str = "telltale"
+pub const OTLP_TRANSPORT_DEFAULT_NODE: str = "local"
+
+/// Terminal outcome of one OTLP/HTTP JSON rollup export attempt.
+@derive(Eq, Show)
+pub enum OtlpExportOutcome {
+    Delivered { status: u16, bytes: u64 },
+    Spooled { reason: str, attempts: u64, queue_len: u64 },
+    Dropped { reason: str },
+    Disabled,
+}
+
+/// One bounded retry-spool entry awaiting later delivery.
+@derive(Eq, Show)
+pub struct OtlpSpooledBatch {
+    pub body: str,
+    pub attempts: u64,
+    pub reason: str,
+}
+
+/// Summary returned by `flush_spool` and `drain_spool`.
+@derive(Eq, Show)
+pub struct OtlpSpoolFlushReport {
+    pub attempted: u64,
+    pub delivered: u64,
+    pub requeued: u64,
+    pub dropped: u64,
+    pub remaining: u64,
+}
+
+/// Configuration for the optional pure-Blood OTLP/HTTP JSON rollup exporter.
+@derive(Eq, Show)
+pub struct OtlpExportConfig {
+    pub enabled: bool,
+    pub endpoint: str,
+    pub service_name: str,
+    pub node_id: str,
+    pub bearer: Option<str>,
+    pub allow_cleartext_non_loopback: bool,
+    pub max_spool_items: u64,
+    pub max_spool_bytes: u64,
+    pub max_attempts: u64,
+}
+
+/// Disabled default configuration (zero outbound network traffic).
+pub fn OtlpExportConfig.disabled() -> OtlpExportConfig {
+    OtlpExportConfig {
+        enabled: false, endpoint: "", service_name: OTLP_TRANSPORT_DEFAULT_SERVICE,
+        node_id: OTLP_TRANSPORT_DEFAULT_NODE, bearer: .None, allow_cleartext_non_loopback: false,
+        max_spool_items: OTLP_TRANSPORT_DEFAULT_SPOOL_CAP,
+        max_spool_bytes: OTLP_TRANSPORT_DEFAULT_SPOOL_BYTES,
+        max_attempts: OTLP_TRANSPORT_DEFAULT_MAX_ATTEMPTS,
+    }
+}
+
+/// Enabled configuration targeting a local or explicit OTLP/HTTP JSON endpoint.
+pub fn OtlpExportConfig.local_default(endpoint: str) -> OtlpExportConfig {
+    OtlpExportConfig {
+        enabled: true, endpoint: endpoint.clone(), service_name: OTLP_TRANSPORT_DEFAULT_SERVICE,
+        node_id: OTLP_TRANSPORT_DEFAULT_NODE, bearer: .None, allow_cleartext_non_loopback: false,
+        max_spool_items: OTLP_TRANSPORT_DEFAULT_SPOOL_CAP,
+        max_spool_bytes: OTLP_TRANSPORT_DEFAULT_SPOOL_BYTES,
+        max_attempts: OTLP_TRANSPORT_DEFAULT_MAX_ATTEMPTS,
+    }
+}
+
+/// Stateful OTLP/HTTP JSON rollup exporter with bounded FIFO retry spool and counters.
+pub struct OtlpRollupExporter {
+    pub cfg: OtlpExportConfig,
+    pub endpoint: Option<ParsedOtlpEndpoint>,
+    pub spool: Vec<OtlpSpooledBatch>,
+    pub spool_bytes: u64,
+    pub exported_total: u64,
+    pub failed_total: u64,
+    pub spooled_total: u64,
+    pub dropped_total: u64,
+    pub spool_delivered_total: u64,
+}
+
+priv fn ot_has_unsafe_uri_byte(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        // Reject control chars, whitespace, DEL, `@`, `#`, and `\`.
+        if b <= 32u8 || b == 127u8 || b == 64u8 || b == 35u8 || b == 92u8 { return true }
+    }
+    false
+}
+
+priv fn ot_clamp_u64(val: u64, dflt: u64, hard: u64) -> u64 {
+    if val == 0u64 { dflt } else if val > hard { hard } else { val }
+}
+
+priv fn ot_finite(v: f64) -> f64 {
+    if is_finite_f64(v) { v } else { 0.0 }
+}
+
+/// Exact loopback host check (rejects prefix/suffix spoofing such as `127.0.0.1.evil.test`).
+pub fn is_exact_loopback_host(host: str) -> bool {
+    let h = host.trim().lower()
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Strictly parses an `http://` or `https://` OTLP endpoint, including bracketed IPv6 `[::1]`.
+/// Rejects control chars, whitespace, `@`, `#`, and `\` BEFORE any IPv6 or scheme branch.
+pub fn parse_otlp_transport_endpoint(raw: str) -> Result<ParsedOtlpEndpoint, str> {
+    if raw.is_empty() || ot_has_unsafe_uri_byte(raw) {
+        return .Err("malformed otlp endpoint url")
+    }
+    let pfx_http = "http://[::1]"
+    let pfx_https = "https://[::1]"
+    let matched = if raw.starts_with(pfx_https) {
+        ("https://", pfx_https.len())
+    } else if raw.starts_with(pfx_http) {
+        ("http://", pfx_http.len())
+    } else {
+        return parse_otlp_endpoint(raw)
+    }
+    let tail = raw[matched.1..raw.len()].clone()
+    if !tail.is_empty() && !tail.starts_with(":") && !tail.starts_with("/") {
+        return .Err("invalid ipv6 endpoint authority")
+    }
+    let rewritten = "${matched.0}127.0.0.1${tail}"
+    match parse_otlp_endpoint(rewritten) {
+        .Ok(ep) => .Ok(ParsedOtlpEndpoint { host: "[::1]", port: ep.port, path: ep.path, is_https: ep.is_https }),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+/// Validates auth credential safety and cleartext HTTP policy (fail-closed).
+/// Always rejects non-empty auth credentials over plaintext HTTP to non-loopback hosts.
+pub fn validate_transport_policy(ep: ParsedOtlpEndpoint, cfg: OtlpExportConfig) -> Result<(), str> {
+    if cfg.bearer.is_some() {
+        if format_otlp_push_http(ep, "{}", cfg.bearer) is .Err(msg) {
+            return .Err(msg)
+        }
+    }
+    if !ep.is_https && !is_exact_loopback_host(ep.host) {
+        if cfg.bearer.is_some() {
+            return .Err("refusing auth credential over cleartext http to non-loopback host")
+        }
+        if !cfg.allow_cleartext_non_loopback {
+            return .Err("cleartext http to non-loopback host rejected; use https or loopback")
+        }
+    }
+    .Ok(())
+}
+
+/// Constructs an `OtlpRollupExporter` with clamped RSS limits and validated transport policy.
+pub fn OtlpRollupExporter.new(cfg: OtlpExportConfig) -> Result<OtlpRollupExporter, str> {
+    let norm = OtlpExportConfig {
+        enabled: cfg.enabled,
+        endpoint: cfg.endpoint.clone(),
+        service_name: if cfg.service_name.trim().is_empty() { OTLP_TRANSPORT_DEFAULT_SERVICE } else { cfg.service_name.clone() },
+        node_id: if cfg.node_id.trim().is_empty() { OTLP_TRANSPORT_DEFAULT_NODE } else { cfg.node_id.clone() },
+        bearer: cfg.bearer.clone(),
+        allow_cleartext_non_loopback: cfg.allow_cleartext_non_loopback,
+        max_spool_items: ot_clamp_u64(cfg.max_spool_items, OTLP_TRANSPORT_DEFAULT_SPOOL_CAP, OTLP_TRANSPORT_HARD_SPOOL_CAP),
+        max_spool_bytes: ot_clamp_u64(cfg.max_spool_bytes, OTLP_TRANSPORT_DEFAULT_SPOOL_BYTES, OTLP_TRANSPORT_MAX_SPOOL_BYTES),
+        max_attempts: ot_clamp_u64(cfg.max_attempts, OTLP_TRANSPORT_DEFAULT_MAX_ATTEMPTS, OTLP_TRANSPORT_HARD_MAX_ATTEMPTS),
+    }
+    let ep_opt: Option<ParsedOtlpEndpoint> = if norm.enabled {
+        let ep = match parse_otlp_transport_endpoint(norm.endpoint) {
+            .Ok(e) => e,
+            .Err(msg) => return .Err(msg),
+        }
+        match validate_transport_policy(ep, norm) {
+            .Ok(_) => Option.Some(ep),
+            .Err(msg) => return .Err(msg),
+        }
+    } else {
+        Option.None
+    }
+    .Ok(OtlpRollupExporter {
+        cfg: norm, endpoint: ep_opt, spool: [], spool_bytes: 0u64,
+        exported_total: 0u64, failed_total: 0u64, spooled_total: 0u64,
+        dropped_total: 0u64, spool_delivered_total: 0u64,
+    })
+}
+
+priv fn ot_tok_dp(tok_type: str, val: u64, ts_ns: u64, first: bool) -> str {
+    let pfx = if first { "" } else { "," }
+    "${pfx}{\"attributes\":[{\"key\":\"gen_ai.token.type\",\"value\":{\"stringValue\":\"${tok_type}\"}}],\"timeUnixNano\":\"${ts_ns}\",\"asInt\":\"${val}\"}"
+}
+
+priv fn ot_gauge_metric(name: str, val: u64, ts_ns: u64) -> str {
+    "{\"name\":\"${name}\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${ts_ns}\",\"asInt\":\"${val}\"}]}}"
+}
+
+/// Encodes a `RunRollupSnapshot` as OTLP/HTTP JSON (`ExportMetricsServiceRequest`).
+pub fn encode_rollup_otlp_json(
+    snap: RunRollupSnapshot,
+    service_name: str,
+    node_id: str,
+    ts_ns: u64,
+) -> Result<str, str> {
+    let out = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":["
+    out.push("{\"key\":\"service.name\",\"value\":{\"stringValue\":${std.json.encode(service_name)}}},")
+    out.push("{\"key\":\"node.id\",\"value\":{\"stringValue\":${std.json.encode(node_id)}}},")
+    out.push("{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"blood\"}}")
+    out.push("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"telltale.otlp.rollup\"},\"metrics\":[")
+    out.push("{\"name\":\"gen_ai.client.token.usage\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[")
+    out.push(ot_tok_dp("input", snap.total_input_tokens, ts_ns, true))
+    out.push(ot_tok_dp("output", snap.total_output_tokens, ts_ns, false))
+    out.push(ot_tok_dp("cache_read", snap.total_cached_tokens, ts_ns, false))
+    out.push("]}},")
+    out.push("{\"name\":\"gen_ai.client.operation.duration\",\"histogram\":{\"dataPoints\":[{\"timeUnixNano\":\"${ts_ns}\",\"count\":\"${snap.duration.count}\",\"sum\":${ot_finite(snap.duration.sum)}}]}},")
+    out.push(ot_gauge_metric("telltale.runs.active", snap.active_runs, ts_ns))
+    out.push(","); out.push(ot_gauge_metric("telltale.runs.evicted", snap.evicted_runs, ts_ns))
+    out.push(","); out.push(ot_gauge_metric("telltale.runs.errors", snap.total_errors, ts_ns))
+    out.push(","); out.push(ot_gauge_metric("telltale.runs.partial_usage", snap.total_partial_usage, ts_ns))
+    out.push("]}]}]}")
+    if out.len() > ROLLUP_MAX_BODY_BYTES { return .Err("otlp rollup payload exceeds 128 KiB") }
+    .Ok(out)
+}
+
+/// Returns `true` when an HTTP status code is transiently retryable (408, 429, or 5xx).
+pub fn is_retryable_otlp_status(status: u16) -> bool {
+    status == 408u16 || status == 429u16 || (status >= 500u16 && status <= 599u16)
+}
+
+priv fn ot_evict_oldest(exp: OtlpRollupExporter) -> OtlpRollupExporter {
+    let out = exp.clone()
+    if out.spool.is_empty() { return out }
+    let removed = out.spool[0].body.len()
+    let kept: Vec<OtlpSpooledBatch> = []
+    for i in 1..out.spool.len() { kept.push(out.spool[i].clone()) }
+    out.spool = kept
+    out.spool_bytes = if out.spool_bytes >= removed { out.spool_bytes - removed } else { 0u64 }
+    out.dropped_total += 1u64
+    out
+}
+
+/// Appends one failed batch to the bounded FIFO retry spool and returns updated exporter state.
+pub fn spool_push(exp: OtlpRollupExporter, body: str, reason: str) -> (OtlpRollupExporter, OtlpExportOutcome) {
+    let out = exp.clone()
+    if body.len() > ROLLUP_MAX_BODY_BYTES || body.len() > out.cfg.max_spool_bytes {
+        out.dropped_total += 1u64
+        return (out, .Dropped { reason: "payload exceeds spool byte budget" })
+    }
+    while !out.spool.is_empty() && (out.spool.len() >= out.cfg.max_spool_items || out.spool_bytes + body.len() > out.cfg.max_spool_bytes) {
+        out = ot_evict_oldest(out)
+    }
+    out.spool.push(OtlpSpooledBatch { body: body.clone(), attempts: 1u64, reason: reason.clone() })
+    out.spool_bytes += body.len()
+    out.spooled_total += 1u64
+    let qlen = out.spool.len()
+    (out, .Spooled { reason: reason.clone(), attempts: 1u64, queue_len: qlen })
+}
+
+/// Updates exporter counters/spool from one initial send result without dropping state updates.
+pub fn apply_export_result(
+    exp: OtlpRollupExporter,
+    body: str,
+    res: Result<u16, str>,
+) -> (OtlpRollupExporter, OtlpExportOutcome) {
+    let out = exp.clone()
+    match res {
+        .Ok(status) => if status >= 200u16 && status < 300u16 {
+            out.exported_total += 1u64
+            (out, .Delivered { status: status, bytes: body.len() })
+        } else if is_retryable_otlp_status(status) {
+            out.failed_total += 1u64
+            spool_push(out, body, "http ${status}")
+        } else {
+            out.failed_total += 1u64
+            out.dropped_total += 1u64
+            (out, .Dropped { reason: "non-retryable http ${status}" })
+        },
+        .Err(reason) => {
+            out.failed_total += 1u64
+            if reason.contains("tls transport unavailable") {
+                out.dropped_total += 1u64
+                return (out, .Dropped { reason: reason.clone() })
+            }
+            spool_push(out, body, reason.clone())
+        }
+    }
+}
+
+/// Settles one retried spool batch and returns updated `(exporter, kept_queue, report)`.
+pub fn settle_spool_item(
+    exp: OtlpRollupExporter,
+    item: OtlpSpooledBatch,
+    send_res: Result<u16, str>,
+    kept: Vec<OtlpSpooledBatch>,
+    rep: OtlpSpoolFlushReport,
+) -> (OtlpRollupExporter, Vec<OtlpSpooledBatch>, OtlpSpoolFlushReport) {
+    let out = exp.clone()
+    let next_kept = kept.clone()
+    let next_rep = rep.clone()
+    next_rep.attempted += 1u64
+    let next_attempts = item.attempts + 1u64
+    let retry_reason = match send_res {
+        .Ok(status) => if status >= 200u16 && status < 300u16 {
+            out.exported_total += 1u64; out.spool_delivered_total += 1u64; next_rep.delivered += 1u64
+            return (out, next_kept, next_rep)
+        } else if is_retryable_otlp_status(status) { "http ${status}" }
+        else {
+            out.failed_total += 1u64; out.dropped_total += 1u64; next_rep.dropped += 1u64
+            return (out, next_kept, next_rep)
+        },
+        .Err(reason) => reason.clone(),
+    }
+    out.failed_total += 1u64
+    if next_attempts >= out.cfg.max_attempts || retry_reason.contains("tls transport unavailable") {
+        out.dropped_total += 1u64; next_rep.dropped += 1u64
+    } else {
+        next_kept.push(OtlpSpooledBatch { body: item.body.clone(), attempts: next_attempts, reason: retry_reason })
+        next_rep.requeued += 1u64
+    }
+    (out, next_kept, next_rep)
+}
+
+priv fn ot_spool_bytes(items: Vec<OtlpSpooledBatch>) -> u64 {
+    let total = 0u64
+    for i in 0..items.len() { total += items[i].body.len() }
+    total
+}
+
+priv fn ot_retry_spool(
+    exp: OtlpRollupExporter,
+    addr: std.sys.SocketAddr,
+    stop_on_requeue: bool,
+) -> (OtlpRollupExporter, OtlpSpoolFlushReport) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let out = exp.clone()
+    let rep = OtlpSpoolFlushReport { attempted: 0u64, delivered: 0u64, requeued: 0u64, dropped: 0u64, remaining: out.spool.len() }
+    let .Some(ep) = out.endpoint.clone() else { return (out, rep) }
+    if !out.cfg.enabled || out.spool.is_empty() || validate_transport_policy(ep, out.cfg) is .Err(_) {
+        return (out, rep)
+    }
+    let queued = out.spool.clone()
+    let kept: Vec<OtlpSpooledBatch> = []
+    let halted = false
+    for i in 0..queued.len() {
+        if halted { kept.push(queued[i].clone()); continue }
+        let prev_requeued = rep.requeued
+        let res = push_otlp_http_tcp(addr, ep, queued[i].body, out.cfg.bearer)
+        let (e2, k2, r2) = settle_spool_item(out, queued[i].clone(), res, kept, rep)
+        out = e2; kept = k2; rep = r2
+        if stop_on_requeue && rep.requeued > prev_requeued { halted = true }
+    }
+    out.spool = kept
+    out.spool_bytes = ot_spool_bytes(out.spool)
+    rep.remaining = out.spool.len()
+    (out, rep)
+}
+
+/// Retries every queued batch once over TCP, returning updated exporter and flush report.
+pub fn OtlpRollupExporter.flush_spool(
+    exp: OtlpRollupExporter,
+    addr: std.sys.SocketAddr,
+) -> (OtlpRollupExporter, OtlpSpoolFlushReport) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    ot_retry_spool(exp, addr, false)
+}
+
+/// Retries queued batches in FIFO order, stopping on the first retryable failure to preserve retries.
+pub fn OtlpRollupExporter.drain_spool(
+    exp: OtlpRollupExporter,
+    addr: std.sys.SocketAddr,
+) -> (OtlpRollupExporter, OtlpSpoolFlushReport) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    ot_retry_spool(exp, addr, true)
+}
+
+/// Sends one pre-encoded OTLP/HTTP JSON body over TCP and returns updated exporter state.
+pub fn OtlpRollupExporter.export_json_tcp(
+    exp: OtlpRollupExporter,
+    addr: std.sys.SocketAddr,
+    body: str,
+) -> (OtlpRollupExporter, OtlpExportOutcome) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let out = exp.clone()
+    if !out.cfg.enabled { return (out, .Disabled) }
+    let .Some(ep) = out.endpoint.clone() else { return (out, .Disabled) }
+    if validate_transport_policy(ep, out.cfg) is .Err(msg) {
+        out.failed_total += 1u64; out.dropped_total += 1u64
+        return (out, .Dropped { reason: msg.clone() })
+    }
+    let res = push_otlp_http_tcp(addr, ep, body, out.cfg.bearer)
+    apply_export_result(out, body, res)
+}
+
+/// Encodes and exports a `RunRollupSnapshot`, returning updated `(OtlpRollupExporter, OtlpExportOutcome)`.
+pub fn OtlpRollupExporter.export_rollup(
+    exp: OtlpRollupExporter,
+    addr: std.sys.SocketAddr,
+    snap: RunRollupSnapshot,
+    ts_ns: u64,
+) -> (OtlpRollupExporter, OtlpExportOutcome) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let out = exp.clone()
+    if !out.cfg.enabled { return (out, .Disabled) }
+    let body = match encode_rollup_otlp_json(snap, out.cfg.service_name, out.cfg.node_id, ts_ns) {
+        .Ok(b) => b,
+        .Err(msg) => {
+            out.failed_total += 1u64; out.dropped_total += 1u64
+            return (out, .Dropped { reason: msg.clone() })
+        }
+    }
+    out.export_json_tcp(addr, body)
+}
+
+/// Exports the current rollup snapshot from an `OtlpReceiver`, returning updated exporter state.
+pub fn OtlpRollupExporter.export_from_receiver(
+    exp: OtlpRollupExporter,
+    addr: std.sys.SocketAddr,
+    rx: OtlpReceiver,
+    ts_ns: u64,
+) -> (OtlpRollupExporter, OtlpExportOutcome) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    exp.export_rollup(addr, rx.runs.rollup(), ts_ns)
+}

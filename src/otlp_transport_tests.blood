@@ -1,0 +1,225 @@
+/// Deterministic unit tests for the pure-Blood OTLP/HTTP JSON rollup exporter.
+/// Zero wall-clock sleeps, zero pub items, and benign non-secret test fixtures only.
+namespace pacemaker
+
+fn ot_closed_loopback_addr() -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Fs } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) catch {
+        _ => return std.sys.SocketAddr.localhost(1u16)
+    }
+    let port = std.sys.Net.local_port(listener) catch { _ => 1u16 }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.SocketAddr.localhost(port)
+}
+
+fn ot_sample_receiver() -> OtlpReceiver {
+    let rx = OtlpReceiver.with_limits(16u64, 8u64)
+    let payload = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"demo\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gen_ai.client.token.usage\",\"sum\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"provider_response_id\",\"value\":{\"stringValue\":\"resp-tr-1\"}},{\"key\":\"gen_ai.conversation.id\",\"value\":{\"stringValue\":\"conv-tr-1\"}},{\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"30\"}},{\"key\":\"gen_ai.usage.output_tokens\",\"value\":{\"intValue\":\"12\"}}],\"timeUnixNano\":\"1700000000000000000\"}]}}]}]}]}"
+    let _ = rx.handle_http("POST", "/v1/metrics", "application/json", payload)
+    rx
+}
+
+fn ot_ok_exporter(endpoint: str) -> OtlpRollupExporter {
+    match OtlpRollupExporter.new(OtlpExportConfig.local_default(endpoint)) {
+        .Ok(e) => e,
+        .Err(_) => {
+            assert(false)
+            OtlpRollupExporter {
+                cfg: OtlpExportConfig.disabled(),
+                endpoint: .None,
+                spool: [],
+                spool_bytes: 0u64,
+                exported_total: 0u64,
+                failed_total: 0u64,
+                spooled_total: 0u64,
+                dropped_total: 0u64,
+                spool_delivered_total: 0u64,
+            }
+        }
+    }
+}
+
+test "exact loopback host check rejects prefix and suffix spoofing" {
+    assert(is_exact_loopback_host("127.0.0.1"))
+    assert(is_exact_loopback_host("LOCALHOST"))
+    assert(is_exact_loopback_host("::1"))
+    assert(is_exact_loopback_host("[::1]"))
+    assert(!is_exact_loopback_host("127.0.0.1.evil.example"))
+    assert(!is_exact_loopback_host("localhost.evil.example"))
+    assert(!is_exact_loopback_host("[::1].evil.example"))
+    assert(!is_exact_loopback_host("127.0.0.2"))
+    assert(!is_exact_loopback_host("10.0.0.1"))
+}
+
+test "ipv6 endpoint parser rejects CRLF, whitespace, userinfo, fragment, and spoofing" {
+    assert(parse_otlp_transport_endpoint("http://[::1]:4318/v1/metrics") == .Ok(ParsedOtlpEndpoint { host: "[::1]", port: 4318u16, path: "/v1/metrics", is_https: false }))
+    assert(parse_otlp_transport_endpoint("https://[::1]/v1/metrics") == .Ok(ParsedOtlpEndpoint { host: "[::1]", port: 443u16, path: "/v1/metrics", is_https: true }))
+    assert(parse_otlp_transport_endpoint("http://[::1]/custom") == .Ok(ParsedOtlpEndpoint { host: "[::1]", port: 80u16, path: "/custom", is_https: false }))
+    assert(parse_otlp_transport_endpoint("http://[::1]:4318/v1/metrics\r\nX-Inject: 1") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[::1]:4318/v1/metrics extra") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[::1]:4318/v1/me\ntrics") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://user@[::1]:4318/v1/metrics") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[::1]:4318/v1/metrics#frag") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[::1]:4318/v1/metrics\\bad") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[::1].evil.example:4318/v1/metrics") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[::1]:99999/v1/metrics") is .Err(_))
+    assert(parse_otlp_transport_endpoint("http://[fe80::1]:4318/v1/metrics") is .Err(_))
+}
+
+test "cleartext non-loopback policy rejects bearer even when cleartext is allowed" {
+    let ep_ext_http = ParsedOtlpEndpoint { host: "collector.example.com", port: 4318u16, path: "/v1/metrics", is_https: false }
+    let ep_ext_https = ParsedOtlpEndpoint { host: "collector.example.com", port: 443u16, path: "/v1/metrics", is_https: true }
+    let ep_loop_http = ParsedOtlpEndpoint { host: "127.0.0.1", port: 4318u16, path: "/v1/metrics", is_https: false }
+    let ep_spoof_http = ParsedOtlpEndpoint { host: "127.0.0.1.evil.example", port: 4318u16, path: "/v1/metrics", is_https: false }
+
+    let cfg_clear_with_cred = OtlpExportConfig {
+        enabled: true,
+        endpoint: "http://collector.example.com:4318/v1/metrics",
+        service_name: "telltale",
+        node_id: "edge-1",
+        bearer: .Some("opaque-demo-header-val"),
+        allow_cleartext_non_loopback: true,
+        max_spool_items: 8u64,
+        max_spool_bytes: 8192u64,
+        max_attempts: 3u64,
+    }
+    assert(validate_transport_policy(ep_ext_http, cfg_clear_with_cred) is .Err(_))
+    assert(OtlpRollupExporter.new(cfg_clear_with_cred) is .Err(_))
+    assert(validate_transport_policy(ep_spoof_http, cfg_clear_with_cred) is .Err(_))
+    assert(validate_transport_policy(ep_ext_https, cfg_clear_with_cred) is .Ok(_))
+    assert(validate_transport_policy(ep_loop_http, cfg_clear_with_cred) is .Ok(_))
+
+    let cfg_clear_no_cred = OtlpExportConfig {
+        enabled: true,
+        endpoint: "http://collector.example.com:4318/v1/metrics",
+        service_name: "telltale",
+        node_id: "edge-1",
+        bearer: .None,
+        allow_cleartext_non_loopback: false,
+        max_spool_items: 8u64,
+        max_spool_bytes: 8192u64,
+        max_attempts: 3u64,
+    }
+    assert(validate_transport_policy(ep_ext_http, cfg_clear_no_cred) is .Err(_))
+    let cfg_bad_cred = OtlpExportConfig.local_default("http://127.0.0.1:4318/v1/metrics")
+    cfg_bad_cred.bearer = .Some("bad\r\nvalue")
+    assert(OtlpRollupExporter.new(cfg_bad_cred) is .Err(_))
+}
+
+test "encode_rollup_otlp_json round-trips cleanly through OtlpReceiver" {
+    let rx_src = ot_sample_receiver()
+    let encoded = encode_rollup_otlp_json(rx_src.runs.rollup(), "telltale", "node-a", 1700000000000000000u64)
+    assert(encoded is .Ok(_))
+    let json = match encoded { .Ok(s) => s, .Err(_) => "" }
+    assert(json.contains("\"service.name\"") && json.contains("\"node-a\""))
+    assert(json.contains("\"gen_ai.client.token.usage\""))
+    let decoded = try { std.json.decode<OtlpMetricsRequest>(json)? }
+    assert(decoded is .Ok(_))
+
+    let rx_dst = OtlpReceiver.with_limits(16u64, 8u64)
+    let resp = rx_dst.handle_http("POST", "/v1/metrics", "application/json", json)
+    assert(resp.status == 200u16)
+    let r = rx_dst.runs.rollup()
+    assert(r.total_input_tokens == 30u64 && r.total_output_tokens == 12u64)
+}
+
+test "spool_push enforces bounded RSS and apply_export_result updates counters" {
+    let cfg = OtlpExportConfig.local_default("http://127.0.0.1:4318/v1/metrics")
+    cfg.max_spool_items = 2u64
+    cfg.max_spool_bytes = 64u64
+    let exp = match OtlpRollupExporter.new(cfg) {
+        .Ok(e) => e,
+        .Err(_) => { assert(false); return }
+    }
+    let (e1, o1) = apply_export_result(exp, "{\"a\":1}", .Ok(200u16))
+    assert(o1 is .Delivered { status: 200u16, bytes: 7u64 })
+    assert(e1.exported_total == 1u64 && e1.spool.is_empty())
+
+    let (e2, o2) = apply_export_result(e1, "{\"b\":2}", .Ok(503u16))
+    assert(o2 is .Spooled { reason: _, attempts: 1u64, queue_len: 1u64 })
+    let (e3, o3) = apply_export_result(e2, "{\"c\":3}", .Err("connect refused"))
+    assert(o3 is .Spooled { reason: _, attempts: 1u64, queue_len: 2u64 })
+    let (e4, o4) = spool_push(e3, "{\"d\":4}", "retry")
+    assert(o4 is .Spooled { reason: _, attempts: 1u64, queue_len: 2u64 })
+    assert(e4.dropped_total == 1u64 && e4.spooled_total == 3u64 && e4.failed_total == 2u64)
+    assert(e4.spool[0].body == "{\"c\":3}" && e4.spool[1].body == "{\"d\":4}")
+
+    let (e5, o5) = apply_export_result(e4, "{\"e\":5}", .Ok(400u16))
+    assert(o5 is .Dropped { reason: _ })
+    assert(e5.dropped_total == 2u64 && e5.failed_total == 3u64)
+    assert(e5.spool.len() == 2u64)
+}
+
+test "settle_spool_item keeps retryable batches, delivers on 2xx, and drops at max attempts" {
+    let cfg = OtlpExportConfig.local_default("http://127.0.0.1:4318/v1/metrics")
+    cfg.max_attempts = 3u64
+    let exp = match OtlpRollupExporter.new(cfg) {
+        .Ok(e) => e,
+        .Err(_) => { assert(false); return }
+    }
+    let b1 = OtlpSpooledBatch { body: "{\"batch\":\"one\"}", attempts: 1u64, reason: "offline" }
+    let b2 = OtlpSpooledBatch { body: "{\"batch\":\"two\"}", attempts: 1u64, reason: "offline" }
+    let b3 = OtlpSpooledBatch { body: "{\"batch\":\"three\"}", attempts: 2u64, reason: "offline" }
+    let rep0 = OtlpSpoolFlushReport { attempted: 0u64, delivered: 0u64, requeued: 0u64, dropped: 0u64, remaining: 3u64 }
+
+    // Retryable failure must keep item in kept queue with incremented attempts
+    let (e1, k1, r1) = settle_spool_item(exp, b1, .Ok(502u16), [], rep0)
+    assert(k1.len() == 1u64 && k1[0].attempts == 2u64)
+    assert(r1.attempted == 1u64 && r1.requeued == 1u64 && r1.delivered == 0u64 && r1.dropped == 0u64)
+    assert(e1.failed_total == 1u64)
+
+    // Subsequent 2xx removes delivered batch and increments delivered counters
+    let (e2, k2, r2) = settle_spool_item(e1, b2, .Ok(204u16), k1, r1)
+    assert(k2.len() == 1u64 && k2[0].body == "{\"batch\":\"one\"}")
+    assert(r2.attempted == 2u64 && r2.delivered == 1u64)
+    assert(e2.exported_total == 1u64 && e2.spool_delivered_total == 1u64)
+
+    // Item reaching max_attempts is dropped instead of looping forever
+    let (e3, k3, r3) = settle_spool_item(e2, b3, .Err("timeout"), k2, r2)
+    assert(k3.len() == 1u64 && r3.dropped == 1u64 && e3.dropped_total == 1u64)
+
+    // Previously spooled item delivered later succeeds and empties queue
+    let (e4, k4, r4) = settle_spool_item(e3, k3[0].clone(), .Ok(200u16), [], r3)
+    assert(k4.is_empty() && r4.delivered == 2u64)
+    assert(e4.exported_total == 2u64 && e4.spool_delivered_total == 2u64)
+}
+
+test "export_rollup and export_from_receiver return updated counters and spool state" {
+    provide { std.sys.Host } {
+        let addr = ot_closed_loopback_addr()
+        let disabled_exp = match OtlpRollupExporter.new(OtlpExportConfig.disabled()) {
+            .Ok(e) => e,
+            .Err(_) => { assert(false); return }
+        }
+        let rx = ot_sample_receiver()
+        let (d1, do1) = disabled_exp.export_from_receiver(addr, rx, 1700000000000000000u64)
+        assert(do1 is .Disabled && d1.spooled_total == 0u64 && d1.failed_total == 0u64)
+
+        let exp = ot_ok_exporter("http://127.0.0.1:${addr.port()}/v1/metrics")
+        let (e1, o1) = exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000001u64)
+        assert(o1 is .Spooled { reason: _, attempts: 1u64, queue_len: 1u64 })
+        assert(e1.failed_total == 1u64 && e1.spooled_total == 1u64 && e1.spool.len() == 1u64)
+        assert(e1.spool_bytes > 0u64)
+
+        let (e2, o2) = e1.export_from_receiver(addr, rx, 1700000000000000002u64)
+        assert(o2 is .Spooled { reason: _, attempts: 1u64, queue_len: 2u64 })
+        assert(e2.failed_total == 2u64 && e2.spooled_total == 2u64 && e2.spool.len() == 2u64)
+
+        // drain_spool stops on the first retryable failure, preserving later items' attempt counts
+        let (e_dr0, _) = e2.drain_spool(addr)
+        assert(e_dr0.spool.len() == 2u64 && e_dr0.spool[0].attempts == 2u64 && e_dr0.spool[1].attempts == 1u64)
+
+        // flush_spool retries both queued batches and retains them on retryable failure
+        let (e3, fr) = e2.flush_spool(addr)
+        assert(fr.attempted == 2u64 && fr.requeued == 2u64 && fr.delivered == 0u64 && fr.remaining == 2u64)
+        assert(e3.spool.len() == 2u64 && e3.spool[0].attempts == 2u64 && e3.spool[1].attempts == 2u64)
+
+        // Once items reach max_attempts on another flush_spool, they are dropped cleanly
+        let (e4, dr) = e3.flush_spool(addr)
+        assert(dr.attempted == 2u64 && dr.dropped == 2u64 && dr.requeued == 0u64 && dr.remaining == 0u64)
+        assert(e4.spool.is_empty() && e4.spool_bytes == 0u64)
+
+        let https_exp = ot_ok_exporter("https://127.0.0.1:${addr.port()}/v1/metrics")
+        let (h1, ho1) = https_exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000003u64)
+        assert(ho1 is .Dropped { reason: _ } && h1.dropped_total == 1u64 && h1.spool.is_empty())
+    }
+}
