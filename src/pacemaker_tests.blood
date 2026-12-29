@@ -196,3 +196,169 @@ test "api_setup starts UDS listener when PACEMAKER_API_UDS is set" {
         let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
     }
 }
+
+test "record_platform_and_unify_prom writes GPU/cgroup into ApiState.registry and unifies /metrics" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let exp = MetricsExporter.new(METRICS_DEFAULT_MAX_PROCS)
+    let _ = exp.update(sample_snap(1000u64, 1.5, 55.0, 128u64))
+    let gpu = GpuStat {
+        model: "Apple M4",
+        device_util_pct: 42.0,
+        renderer_util_pct: 30.0,
+        tiler_util_pct: 12.0,
+        in_use_sys_mem_bytes: 1024u64,
+        alloc_sys_mem_bytes: 2048u64,
+        allocated_pb_bytes: 512u64,
+        tiled_scene_bytes: 256u64,
+        split_scene_count: 1u64,
+        recovery_count: 0u64,
+    }
+    let cg = CgroupStat {
+        memory_current_bytes: 4096u64,
+        memory_max_bytes: .Some(8192u64),
+        cpu_usage_usec: 1000000u64,
+        cpu_user_usec: 600000u64,
+        cpu_system_usec: 400000u64,
+        cpu_nr_periods: 10u64,
+        cpu_nr_throttled: 1u64,
+        cpu_throttled_usec: 50000u64,
+        pids_current: 7u64,
+        pids_max: .Some(64u64),
+    }
+    let plat = PlatformSnapshot { gpu: .Some(gpu), cgroup: .Some(cg), pressure: .None }
+    let recorded = record_platform_and_unify_prom(mut st, exp, plat, 1000u64)
+    assert(recorded == 20u64)
+    assert(st.registry.recent("pacemaker_gpu_device_utilization_pct", [], 1u64)[0].value == 42.0)
+    assert(st.registry.recent("pacemaker_cgroup_memory_current_bytes", [], 1u64)[0].value == 4096.0)
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=app_hits&type=counter&value=3&ts=1000").status == 200u16)
+
+    let prom = handle_request(mut st, "GET", "/metrics", "")
+    assert(prom.status == 200u16)
+    assert(prom.body.contains("pacemaker_load_1m 1.5"))
+    assert(prom.body.contains("pacemaker_gpu_device_utilization_pct 42"))
+    assert(prom.body.contains("pacemaker_cgroup_memory_current_bytes 4096"))
+    assert(prom.body.contains("app_hits 3"))
+    assert(prom.body.contains("pacemaker_ingest_accepted_total 1"))
+}
+
+test "should_flush_events and pump_daemon_api skip collect_events on idle ticks while keeping accept responsive" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let gate = DaemonLoopGate.new(st)
+    assert(!should_flush_events(gate, st, registry_sample_gen(st.registry)))
+    gate.mark_dirty()
+    assert(should_flush_events(gate, st, registry_sample_gen(st.registry)))
+    gate.dirty = false
+    st.registry.record("cpu", [], 1u64, 0.5) catch { _ => assert(false) }
+    assert(should_flush_events(gate, st, registry_sample_gen(st.registry)))
+    gate.last_sample_gen = registry_sample_gen(st.registry)
+    assert(!should_flush_events(gate, st, registry_sample_gen(st.registry)))
+    st.ingest.accepted_total = 1u64
+    assert(should_flush_events(gate, st, registry_sample_gen(st.registry)))
+    gate.last_accepted_total = 1u64
+    st.ingest.pending_events.push("{\"type\":\"ingest_anomaly\"}")
+    assert(should_flush_events(gate, st, registry_sample_gen(st.registry)))
+
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-idle-gate-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
+            _ => {
+                assert(false)
+                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+            }
+        }
+        let dst = ApiState.new(MetricRegistry.with_defaults())
+        let dgate = DaemonLoopGate.new(dst)
+        let uid = current_uid()
+
+        // Connect an SSE client.
+        let sse_cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(sse_cl, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        assert(!pump_daemon_api(mut srv, mut dst, mut dgate, uid, 100u64))
+        assert(srv.sse.len() == 1u64 && dgate.skipped_ticks == 1u64 && dgate.flushes == 0u64)
+        let hdr_buf = std.bytes.Bytes.with_capacity(512u64)
+        let _ = std.sys.Fs.read_some(sse_cl, mut hdr_buf) catch { _ => 0u64 }
+
+        // Subscribe and push one sample, then flush once.
+        let _ = handle_request(mut dst, "POST", "/v1/subscriptions", "name=cpu")
+        dst.registry.record("cpu", [], 10u64, 0.75) catch { _ => assert(false) }
+        assert(pump_daemon_api(mut srv, mut dst, mut dgate, uid, 200u64))
+        assert(dgate.flushes == 1u64 && dst.subs[0].last_ts == 10u64)
+        let ev1 = std.bytes.Bytes.with_capacity(512u64)
+        let n1 = std.sys.Fs.read_some(sse_cl, mut ev1) catch { _ => 0u64 }
+        assert(n1 > 0u64 && std.text.from_utf8_lossy(ev1.view_of()).contains("\"ts\":10"))
+
+        // Rewind subscription cursor directly (without dirty/sample_gen change):
+        // idle ticks MUST skip collect_events, leaving last_ts == 0!
+        dst.subs[0].last_ts = 0u64
+        for _i in 0..3u64 {
+            assert(!pump_daemon_api(mut srv, mut dst, mut dgate, uid, 300u64))
+        }
+        assert(dgate.flushes == 1u64 && dgate.skipped_ticks == 4u64)
+        assert(dst.subs[0].last_ts == 0u64)
+
+        // Read-only GET /v1/status stays responsive on an idle tick without triggering collect_events.
+        let q_cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(q_cl, std.bytes.of_str("GET /v1/status HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        assert(!pump_daemon_api(mut srv, mut dst, mut dgate, uid, 400u64))
+        let q_buf = std.bytes.Bytes.with_capacity(1024u64)
+        let q_n = std.sys.Fs.read_some(q_cl, mut q_buf) catch { _ => 0u64 }
+        assert(q_n > 0u64 && std.text.from_utf8_lossy(q_buf.view_of()).starts_with("HTTP/1.1 200 OK"))
+        assert(dgate.flushes == 1u64 && dgate.skipped_ticks == 5u64 && dst.subs[0].last_ts == 0u64)
+
+        // Marking dirty resumes collect_events and flushes the pending sample.
+        dgate.mark_dirty()
+        assert(pump_daemon_api(mut srv, mut dst, mut dgate, uid, 500u64))
+        assert(dgate.flushes == 2u64 && dst.subs[0].last_ts == 10u64)
+        let ev2 = std.bytes.Bytes.with_capacity(512u64)
+        let n2 = std.sys.Fs.read_some(sse_cl, mut ev2) catch { _ => 0u64 }
+        assert(n2 > 0u64 && std.text.from_utf8_lossy(ev2.view_of()).contains("\"ts\":10"))
+
+        let _ = std.sys.Fs.close(move q_cl) catch { _ => () }
+        let _ = std.sys.Fs.close(move sse_cl) catch { _ => () }
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}
+
+test "pump_daemon_api runs a single accept_some batch on a dirty flush tick" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-single-accept-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
+            _ => {
+                assert(false)
+                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+            }
+        }
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let gate = DaemonLoopGate.new(st)
+        let uid = current_uid()
+
+        let fds: Vec<i32> = []
+        for i in 0..10u64 {
+            let cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+            let body = "name=batch_m&value=${i}&ts=${i + 1u64}"
+            let req = "POST /v1/ingest HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+            std.sys.Fs.write_all(cl, std.bytes.of_str(req).view_of()) catch { _ => assert(false) }
+            fds.push(std.os.into_raw(move cl))
+        }
+
+        // Dirty flush tick must accept at most one batch (8 clients), leaving 2 queued.
+        gate.mark_dirty()
+        assert(pump_daemon_api(mut srv, mut st, mut gate, uid, 1000u64))
+        assert(st.ingest.accepted_total == 8u64)
+        assert(srv.uds >= 0)
+
+        // Following tick drains the remaining 2 queued clients.
+        assert(pump_daemon_api(mut srv, mut st, mut gate, uid, 1100u64))
+        assert(st.ingest.accepted_total == 10u64)
+
+        for i in 0..fds.len() {
+            let fd = std.os.from_raw(fds[i])
+            let _ = std.sys.Fs.close(move fd) catch { _ => () }
+        }
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}

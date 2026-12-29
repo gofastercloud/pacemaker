@@ -100,9 +100,20 @@ pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
 }
 
 /// Executes one collection, history-buffer update, statistical anomaly evaluation, metrics poll, and sink emission.
+/// Uses a transient registry for `MetricsServer.poll_once_into`; daemon callers should prefer `step_with_registry`.
 pub fn PacemakerEngine.step(
     mut engine: PacemakerEngine,
     now_ns: u64,
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
+    let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
+    engine.step_with_registry(now_ns, mut reg)?
+}
+
+/// Like `step`, but polls `MetricsServer` via `poll_once_into` so GPU/cgroup/pressure series land in `reg`.
+pub fn PacemakerEngine.step_with_registry(
+    mut engine: PacemakerEngine,
+    now_ns: u64,
+    mut reg: MetricRegistry,
 ) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
     // Initialize metrics server BEFORE mutating ring/exporter; sets metrics_init only on success.
     if !engine.metrics_init {
@@ -115,7 +126,7 @@ pub fn PacemakerEngine.step(
     match engine.metrics_server {
         .Some(ms_val) => {
             let ms = ms_val.clone()
-            let _ = ms.poll_once(engine.metrics_exporter)
+            let _ = ms.poll_once_into(engine.metrics_exporter, mut reg)
             engine.metrics_server = .Some(ms)
         }
         .None => ()

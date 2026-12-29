@@ -113,6 +113,8 @@ pub struct IngestEngine {
     pub accepted_total: u64,
     pub rejected_total: u64,
     pub anomalies_total: u64,
+    pub default_ts_ns: u64,
+    pub extra_prom: str,
 }
 
 /// Creates a new `IngestEngine` capped at `max_series` distinct series.
@@ -129,7 +131,59 @@ pub fn IngestEngine.new(max_series: u64) -> IngestEngine {
         accepted_total: 0u64,
         rejected_total: 0u64,
         anomalies_total: 0u64,
+        default_ts_ns: 0u64,
+        extra_prom: "",
     }
+}
+
+/// Defaults an omitted (`0`) ingest timestamp to `now_ns`.
+pub fn resolve_ingest_ts(ts_ns: u64, now_ns: u64) -> u64 {
+    if ts_ns == 0u64 { now_ns } else { ts_ns }
+}
+
+priv fn rewrite_zero_ts_params(raw: str, now_ns: u64) -> (str, bool, u64) {
+    if raw.is_empty() { return ("", false, 0u64) }
+    let parts = raw.split("&")
+    let out = ""
+    let found = false
+    let count = 0u64
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let pt = p.trim()
+        if !pt.is_empty() { count += 1u64 }
+        if i > 0u64 { out.push("&") }
+        if !found && pt.starts_with("ts=") {
+            found = true
+            let parsed = std.num.parse_u64(pt[3u64..pt.len()].trim()) catch { _ => 1u64 }
+            if parsed == 0u64 { out.push("ts=${now_ns}"); continue }
+        }
+        out.push(p)
+    }
+    (out, found, count)
+}
+
+/// Rewrites omitted or `ts=0` parameters on a `POST /v1/ingest` target/body to `now_ns`.
+/// Leaves explicit non-zero and malformed `ts` values untouched so router validation still applies.
+pub fn apply_default_ingest_ts(target: str, body: str, now_ns: u64) -> (str, str) {
+    if now_ns == 0u64 { return (target.clone(), body.clone()) }
+    let pq = target.split("?")
+    let path = pq[0].clone()
+    let q_count = 0u64
+    let q_found = false
+    let new_target = target.clone()
+    if pq.len() > 1u64 {
+        let q = pq[1].clone()
+        for i in 2..pq.len() { q.push("?"); q.push(pq[i]) }
+        let (nq, qf, qc) = rewrite_zero_ts_params(q, now_ns)
+        q_found = qf
+        q_count = qc
+        new_target = "${path}?${nq}"
+    }
+    if q_found { return (new_target, body.clone()) }
+    let (new_body, b_found, b_count) = rewrite_zero_ts_params(body, now_ns)
+    if b_found || (q_count + b_count) >= 64u64 { return (new_target, new_body) }
+    if new_body.trim().is_empty() { return (new_target, "ts=${now_ns}") }
+    (new_target, "${new_body}&ts=${now_ns}")
 }
 
 /// Creates an `IngestEngine` with default limits.
@@ -243,6 +297,9 @@ pub fn IngestEngine.ingest(
             if eng.states[slot].kind != sample.kind {
                 return reject(mut eng, 400u16, "metric type mismatch")
             }
+            if sample.kind == .Counter && sample.value < eng.states[slot].last_value {
+                return reject(mut eng, 400u16, "counter must be monotonic non-decreasing")
+            }
         }
         .None => {
             if eng.states.len() >= eng.max_series {
@@ -250,7 +307,8 @@ pub fn IngestEngine.ingest(
             }
         }
     }
-    reg.record(sample.name, sorted.view_of(), sample.ts_ns, sample.value) catch {
+    let eff_ts = resolve_ingest_ts(sample.ts_ns, eng.default_ts_ns)
+    reg.record(sample.name, sorted.view_of(), eff_ts, sample.value) catch {
         e => {
             return match e {
                 .SeriesLimit { limit } => reject(mut eng, 429u16, "registry series limit ${limit}"),
@@ -268,7 +326,7 @@ pub fn IngestEngine.ingest(
                 labels: sorted,
                 kind: sample.kind,
                 last_value: sample.value,
-                last_ts: sample.ts_ns,
+                last_ts: eff_ts,
                 welford: OnlineSeries.new(),
                 ewma: Ewma.new(INGEST_EWMA_ALPHA),
                 window: [],
@@ -278,9 +336,20 @@ pub fn IngestEngine.ingest(
             idx
         }
     }
-    let anom = update_series_stats(mut eng, slot, sample.value, sample.ts_ns)
+    let anom = update_series_stats(mut eng, slot, sample.value, eff_ts)
     eng.accepted_total += 1u64
     IngestResult { accepted: true, status: 200u16, error: "", anomaly: anom }
+}
+
+/// Validates and ingests a sample, defaulting `ts_ns == 0` to `std.sys.Clock.now()`.
+pub fn IngestEngine.ingest_with_clock(
+    mut eng: IngestEngine,
+    mut reg: MetricRegistry,
+    sample: IngestSample,
+) -> IngestResult needs { std.sys.Clock } {
+    let eff = sample.clone()
+    eff.ts_ns = resolve_ingest_ts(eff.ts_ns, std.sys.Clock.now())
+    eng.ingest(mut reg, eff)
 }
 
 /// Drains and clears queued ingest anomaly SSE event payloads.
@@ -294,6 +363,12 @@ pub fn IngestEngine.drain_events(mut eng: IngestEngine) -> Vec<str> {
 /// Prometheus text exposition format 0.0.4.
 pub fn IngestEngine.render_prometheus(eng: IngestEngine) -> str {
     let out = ""
+    if !eng.extra_prom.is_empty() {
+        out.push(eng.extra_prom)
+        if !eng.extra_prom.ends_with("\n") {
+            out.push("\n")
+        }
+    }
     let emitted_headers = Map.new<str, bool>()
     for i in 0..eng.states.len() {
         let st = eng.states[i]

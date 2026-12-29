@@ -68,27 +68,32 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("pacemaker runtime state error: ${e}")
                 }
                 state.learn = engine.learning_status(std.sys.Clock.now())
+                let gate = DaemonLoopGate.new(state)
                 let saved = runtime_encode(state, fcfg)
                 let my_uid = current_uid()
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
                 let slice = std.time.millis(100i64)
                 while true {
-                    apply_learn_request(mut engine, mut state, std.sys.Clock.now())
-                    let res = try { engine.step(std.sys.Clock.now())? }
+                    let tick_now = std.sys.Clock.now()
+                    apply_learn_request(mut engine, mut state, tick_now)
+                    let res = try { engine.step_with_registry(tick_now, mut state.registry)? }
                     if res is .Ok(step) {
                         record_anomalies(mut state, step.anomalies)
                         state.learn = engine.learning_status(std.sys.Clock.now())
                         record_snapshot(mut state, step.snapshot)
+                        let _ = record_platform_and_unify_prom(mut state, engine.metrics_exporter, collect_platform_probes(), step.snapshot.ts_ns)
+                        gate.mark_dirty()
                         saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                     } else if res is .Err(e) {
                         std.sys.Stdio.eprintln("pacemaker step error: ${e}")
                     }
                     if api.uds >= 0 || api.http >= 0 {
-                        // Serve the local API between ticks in short slices.
+                        // Serve the local API between ticks in short slices; skip SSE collection when idle.
                         let waited = 0u64
                         while waited < parsed.cfg.interval_ms {
-                            api.pump(mut state, my_uid)
-                            saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
+                            if pump_daemon_api(mut api, mut state, mut gate, my_uid, std.sys.Clock.now()) {
+                                saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
+                            }
                             std.sys.Clock.sleep(slice)
                             waited += 100u64
                         }
@@ -132,6 +137,156 @@ fn apply_learn_request(mut engine: PacemakerEngine, mut st: ApiState, now_ns: u6
     engine.learning_persisted = 0u64
     st.learn_req_secs = 0u64
     st.learn = engine.learning_status(now_ns)
+}
+
+/// Tracks dirty mutations and sample generations so idle 10Hz ticks skip `collect_events` and SSE flushes.
+@derive(Eq, Show)
+pub struct DaemonLoopGate {
+    pub last_sample_gen: u64,
+    pub last_accepted_total: u64,
+    pub dirty: bool,
+    pub flushes: u64,
+    pub skipped_ticks: u64,
+}
+
+/// Monotonic count of all samples pushed into `reg` across every series ring.
+pub fn registry_sample_gen(reg: MetricRegistry) -> u64 {
+    let total = 0u64
+    for i in 0..reg.rings.len() {
+        total += reg.rings[i].total_pushed
+    }
+    total
+}
+
+/// Creates a `DaemonLoopGate` synchronized to `st`.
+pub fn DaemonLoopGate.new(st: ApiState) -> DaemonLoopGate {
+    DaemonLoopGate {
+        last_sample_gen: registry_sample_gen(st.registry),
+        last_accepted_total: st.ingest.accepted_total,
+        dirty: false,
+        flushes: 0u64,
+        skipped_ticks: 0u64,
+    }
+}
+
+/// Marks the gate dirty so the next `pump_daemon_api` flushes SSE events and persists runtime state.
+pub fn DaemonLoopGate.mark_dirty(mut gate: DaemonLoopGate) {
+    gate.dirty = true
+}
+
+/// Returns `true` only when a mutation, sample generation bump, or queued ingest anomaly requires SSE collection.
+pub fn should_flush_events(gate: DaemonLoopGate, st: ApiState, sample_gen: u64) -> bool {
+    gate.dirty
+        || sample_gen != gate.last_sample_gen
+        || st.ingest.accepted_total != gate.last_accepted_total
+        || st.ingest.pending_events.len() > 0u64
+}
+
+@derive(Eq)
+struct ApiMutationSig {
+    next_id: u64,
+    subs_len: u64,
+    alarms_len: u64,
+    rules_len: u64,
+    learn_req_secs: u64,
+    snooze_count: u64,
+    snooze_sum: u64,
+}
+
+fn api_mutation_sig(st: ApiState) -> ApiMutationSig {
+    let keys = st.adv.snoozes.keys()
+    let snooze_sum = 0u64
+    for i in 0..keys.len() {
+        snooze_sum = snooze_sum ^ (st.adv.snoozes.lookup(keys[i].clone()) ?? 0u64)
+    }
+    ApiMutationSig {
+        next_id: st.next_id,
+        subs_len: st.subs.len(),
+        alarms_len: st.alarms.len(),
+        rules_len: st.adv.rules.len(),
+        learn_req_secs: st.learn_req_secs,
+        snooze_count: keys.len(),
+        snooze_sum: snooze_sum,
+    }
+}
+
+/// Accepts pending UDS (same-UID) and loopback HTTP (CSRF-guarded) connections without running `collect_events`.
+/// Mirrors `ApiServer.pump`'s accept dispatch (`src/api_http.blood`, outside this task's owned files);
+/// once `src/api_http.blood` is edited, `ApiServer.pump` can call this shared helper directly.
+pub fn ApiServer.accept_all(
+    mut srv: ApiServer,
+    mut st: ApiState,
+    my_uid: u32,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    if srv.uds >= 0 {
+        accept_some(mut st, mut srv, srv.uds, .Some(my_uid), false, .None)
+    }
+    if srv.http >= 0 {
+        let expected_port = listener_local_port(srv.http)
+        accept_some(mut st, mut srv, srv.http, .None, true, expected_port)
+    }
+}
+
+/// Flushes pending events and SSE streams via `ApiServer.pump` without running `accept_some` a second time.
+fn flush_sse_via_pump(
+    mut srv: ApiServer,
+    mut st: ApiState,
+    my_uid: u32,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let saved_uds = srv.uds
+    let saved_http = srv.http
+    srv.uds = -1
+    srv.http = -1
+    srv.pump(mut st, my_uid)
+    srv.uds = saved_uds
+    srv.http = saved_http
+}
+
+/// Non-blocking daemon API pump: accepts pending clients once via `ApiServer.accept_all`,
+/// sets `st.ingest.default_ts_ns = now_ns`, and gates `collect_events` / SSE flushes on
+/// `should_flush_events` so idle 10Hz ticks skip SSE collection.
+pub fn pump_daemon_api(
+    mut srv: ApiServer,
+    mut st: ApiState,
+    mut gate: DaemonLoopGate,
+    my_uid: u32,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    st.record_clock(now_ns)
+    st.ingest.default_ts_ns = now_ns
+    let before = api_mutation_sig(st)
+    srv.accept_all(mut st, my_uid)
+    if api_mutation_sig(st) != before {
+        gate.mark_dirty()
+    }
+    let sample_gen = registry_sample_gen(st.registry)
+    if !should_flush_events(gate, st, sample_gen) {
+        gate.skipped_ticks += 1u64
+        return false
+    }
+    gate.dirty = false
+    gate.flushes += 1u64
+    flush_sse_via_pump(mut srv, mut st, my_uid)
+    gate.last_sample_gen = registry_sample_gen(st.registry)
+    gate.last_accepted_total = st.ingest.accepted_total
+    true
+}
+
+/// Records platform (GPU/cgroup/pressure) gauges into `ApiState.registry` and updates unified `/metrics` exposition.
+pub fn record_platform_and_unify_prom(
+    mut st: ApiState,
+    exp: MetricsExporter,
+    plat: PlatformSnapshot,
+    ts_ns: u64,
+) -> u64 {
+    let n = record_platform(mut st.registry, plat, ts_ns)
+    let (plat_body, _plat_n) = render_platform_prom(st.registry, ts_ns)
+    let unified = exp.last_body.clone()
+    if !plat_body.is_empty() {
+        unified.push(plat_body)
+    }
+    st.ingest.extra_prom = unified
+    n
 }
 
 /// Feeds the latest snapshot into the API metric registry.

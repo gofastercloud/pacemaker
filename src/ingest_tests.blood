@@ -111,3 +111,110 @@ test "POST /v1/ingest works non-blocking over 0700 UDS" {
         let _ = std.sys.Fs.remove(path) catch { _ => () }
     }
 }
+
+test "ingest enforces counter monotonicity while allowing equal values and gauge drops" {
+    let eng = IngestEngine.with_defaults()
+    let reg = MetricRegistry.with_defaults()
+    assert(eng.ingest(mut reg, IngestSample { name: "http_total", labels: [], kind: .Counter, value: 10.0, ts_ns: 1u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "http_total", labels: [], kind: .Counter, value: 10.0, ts_ns: 2u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "http_total", labels: [], kind: .Counter, value: 15.5, ts_ns: 3u64 }).accepted)
+    let dec = eng.ingest(mut reg, IngestSample { name: "http_total", labels: [], kind: .Counter, value: 14.0, ts_ns: 4u64 })
+    assert(!dec.accepted && dec.status == 400u16 && dec.error.contains("monotonic"))
+    assert(eng.accepted_total == 3u64 && eng.rejected_total == 1u64)
+    assert(eng.states[0].last_value == 15.5)
+
+    assert(eng.ingest(mut reg, IngestSample { name: "queue_len", labels: [], kind: .Gauge, value: 10.0, ts_ns: 1u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "queue_len", labels: [], kind: .Gauge, value: 3.0, ts_ns: 2u64 }).accepted)
+}
+
+test "ingest defaults ts_ns == 0 to default_ts_ns and std.sys.Clock.now()" {
+    assert(resolve_ingest_ts(0u64, 12345u64) == 12345u64)
+    assert(resolve_ingest_ts(7u64, 12345u64) == 7u64)
+
+    let (t1, b1) = apply_default_ingest_ts("/v1/ingest", "name=a&value=1", 999u64)
+    assert(t1 == "/v1/ingest" && b1 == "name=a&value=1&ts=999")
+    let (t2, b2) = apply_default_ingest_ts("/v1/ingest", "name=a&value=1&ts=0", 999u64)
+    assert(t2 == "/v1/ingest" && b2 == "name=a&value=1&ts=999")
+    let (t3, b3) = apply_default_ingest_ts("/v1/ingest?ts=0&name=a", "value=1", 999u64)
+    assert(t3 == "/v1/ingest?ts=999&name=a" && b3 == "value=1")
+    let (t4, b4) = apply_default_ingest_ts("/v1/ingest", "name=a&value=1&ts=42", 999u64)
+    assert(t4 == "/v1/ingest" && b4 == "name=a&value=1&ts=42")
+    let (t5, b5) = apply_default_ingest_ts("/v1/ingest", "name=a&value=1&ts=nope", 999u64)
+    assert(t5 == "/v1/ingest" && b5 == "name=a&value=1&ts=nope")
+    let (t6, b6) = apply_default_ingest_ts("/v1/ingest", "name=a&value=1", 0u64)
+    assert(t6 == "/v1/ingest" && b6 == "name=a&value=1")
+
+    let eng = IngestEngine.with_defaults()
+    eng.default_ts_ns = 777u64
+    let reg = MetricRegistry.with_defaults()
+    assert(eng.ingest(mut reg, IngestSample { name: "g_def", labels: [], kind: .Gauge, value: 1.0, ts_ns: 0u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "g_def", labels: [], kind: .Gauge, value: 2.0, ts_ns: 42u64 }).accepted)
+    let pts = reg.recent("g_def", [], 2u64)
+    assert(pts.len() == 2u64 && pts[0].ts_ns == 777u64 && pts[1].ts_ns == 42u64)
+
+    provide { std.sys.Host } {
+        let eng2 = IngestEngine.with_defaults()
+        let reg2 = MetricRegistry.with_defaults()
+        assert(eng2.ingest_with_clock(mut reg2, IngestSample { name: "g_clk", labels: [], kind: .Gauge, value: 5.0, ts_ns: 0u64 }).accepted)
+        let clk_pts = reg2.recent("g_clk", [], 1u64)
+        assert(clk_pts.len() == 1u64 && clk_pts[0].ts_ns > 0u64)
+    }
+}
+
+test "pump_daemon_api defaults omitted and zero POST /v1/ingest timestamps over UDS" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let path = "/tmp/pacemaker-ingest-ts-${pid}.sock"
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
+            _ => {
+                assert(false)
+                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+            }
+        }
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let gate = DaemonLoopGate.new(st)
+        let uid = current_uid()
+        let now_ns = 987654321u64
+
+        let cl1 = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        let req1 = "POST /v1/ingest HTTP/1.1\r\nContent-Length: 19\r\n\r\nname=ts_om&value=11"
+        std.sys.Fs.write_all(cl1, std.bytes.of_str(req1).view_of()) catch { _ => assert(false) }
+        assert(pump_daemon_api(mut srv, mut st, mut gate, uid, now_ns))
+        let b1 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(cl1, mut b1) catch { _ => 0u64 }
+        let r1 = parse_response(std.text.from_utf8_lossy(b1.view_of())) ?? ClientResponse { status: 0u16, body: "" }
+        assert(r1.status == 200u16 && r1.body.contains("\"accepted\":true"))
+        let p1 = st.registry.recent("ts_om", [], 1u64)
+        assert(p1.len() == 1u64 && p1[0].ts_ns == now_ns)
+        let _ = std.sys.Fs.close(move cl1) catch { _ => () }
+
+        let cl2 = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        let body2 = "name=ts_zr&value=22&ts=0"
+        let req2 = "POST /v1/ingest HTTP/1.1\r\nContent-Length: ${body2.len()}\r\n\r\n${body2}"
+        std.sys.Fs.write_all(cl2, std.bytes.of_str(req2).view_of()) catch { _ => assert(false) }
+        assert(pump_daemon_api(mut srv, mut st, mut gate, uid, now_ns))
+        let b2 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(cl2, mut b2) catch { _ => 0u64 }
+        let r2 = parse_response(std.text.from_utf8_lossy(b2.view_of())) ?? ClientResponse { status: 0u16, body: "" }
+        assert(r2.status == 200u16 && r2.body.contains("\"accepted\":true"))
+        let p2 = st.registry.recent("ts_zr", [], 1u64)
+        assert(p2.len() == 1u64 && p2[0].ts_ns == now_ns)
+        let _ = std.sys.Fs.close(move cl2) catch { _ => () }
+
+        let cl3 = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
+        let body3 = "name=ts_ex&value=33&ts=55"
+        let req3 = "POST /v1/ingest HTTP/1.1\r\nContent-Length: ${body3.len()}\r\n\r\n${body3}"
+        std.sys.Fs.write_all(cl3, std.bytes.of_str(req3).view_of()) catch { _ => assert(false) }
+        assert(pump_daemon_api(mut srv, mut st, mut gate, uid, now_ns))
+        let b3 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(cl3, mut b3) catch { _ => 0u64 }
+        let r3 = parse_response(std.text.from_utf8_lossy(b3.view_of())) ?? ClientResponse { status: 0u16, body: "" }
+        assert(r3.status == 200u16 && r3.body.contains("\"ts\":55"))
+        let p3 = st.registry.recent("ts_ex", [], 1u64)
+        assert(p3.len() == 1u64 && p3[0].ts_ns == 55u64)
+        let _ = std.sys.Fs.close(move cl3) catch { _ => () }
+
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}
