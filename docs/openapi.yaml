@@ -1,0 +1,522 @@
+openapi: "3.1.0"
+jsonSchemaDialect: "https://json-schema.org/draft/2020-12/schema"
+info:
+  title: "Telltale Local & Prometheus API"
+  version: "0.2.0"
+  summary: "Standalone Blood-native host telemetry, custom metric ingestion, anomaly detection, and alerting API."
+  description: "Canonical OpenAPI 3.1.0 specification for telltaled (the telltale daemon). Transports: HTTP/1.1 over a same-UID mode 0700 Unix Domain Socket (TELLTALE_API_UDS, verified via SO_PEERCRED), optional loopback-only HTTP (TELLTALE_API_HTTP_PORT, with Host/Origin/Sec-Fetch-Site CSRF guards), and optional loopback Prometheus exposition server (TELLTALE_METRICS_ADDR). Request parameters use application/x-www-form-urlencoded (body or query string); labels use l.<name>=<value>. Composite and runway rules are served at /v1/alarms/rules (not /v1/rules)."
+  contact: {name: BorderSquirrel Telltale, url: "https://telltale.bordersquirrel.io"}
+  license: {name: MIT, identifier: MIT}
+servers:
+  - {url: "http://localhost", description: "Same-UID mode 0700 Unix Domain Socket (TELLTALE_API_UDS, e.g. $HOME/.local/state/telltale/telltale.sock)"}
+  - {url: "http://127.0.0.1:{port}", description: "Optional loopback Local API & WebUI (TELLTALE_API_HTTP_PORT)", variables: {port: {default: "9410"}}}
+  - {url: "http://127.0.0.1:{metricsPort}", description: Optional Prometheus MetricsServer (TELLTALE_METRICS_ADDR), variables: {metricsPort: {default: "9408"}}}
+tags:
+  - {name: "Health & UI", description: Liveness checks and embedded single-page dashboard.}
+  - {name: Telemetry, description: "Prometheus exposition, metric discovery, time-series queries, and custom push ingestion."}
+  - {name: Subscriptions, description: Live SSE subscriptions for series sample delivery.}
+  - {name: "Alarms & Rules", description: "Threshold alarms, composite/predictive runway rules, and fingerprint snoozes."}
+  - {name: Operations, description: "Daemon summary, Learning Mode control, anomaly buffer, and Server-Sent Events stream."}
+security:
+  - {bearerAuth: []}
+  - {udsPeerCred: []}
+paths:
+  /healthz:
+    get:
+      operationId: getHealthz
+      tags: ["Health & UI"]
+      summary: Liveness and telemetry summary
+      description: "Public endpoint (no auth_hdr required). Local API returns JSON with uptime and counters; Prometheus MetricsServer returns text/plain 'ok\\n' without incrementing telltale_scrapes_total."
+      security: []
+      responses:
+        "200": {description: Daemon is healthy, content: {application/json: {schema: {$ref: "#/components/schemas/HealthzResponse"}}, text/plain: {schema: {type: string, const: "ok\n"}}}}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+  /:
+    get:
+      operationId: getWebUiRoot
+      tags: ["Health & UI"]
+      summary: Embedded WebUI dashboard
+      description: Single-page zero-CDN HTML/CSS/SVG dashboard (<20 KiB) with strict Content-Security-Policy. Public on loopback HTTP.
+      security: []
+      responses: {"200": {description: HTML dashboard, content: {text/html: {schema: {type: string}}}}, "403": {$ref: "#/components/responses/Forbidden"}, "405": {$ref: "#/components/responses/MethodNotAllowed"}}
+  /ui:
+    get:
+      operationId: getWebUiAlias
+      tags: ["Health & UI"]
+      summary: Embedded WebUI dashboard (alias)
+      description: Alias for GET / serving the identical embedded dashboard.
+      security: []
+      responses: {"200": {description: HTML dashboard, content: {text/html: {schema: {type: string}}}}, "403": {$ref: "#/components/responses/Forbidden"}, "405": {$ref: "#/components/responses/MethodNotAllowed"}}
+  /metrics:
+    get:
+      operationId: getMetricsPrometheus
+      tags: [Telemetry]
+      summary: Prometheus text exposition 0.0.4
+      description: "Exports host, platform (GPU/cgroup v2/thermal), custom ingested, and self-metrics. When zero [[ingest.namespaces]] grants are configured, unauthenticated loopback reads are permitted as read-only all-access. Filtered by ?namespace= when supplied. Note: MetricsServer serves Content-Type text/plain; version=0.0.4; charset=utf-8; Local API currently sets application/json header on the same text body."
+      parameters:
+        - {$ref: "#/components/parameters/NamespaceQuery"}
+      responses:
+        "200": {description: Prometheus exposition text, content: {text/plain; version=0.0.4; charset=utf-8: {schema: {type: string}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+  /v1/status:
+    get:
+      operationId: getStatus
+      tags: [Operations]
+      summary: Daemon summary counts and Learning Mode state
+      responses:
+        "200": {description: Summary counts, content: {application/json: {schema: {$ref: "#/components/schemas/StatusResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/metrics:
+    get:
+      operationId: listMetrics
+      tags: [Telemetry]
+      summary: List discovered metrics visible to the caller
+      description: "Returns metric names, namespace, source (builtin|custom), series count, and discovered label_keys. Enforces read scope and optional ?namespace= filter under authenticated routing."
+      parameters:
+        - {$ref: "#/components/parameters/NamespaceQuery"}
+      responses:
+        "200": {description: Discovered metrics, content: {application/json: {schema: {$ref: "#/components/schemas/MetricsResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/query:
+    get:
+      operationId: querySeries
+      tags: [Telemetry]
+      summary: Query recent points for a metric series
+      description: "Returns up to n chronological [ts_ns, value] points (default 60, max 3600). Labels are passed as l.<name>=<value>. Enforces read scope for the metric's namespace."
+      parameters:
+        - {name: name, in: query, required: true, schema: {$ref: "#/components/schemas/MetricName"}, description: Metric name to query.}
+        - {name: n, in: query, required: false, schema: {type: integer, minimum: 0, maximum: 3600, default: 60}, description: Maximum number of recent points.}
+        - {name: "l.*", in: query, required: false, schema: {type: string}, description: "Optional label selectors encoded as l.<name>=<value> (max 16 labels)."}
+      responses:
+        "200": {description: Series samples, content: {application/json: {schema: {$ref: "#/components/schemas/QueryResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/ingest:
+    post:
+      operationId: ingestMetric
+      tags: [Telemetry]
+      summary: Push a custom gauge or counter sample
+      description: "Mandatory <namespace>_<name> naming where <namespace> matches [a-z][a-z0-9]{1,23} and is not a reserved built-in prefix (host_, telltale_, gpu_, cgroup_, harness_, proc_, sys_). Requires Bearer cred (SHA-256 matched against [[ingest.namespaces]].credential_sha256) or same-UID 0700 UDS SO_PEERCRED with write scope for the namespace. Runs non-blocking Welford/EWMA/MAD anomaly scoring. Omitted or ts=0 defaults to daemon Clock.now()."
+      requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {$ref: "#/components/schemas/IngestRequest"}}}}
+      responses:
+        "200": {description: Sample accepted, content: {application/json: {schema: {$ref: "#/components/schemas/IngestResult"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  /v1/subscriptions:
+    get:
+      operationId: listSubscriptions
+      tags: [Subscriptions]
+      summary: List active SSE subscriptions
+      responses:
+        "200": {description: Subscriptions list, content: {application/json: {schema: {$ref: "#/components/schemas/SubscriptionsResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      operationId: createSubscription
+      tags: [Subscriptions]
+      summary: Create a series subscription
+      description: Starts from the latest known sample timestamp so only future points emit on GET /v1/events. Max 64 concurrent subscriptions.
+      requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {$ref: "#/components/schemas/SubscriptionCreateRequest"}}}}
+      responses:
+        "201": {description: Subscription created, content: {application/json: {schema: {$ref: "#/components/schemas/IdResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  "/v1/subscriptions/{id}":
+    delete:
+      operationId: deleteSubscription
+      tags: [Subscriptions]
+      summary: Delete a subscription by id
+      parameters:
+        - {$ref: "#/components/parameters/IdPath"}
+      responses:
+        "200": {description: Subscription deleted, content: {application/json: {schema: {$ref: "#/components/schemas/DeletedResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/alarms:
+    get:
+      operationId: listAlarms
+      tags: ["Alarms & Rules"]
+      summary: List threshold alarms
+      responses:
+        "200": {description: Threshold alarms list, content: {application/json: {schema: {$ref: "#/components/schemas/AlarmsResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      operationId: createAlarm
+      tags: ["Alarms & Rules"]
+      summary: Create an edge-triggered threshold alarm
+      description: Fires alarm_fired/alarm_cleared events when the latest series sample crosses threshold. Max 64 threshold alarms.
+      requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {$ref: "#/components/schemas/AlarmCreateRequest"}}}}
+      responses:
+        "201": {description: Alarm created, content: {application/json: {schema: {$ref: "#/components/schemas/IdResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  "/v1/alarms/{id}":
+    delete:
+      operationId: deleteAlarm
+      tags: ["Alarms & Rules"]
+      summary: Delete a threshold alarm by id
+      parameters:
+        - {$ref: "#/components/parameters/IdPath"}
+      responses:
+        "200": {description: Alarm deleted, content: {application/json: {schema: {$ref: "#/components/schemas/DeletedResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/alarms/rules:
+    get:
+      operationId: listAlarmRules
+      tags: ["Alarms & Rules"]
+      summary: List composite and predictive runway rules
+      responses:
+        "200": {description: Rules list, content: {application/json: {schema: {$ref: "#/components/schemas/RulesResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      operationId: createAlarmRule
+      tags: ["Alarms & Rules"]
+      summary: Create a composite or predictive runway alarm rule
+      description: "Served at /v1/alarms/rules. Supports 1..8 conditions (c0..c7) formatted as 'metric,op,threshold[,horizon_s]', combine=and|or, and sustained for_s debounce (0..2592000). Runway ops (runway, runway_lt) require horizon_s > 0. Max 64 rules."
+      requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {$ref: "#/components/schemas/RuleCreateRequest"}}}}
+      responses:
+        "201": {description: Rule created, content: {application/json: {schema: {$ref: "#/components/schemas/IdResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+  "/v1/alarms/rules/{id}":
+    delete:
+      operationId: deleteAlarmRule
+      tags: ["Alarms & Rules"]
+      summary: Delete a composite or runway rule by id
+      parameters:
+        - {$ref: "#/components/parameters/IdPath"}
+      responses:
+        "200": {description: Rule deleted, content: {application/json: {schema: {$ref: "#/components/schemas/DeletedResponse"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/snooze:
+    get:
+      operationId: listSnoozes
+      tags: ["Alarms & Rules"]
+      summary: List active fingerprint snoozes
+      responses:
+        "200": {description: Active snoozes, content: {application/json: {schema: {$ref: "#/components/schemas/SnoozesResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      operationId: createSnooze
+      tags: ["Alarms & Rules"]
+      summary: Mute a rule by fingerprint or rule id
+      description: Supply ttl_s (1..2592000) and either fingerprint (1..256 bytes) or id (resolved to the rule fingerprint). Optional now overrides reference timestamp in ns (<= 2^63-1). Max 256 active snoozes.
+      requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {$ref: "#/components/schemas/SnoozeCreateRequest"}}}}
+      responses:
+        "201": {description: Snooze created, content: {application/json: {schema: {$ref: "#/components/schemas/Snooze"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  "/v1/snooze/{fingerprint}":
+    delete:
+      operationId: deleteSnooze
+      tags: ["Alarms & Rules"]
+      summary: Remove a snooze by fingerprint
+      parameters:
+        - {$ref: "#/components/parameters/FingerprintPath"}
+      responses:
+        "200": {description: Snooze removed, content: {application/json: {schema: {$ref: "#/components/schemas/DeletedResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v1/learning:
+    get:
+      operationId: getLearningStatus
+      tags: [Operations]
+      summary: Get silent Learning Mode status
+      responses:
+        "200": {description: Learning state, content: {application/json: {schema: {$ref: "#/components/schemas/LearningStatus"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      operationId: startLearning
+      tags: [Operations]
+      summary: Schedule a fresh silent Learning Mode window
+      description: Applies on the next daemon tick; suppresses statistical/drift alerts while baselines warm.
+      requestBody: {required: true, content: {application/x-www-form-urlencoded: {schema: {$ref: "#/components/schemas/LearningCreateRequest"}}}}
+      responses:
+        "202": {description: Learning window accepted, content: {application/json: {schema: {$ref: "#/components/schemas/LearningAccepted"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/anomalies:
+    get:
+      operationId: listAnomalies
+      tags: [Operations]
+      summary: List buffered anomaly events
+      description: Returns up to 64 recent anomaly events (oldest dropped first).
+      responses:
+        "200": {description: Anomaly buffer, content: {application/json: {schema: {$ref: "#/components/schemas/AnomaliesResponse"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /v1/events:
+    get:
+      operationId: streamEvents
+      tags: [Operations]
+      summary: Stream real-time events via Server-Sent Events
+      description: "Streams ': ok\\n\\n' followed by 'data: <json>\\n\\n' frames containing sample, alarm_fired, alarm_cleared, rule_fired, rule_cleared, and ingest_anomaly payloads. Events are filtered per-connection by caller read scope and optional ?namespace=. Max 16 concurrent SSE clients."
+      parameters:
+        - {$ref: "#/components/parameters/NamespaceQuery"}
+      responses:
+        "200": {description: SSE event stream, content: {text/event-stream: {schema: {$ref: "#/components/schemas/SseEvent"}}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, description: "Authorization: Bearer <bearer_cred> header matched in constant time via SHA-256 against [[ingest.namespaces]].credential_sha256."}
+    udsPeerCred:
+      type: apiKey
+      in: header
+      name: X-Uds-Peer-Cred
+      description: Conceptual marker for OS kernel SO_PEERCRED UID verification on the mode 0700 Unix Domain Socket (TELLTALE_API_UDS). No HTTP header is sent; peer UID is checked fail-closed by the kernel.
+  parameters:
+    NamespaceQuery:
+      name: namespace
+      in: query
+      required: false
+      description: "Optional namespace filter (custom [a-z][a-z0-9]{1,23} or built-in host|telltale|gpu|cgroup|harness|proc|sys)."
+      schema: {type: string, pattern: "^[a-z][a-z0-9]{1,23}$"}
+    IdPath: {name: id, in: path, required: true, schema: {type: integer, minimum: 1}}
+    FingerprintPath: {name: fingerprint, in: path, required: true, schema: {type: string, minLength: 1, maxLength: 256}}
+  responses:
+    BadRequest:
+      description: "Invalid parameters, malformed encoding, reserved/missing namespace prefix, non-finite number, or counter regression."
+      content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: "custom metric must use <namespace>_<name> prefix"}}}
+    Unauthorized: {description: "Missing or invalid Bearer cred, or invalid SO_PEERCRED UID.", content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: authentication required}}}}
+    Forbidden:
+      description: "Loopback CSRF check failed, reserved built-in prefix write denied, wrong scope, or unauthorised namespace."
+      content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: "namespace 'app' not authorised for write"}}}
+    "NotFound": {description: "Unknown series, alarm, rule, snooze, or non-/v1/ route.", content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: unknown series}}}}
+    MethodNotAllowed: {description: HTTP method not allowed for route or unknown /v1/ path., content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: method not allowed}}}}
+    PayloadTooLarge: {description: "Request exceeded 16,384 byte wire cap or 8,192 byte header cap.", content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: request too large}}}}
+    TooManyRequests:
+      description: "Bounded cardinality or resource limit hit (64 subs/alarms/rules, 256 global series, 64 ns series default, 16 SSE clients)."
+      content: {application/json: {schema: {$ref: "#/components/schemas/ErrorResponse"}, example: {error: namespace series limit reached}}}
+  schemas:
+    MetricName: {type: string, minLength: 1, maxLength: 128, pattern: "^[a-zA-Z_:][a-zA-Z0-9_:]*$"}
+    MetricSource: {type: string, enum: [builtin, custom]}
+    Labels: {type: object, maxProperties: 16, additionalProperties: {type: string, maxLength: 256}}
+    ErrorResponse: {type: object, required: [error], additionalProperties: false, properties: {error: {type: string}}}
+    IdResponse: {type: object, required: [id], additionalProperties: false, properties: {id: {type: integer, minimum: 1}}}
+    DeletedResponse: {type: object, required: [deleted], additionalProperties: false, properties: {deleted: {type: integer, minimum: 1}}}
+    LearningStatus:
+      type: object
+      required: [learning_enabled, learning_ready, samples, remaining_s]
+      additionalProperties: false
+      properties: {learning_enabled: {type: boolean}, learning_ready: {type: boolean}, samples: {type: integer, minimum: 0}, remaining_s: {type: integer, minimum: 0}}
+    LearningAccepted: {type: object, required: [accepted, secs], additionalProperties: false, properties: {accepted: {const: true}, secs: {type: integer, minimum: 1, maximum: 2592000}}}
+    HealthzResponse:
+      type: object
+      required: [status, uptime_s, series, samples, alarms_firing, learning]
+      additionalProperties: false
+      properties:
+        status: {const: ok}
+        uptime_s: {type: integer, minimum: 0}
+        series: {type: integer, minimum: 0}
+        samples: {type: integer, minimum: 0}
+        alarms_firing: {type: integer, minimum: 0}
+        learning: {$ref: "#/components/schemas/LearningStatus"}
+    StatusResponse:
+      type: object
+      required: [metrics, subscriptions, alarms, rules, anomalies, learning]
+      additionalProperties: false
+      properties:
+        metrics: {type: integer, minimum: 0}
+        subscriptions: {type: integer, minimum: 0, maximum: 64}
+        alarms: {type: integer, minimum: 0, maximum: 64}
+        rules: {type: integer, minimum: 0, maximum: 64}
+        anomalies: {type: integer, minimum: 0, maximum: 64}
+        learning: {$ref: "#/components/schemas/LearningStatus"}
+    MetricEntry:
+      type: object
+      required: [name, series, label_keys]
+      properties:
+        name: {$ref: "#/components/schemas/MetricName"}
+        namespace: {type: string, description: "Built-in prefix without trailing '_' or custom <namespace> (included by authed router)."}
+        source: {$ref: "#/components/schemas/MetricSource"}
+        series: {type: integer, minimum: 0}
+        label_keys: {type: array, items: {type: string, pattern: "^[a-zA-Z_][a-zA-Z0-9_]*$"}}
+    MetricsResponse: {type: object, required: [metrics], additionalProperties: false, properties: {metrics: {type: array, items: {$ref: "#/components/schemas/MetricEntry"}}}}
+    QueryResponse:
+      type: object
+      required: [name, namespace, source, labels, points]
+      additionalProperties: false
+      properties:
+        name: {$ref: "#/components/schemas/MetricName"}
+        namespace: {type: string}
+        source: {$ref: "#/components/schemas/MetricSource"}
+        labels: {$ref: "#/components/schemas/Labels"}
+        points:
+          type: array
+          maxItems: 3600
+          items:
+            type: array
+            prefixItems:
+              - {type: integer, minimum: 0}
+              - {type: number}
+            minItems: 2
+            maxItems: 2
+    IngestRequest:
+      type: object
+      required: [name, value]
+      properties:
+        name: {type: string, pattern: "^[a-z][a-z0-9]{1,23}_[a-zA-Z0-9_:]+$", maxLength: 128, description: "Must start with <namespace>_ and must not use a reserved built-in prefix."}
+        value: {type: number, description: "Finite floating-point number. Counters must be >= 0 and monotonic non-decreasing."}
+        type: {type: string, enum: [gauge, counter], default: gauge}
+        ts: {type: integer, minimum: 0, default: 0, description: Unix timestamp in nanoseconds; 0 or omitted defaults to daemon Clock.now().}
+        "l.*": {type: string, description: "Optional labels as l.<name>=<value> (max 16 labels, value <= 256 bytes)."}
+    IngestResult:
+      type: object
+      required: [accepted, name, namespace, source, type, value, ts, anomaly]
+      additionalProperties: false
+      properties:
+        accepted: {const: true}
+        name: {$ref: "#/components/schemas/MetricName"}
+        namespace: {type: string}
+        source: {const: custom}
+        type: {type: string, enum: [gauge, counter]}
+        value: {type: number}
+        ts: {type: integer, minimum: 0}
+        anomaly: {type: boolean}
+    Subscription: {type: object, required: [id, name, labels], properties: {id: {type: integer, minimum: 1}, name: {$ref: "#/components/schemas/MetricName"}, labels: {$ref: "#/components/schemas/Labels"}}}
+    SubscriptionCreateRequest: {type: object, required: [name], properties: {name: {$ref: "#/components/schemas/MetricName"}, "l.*": {type: string}}}
+    SubscriptionsResponse: {type: object, required: [subscriptions], additionalProperties: false, properties: {subscriptions: {type: array, maxItems: 64, items: {$ref: "#/components/schemas/Subscription"}}}}
+    Alarm:
+      type: object
+      required: [id, name, labels, op, threshold, firing]
+      properties: {id: {type: integer, minimum: 1}, name: {$ref: "#/components/schemas/MetricName"}, labels: {$ref: "#/components/schemas/Labels"}, op: {type: string, enum: [gt, lt]}, threshold: {type: number}, firing: {type: boolean}}
+    AlarmCreateRequest: {type: object, required: [name, op, threshold], properties: {name: {$ref: "#/components/schemas/MetricName"}, op: {type: string, enum: [gt, lt]}, threshold: {type: number}, "l.*": {type: string}}}
+    AlarmsResponse: {type: object, required: [alarms], additionalProperties: false, properties: {alarms: {type: array, maxItems: 64, items: {$ref: "#/components/schemas/Alarm"}}}}
+    RuleCondition:
+      type: object
+      required: [name, labels, op, threshold, horizon_s]
+      properties: {name: {$ref: "#/components/schemas/MetricName"}, labels: {$ref: "#/components/schemas/Labels"}, op: {type: string, enum: [gt, lt, runway, runway_lt]}, threshold: {type: number}, horizon_s: {type: integer, minimum: 0}}
+    Rule:
+      type: object
+      required: [id, name, combine, for_s, conditions, fingerprint, firing, snoozed]
+      properties:
+        id: {type: integer, minimum: 1}
+        name: {type: string}
+        combine: {type: string, enum: [and, or]}
+        for_s: {type: integer, minimum: 0, maximum: 2592000}
+        conditions: {type: array, minItems: 1, maxItems: 8, items: {$ref: "#/components/schemas/RuleCondition"}}
+        fingerprint: {type: string}
+        firing: {type: boolean}
+        snoozed: {type: boolean}
+    RuleCreateRequest:
+      type: object
+      required: [name, c0]
+      properties:
+        name: {type: string}
+        combine: {type: string, enum: [and, or], default: and}
+        for_s: {type: integer, minimum: 0, maximum: 2592000, default: 0}
+        c0: {type: string, description: "Condition formatted as metric,op,threshold[,horizon_s] (c1..c7 optional)."}
+        c1: {type: string}
+        c2: {type: string}
+        c3: {type: string}
+        c4: {type: string}
+        c5: {type: string}
+        c6: {type: string}
+        c7: {type: string}
+        "l.*": {type: string, description: Labels applied to every condition in the rule.}
+    RulesResponse: {type: object, required: [rules], additionalProperties: false, properties: {rules: {type: array, maxItems: 64, items: {$ref: "#/components/schemas/Rule"}}}}
+    Snooze: {type: object, required: [fingerprint, until], properties: {fingerprint: {type: string, minLength: 1, maxLength: 256}, until: {type: integer, minimum: 0, description: Mute-until timestamp in nanoseconds.}}}
+    SnoozeCreateRequest:
+      type: object
+      required: [ttl_s]
+      properties:
+        ttl_s: {type: integer, minimum: 1, maximum: 2592000}
+        fingerprint: {type: string, minLength: 1, maxLength: 256, description: Required unless id is supplied.}
+        id: {type: integer, minimum: 1, description: Rule id resolved to its fingerprint.}
+        "now": {type: integer, minimum: 0, maximum: 9223372036854775807, description: Optional reference timestamp override in ns.}
+    SnoozesResponse: {type: object, required: [snoozes], additionalProperties: false, properties: {snoozes: {type: array, maxItems: 256, items: {$ref: "#/components/schemas/Snooze"}}}}
+    LearningCreateRequest: {type: object, required: [secs], properties: {secs: {type: integer, minimum: 1, maximum: 2592000}}}
+    HostAnomalyEvent:
+      type: object
+      required: [event_type, ts_ns, metric, kind, severity, target, value, baseline, score, summary]
+      properties:
+        event_type: {type: string}
+        ts_ns: {type: integer, minimum: 0}
+        metric: {type: string, enum: [CpuLoadPerCore, CpuBusyPct, MemFreePct, SwapUsedPct, DiskFreePct, DirUsageMiB]}
+        kind: {type: string, enum: [StatisticalZScore, DriftSlope, EmergencyBackstop]}
+        severity: {type: string, enum: [Warning, Critical]}
+        target: {type: string}
+        value: {type: number}
+        baseline: {type: number}
+        score: {type: number}
+        summary: {type: string}
+    IngestAnomalyEvent:
+      type: object
+      description: "SSE payload emitted by IngestEngine (includes welford_z, ewma_mean, mad_z). The buffered GET /v1/anomalies copy currently carries labels instead of the three statistical fields."
+      required: [type, name, ts, value]
+      properties:
+        type: {const: ingest_anomaly}
+        name: {$ref: "#/components/schemas/MetricName"}
+        labels: {$ref: "#/components/schemas/Labels"}
+        ts: {type: integer, minimum: 0}
+        value: {type: number}
+        welford_z: {type: [number, "null"]}
+        ewma_mean: {type: number}
+        mad_z: {type: [number, "null"]}
+    AnomaliesResponse:
+      type: object
+      required: [anomalies]
+      additionalProperties: false
+      properties:
+        anomalies:
+          type: array
+          maxItems: 64
+          items:
+            "oneOf":
+              - {$ref: "#/components/schemas/HostAnomalyEvent"}
+              - {$ref: "#/components/schemas/IngestAnomalyEvent"}
+    SampleEvent:
+      type: object
+      required: [type, sub, name, ts, value]
+      properties: {type: {const: sample}, sub: {type: integer, minimum: 1}, name: {$ref: "#/components/schemas/MetricName"}, ts: {type: integer, minimum: 0}, value: {type: number}}
+    AlarmEvent:
+      type: object
+      required: [type, alarm, name, value, threshold]
+      properties: {type: {type: string, enum: [alarm_fired, alarm_cleared]}, alarm: {type: integer, minimum: 1}, name: {$ref: "#/components/schemas/MetricName"}, value: {type: number}, threshold: {type: number}}
+    RuleEvent:
+      type: object
+      required: [type, rule, name, fingerprint, ts]
+      properties: {type: {type: string, enum: [rule_fired, rule_cleared]}, rule: {type: integer, minimum: 1}, name: {type: string}, fingerprint: {type: string}, ts: {type: integer, minimum: 0}}
+    SseEvent:
+      "oneOf":
+        - {$ref: "#/components/schemas/SampleEvent"}
+        - {$ref: "#/components/schemas/AlarmEvent"}
+        - {$ref: "#/components/schemas/RuleEvent"}
+        - {$ref: "#/components/schemas/IngestAnomalyEvent"}
