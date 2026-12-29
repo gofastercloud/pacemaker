@@ -1,0 +1,435 @@
+/// Pure numeric agent FinOps behavioural vitals (zero raw logs or prompts).
+/// Provides `context_rebuild_ratio` thrash detection and a self-calibrating rolling-window
+/// Quota & Budget Envelope with a `cost_usd_micros/min` spend-velocity circuit breaker.
+namespace pacemaker
+
+const FINOPS_NS_PER_S: u64 = 1000000000u64
+const FINOPS_NS_PER_MIN: u64 = 60000000000u64
+const FINOPS_U64_MAX: u64 = 18446744073709551615u64
+const FINOPS_MAX_WINDOW_EVENTS: u64 = 1024u64
+const FINOPS_MAX_BASELINE_CAP: u64 = 256u64
+const FINOPS_MAD_SCALE: f64 = 1.4826
+
+fn finops_sat_add(a: u64, b: u64) -> u64 {
+    if a > FINOPS_U64_MAX - b { FINOPS_U64_MAX } else { a + b }
+}
+
+fn finops_sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+fn finops_max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+fn finops_clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo { lo } else if val > hi { hi } else { val }
+}
+
+/// Computes `rebuilt_tokens / total_input_tokens`; returns `.None` when denominator is zero or non-finite.
+/// Values above `1.0` are preserved because repeated full rebuilds within a turn signal severe thrash.
+pub fn context_rebuild_ratio(rebuilt_tokens: u64, total_input_tokens: u64) -> Option<f64> {
+    if total_input_tokens == 0u64 {
+        return .None
+    }
+    let r = rebuilt_tokens.to_f64() / total_input_tokens.to_f64()
+    if !is_finite_f64(r) || r < 0.0 {
+        return .None
+    }
+    .Some(r)
+}
+
+/// Configuration for the `context_rebuild_ratio` thrash alarm.
+@derive(Eq, Show)
+pub struct ContextThrashConfig {
+    pub fire_ratio: f64,
+    pub clear_ratio: f64,
+    pub sustained_breaches: u64,
+    pub min_input_tokens: u64,
+    pub ewma_alpha: f64,
+}
+
+/// Default context rebuild thrash thresholds with hysteresis and 3-sample confirmation.
+pub fn ContextThrashConfig.defaults() -> ContextThrashConfig {
+    ContextThrashConfig {
+        fire_ratio: 0.65, clear_ratio: 0.40, sustained_breaches: 3u64,
+        min_input_tokens: 0u64, ewma_alpha: 0.25,
+    }
+}
+
+/// Validates thrash alarm thresholds and hysteresis ordering.
+pub fn ContextThrashConfig.is_valid(c: ContextThrashConfig) -> bool {
+    is_finite_f64(c.fire_ratio) && is_finite_f64(c.clear_ratio) && is_finite_f64(c.ewma_alpha)
+        && c.fire_ratio > 0.0 && c.clear_ratio >= 0.0 && c.clear_ratio <= c.fire_ratio
+        && c.sustained_breaches > 0u64 && c.ewma_alpha > 0.0 && c.ewma_alpha <= 1.0
+}
+
+/// Result of feeding one token-count pair into `ContextThrashState`.
+@derive(Eq, Show)
+pub struct ThrashVerdict {
+    pub valid: bool,
+    pub ratio: f64,
+    pub ewma_ratio: f64,
+    pub firing: bool,
+    pub newly_fired: bool,
+    pub consecutive_high: u64,
+    pub reason_code: str,
+}
+
+/// Hysteresis-backed tracker detecting sustained context-rebuild thrash.
+pub struct ContextThrashState {
+    pub cfg: ContextThrashConfig,
+    pub gate: Hysteresis,
+    pub ewma: Ewma,
+    pub last_ratio: f64,
+    pub consecutive_high: u64,
+    pub total_rebuilt: u64,
+    pub total_input: u64,
+    pub samples: u64,
+    pub invalid_samples: u64,
+    pub alarms_fired: u64,
+    pub config_ok: bool,
+}
+
+/// Creates a `ContextThrashState`; invalid config fails closed with `config_ok = false`.
+pub fn ContextThrashState.new(cfg: ContextThrashConfig) -> ContextThrashState {
+    let ok = cfg.is_valid()
+    let eff = if ok { cfg.clone() } else { ContextThrashConfig.defaults() }
+    ContextThrashState {
+        cfg: eff.clone(), gate: Hysteresis.new(eff.fire_ratio, eff.clear_ratio),
+        ewma: Ewma.new(eff.ewma_alpha), last_ratio: 0.0, consecutive_high: 0u64,
+        total_rebuilt: 0u64, total_input: 0u64, samples: 0u64, invalid_samples: 0u64,
+        alarms_fired: 0u64, config_ok: ok,
+    }
+}
+
+/// Observes `(rebuilt_tokens, total_input_tokens)` without storing any raw prompt text.
+pub fn ContextThrashState.observe(
+    mut st: ContextThrashState,
+    rebuilt_tokens: u64,
+    total_input_tokens: u64,
+) -> ThrashVerdict {
+    if !st.config_ok {
+        return ThrashVerdict {
+            valid: false, ratio: 0.0, ewma_ratio: st.ewma.mean, firing: true,
+            newly_fired: false, consecutive_high: st.consecutive_high, reason_code: "invalid_config",
+        }
+    }
+    let ratio = match context_rebuild_ratio(rebuilt_tokens, total_input_tokens) {
+        .Some(r) => r,
+        .None => {
+            st.invalid_samples += 1u64
+            return ThrashVerdict {
+                valid: false, ratio: st.last_ratio, ewma_ratio: st.ewma.mean, firing: st.gate.active,
+                newly_fired: false, consecutive_high: st.consecutive_high, reason_code: "invalid_sample",
+            }
+        }
+    }
+    if total_input_tokens < st.cfg.min_input_tokens {
+        return ThrashVerdict {
+            valid: true, ratio: ratio, ewma_ratio: st.ewma.mean, firing: st.gate.active,
+            newly_fired: false, consecutive_high: st.consecutive_high, reason_code: "below_min_tokens",
+        }
+    }
+    st.last_ratio = ratio
+    st.ewma.update(ratio)
+    st.total_rebuilt = finops_sat_add(st.total_rebuilt, rebuilt_tokens)
+    st.total_input = finops_sat_add(st.total_input, total_input_tokens)
+    st.samples += 1u64
+    let newly_fired = false
+    if ratio >= st.cfg.fire_ratio {
+        st.consecutive_high = finops_sat_add(st.consecutive_high, 1u64)
+        if st.consecutive_high >= st.cfg.sustained_breaches {
+            newly_fired = st.gate.update(ratio)
+            if newly_fired { st.alarms_fired += 1u64 }
+        }
+    } else {
+        st.consecutive_high = 0u64
+        if ratio <= st.cfg.clear_ratio { let _ = st.gate.update(ratio) }
+    }
+    let rc = if st.gate.active { "context_thrash" } else { "ok" }
+    ThrashVerdict {
+        valid: true, ratio: ratio, ewma_ratio: st.ewma.mean, firing: st.gate.active,
+        newly_fired: newly_fired, consecutive_high: st.consecutive_high, reason_code: rc,
+    }
+}
+
+/// Cumulative rebuild ratio across all accepted samples.
+pub fn ContextThrashState.cumulative_ratio(st: ContextThrashState) -> Option<f64> {
+    context_rebuild_ratio(st.total_rebuilt, st.total_input)
+}
+
+/// Operational state of the rolling-window Quota & Budget Envelope.
+@derive(Eq, Show)
+pub enum EnvelopeState {
+    Nominal,
+    Warning,
+    VelocityTripped,
+    QuotaExhausted,
+    BudgetExhausted,
+    ClockRegression,
+    InvalidConfig,
+}
+
+/// Wire name for an `EnvelopeState`.
+pub fn EnvelopeState.as_str(s: EnvelopeState) -> str {
+    match s {
+        .Nominal => "NOMINAL",
+        .Warning => "WARNING",
+        .VelocityTripped => "VELOCITY_TRIPPED",
+        .QuotaExhausted => "QUOTA_EXHAUSTED",
+        .BudgetExhausted => "BUDGET_EXHAUSTED",
+        .ClockRegression => "CLOCK_REGRESSION",
+        .InvalidConfig => "INVALID_CONFIG",
+    }
+}
+
+/// Configuration for the self-calibrating rolling-window Quota & Budget Envelope.
+@derive(Eq, Show)
+pub struct EnvelopeConfig {
+    pub window_ns: u64,
+    pub max_events: u64,
+    pub baseline_cap: u64,
+    pub warmup_samples: u64,
+    pub z_threshold: f64,
+    pub mad_multiplier: f64,
+    pub hard_max_micros_per_min: u64,
+    pub budget_limit_micros: u64,
+    pub quota_limit_tokens: u64,
+    pub elevated_pct: f64,
+    pub hard_stop_pct: f64,
+}
+
+/// Sensible defaults: 60s velocity window, 8-sample warmup, $5/min hard cap, $50 budget.
+pub fn EnvelopeConfig.defaults() -> EnvelopeConfig {
+    EnvelopeConfig {
+        window_ns: FINOPS_NS_PER_MIN, max_events: 256u64, baseline_cap: 64u64,
+        warmup_samples: 8u64, z_threshold: 3.0, mad_multiplier: 3.5,
+        hard_max_micros_per_min: 5000000u64, budget_limit_micros: 50000000u64,
+        quota_limit_tokens: 0u64, elevated_pct: 75.0, hard_stop_pct: 100.0,
+    }
+}
+
+/// Validates envelope thresholds so invalid configs fail closed immediately.
+pub fn EnvelopeConfig.is_valid(c: EnvelopeConfig) -> bool {
+    c.window_ns >= FINOPS_NS_PER_S && c.max_events > 0u64 && c.baseline_cap >= 4u64
+        && is_finite_f64(c.z_threshold) && is_finite_f64(c.mad_multiplier)
+        && is_finite_f64(c.elevated_pct) && is_finite_f64(c.hard_stop_pct)
+        && c.z_threshold > 0.0 && c.mad_multiplier > 0.0
+        && c.elevated_pct > 0.0 && c.hard_stop_pct >= c.elevated_pct && c.hard_stop_pct <= 100.0
+}
+
+/// Single numeric spend observation retained inside the rolling velocity window.
+@derive(Eq, Show)
+pub struct SpendEvent {
+    pub ts_ns: u64,
+    pub cost_usd_micros: u64,
+}
+
+/// Decision emitted by `BudgetEnvelope.record_spend` and `BudgetEnvelope.advance_to`.
+@derive(Eq, Show)
+pub struct EnvelopeVerdict {
+    pub state: EnvelopeState,
+    pub velocity_micros_per_min: f64,
+    pub calibrated_limit_micros_per_min: f64,
+    pub budget_remaining_micros: Option<u64>,
+    pub quota_remaining_tokens: Option<u64>,
+    pub budget_used_pct: f64,
+    pub quota_used_pct: f64,
+    pub tripped: bool,
+    pub baseline_ready: bool,
+    pub reason_code: str,
+}
+
+/// Self-calibrating rolling-window Quota & Budget Envelope + spend-velocity breaker.
+pub struct BudgetEnvelope {
+    pub cfg: EnvelopeConfig,
+    pub events: Vec<SpendEvent>,
+    pub baseline_welford: OnlineSeries,
+    pub baseline_window: Vec<f64>,
+    pub baseline_write_idx: u64,
+    pub total_cost_micros: u64,
+    pub total_tokens: u64,
+    pub last_ts_ns: u64,
+    pub has_ts: bool,
+    pub last_velocity: f64,
+    pub dropped_window_events: u64,
+    pub velocity_trips: u64,
+    pub clock_regressions: u64,
+    pub state: EnvelopeState,
+    pub config_ok: bool,
+}
+
+/// Creates a `BudgetEnvelope`; invalid configs latch immediately in `.InvalidConfig`.
+pub fn BudgetEnvelope.new(cfg: EnvelopeConfig) -> BudgetEnvelope {
+    let ok = cfg.is_valid()
+    let eff = if ok { cfg.clone() } else { EnvelopeConfig.defaults() }
+    eff.max_events = finops_clamp_u64(eff.max_events, 1u64, FINOPS_MAX_WINDOW_EVENTS)
+    eff.baseline_cap = finops_clamp_u64(eff.baseline_cap, 4u64, FINOPS_MAX_BASELINE_CAP)
+    BudgetEnvelope {
+        cfg: eff.clone(), events: [], baseline_welford: OnlineSeries.new(),
+        baseline_window: Vec.with_capacity<f64>(eff.baseline_cap), baseline_write_idx: 0u64,
+        total_cost_micros: 0u64, total_tokens: 0u64, last_ts_ns: 0u64, has_ts: false,
+        last_velocity: 0.0, dropped_window_events: 0u64, velocity_trips: 0u64,
+        clock_regressions: 0u64, state: if ok { .Nominal } else { .InvalidConfig }, config_ok: ok,
+    }
+}
+
+fn evict_expired_spend(mut env: BudgetEnvelope, now_ns: u64) {
+    let kept: Vec<SpendEvent> = []
+    for i in 0..env.events.len() {
+        let ev = env.events[i].clone()
+        if now_ns >= ev.ts_ns && now_ns - ev.ts_ns < env.cfg.window_ns { kept.push(ev) }
+    }
+    env.events = kept
+}
+
+fn window_velocity_micros_per_min(events: Vec<SpendEvent>, window_ns: u64) -> f64 {
+    let sum = 0u64
+    for i in 0..events.len() { sum = finops_sat_add(sum, events[i].cost_usd_micros) }
+    if window_ns == 0u64 { return 0.0 }
+    sum.to_f64() * FINOPS_NS_PER_MIN.to_f64() / window_ns.to_f64()
+}
+
+fn push_baseline_sample(mut env: BudgetEnvelope, vel: f64) {
+    env.baseline_welford.update(vel)
+    if env.baseline_window.len() < env.cfg.baseline_cap {
+        env.baseline_window.push(vel)
+        env.baseline_write_idx = env.baseline_window.len() % env.cfg.baseline_cap
+    } else {
+        env.baseline_window[env.baseline_write_idx] = vel
+        env.baseline_write_idx = (env.baseline_write_idx + 1u64) % env.cfg.baseline_cap
+    }
+}
+
+/// Computes the effective velocity ceiling (`cost_usd_micros/min`), combining self-calibrated
+/// Welford/MAD envelopes with the hard cap when configured.
+pub fn BudgetEnvelope.calibrated_limit(env: BudgetEnvelope) -> f64 {
+    let hard = env.cfg.hard_max_micros_per_min.to_f64()
+    if env.baseline_welford.count < env.cfg.warmup_samples { return hard }
+    let mu = env.baseline_welford.mean
+    let sd = finops_max_f64(env.baseline_welford.stddev(), finops_max_f64(mu * 0.15, 1.0))
+    let sigma_cap = mu + env.cfg.z_threshold * sd
+    let view = env.baseline_window.view_of()
+    let med = median(view) ?? mu
+    let raw_mad = mad(view) ?? 0.0
+    let mad_cap = med + env.cfg.mad_multiplier * finops_max_f64(FINOPS_MAD_SCALE * raw_mad, finops_max_f64(med * 0.15, 1.0))
+    let dyn_cap = finops_max_f64(sigma_cap, mad_cap)
+    if hard > 0.0 && hard < dyn_cap { hard } else { dyn_cap }
+}
+
+fn used_pct(used: u64, limit: u64) -> f64 {
+    if limit == 0u64 { return 0.0 }
+    let pct = used.to_f64() * 100.0 / limit.to_f64()
+    if pct > 100.0 { 100.0 } else { pct }
+}
+
+fn build_envelope_verdict(env: BudgetEnvelope, state: EnvelopeState, vel: f64, limit: f64, rc: str) -> EnvelopeVerdict {
+    let tripped = match state { .Nominal => false, .Warning => false, _ => true }
+    EnvelopeVerdict {
+        state: state.clone(), velocity_micros_per_min: vel, calibrated_limit_micros_per_min: limit,
+        budget_remaining_micros:
+            if env.cfg.budget_limit_micros > 0u64 {
+                .Some(finops_sat_sub(env.cfg.budget_limit_micros, env.total_cost_micros))
+            } else { .None },
+        quota_remaining_tokens:
+            if env.cfg.quota_limit_tokens > 0u64 {
+                .Some(finops_sat_sub(env.cfg.quota_limit_tokens, env.total_tokens))
+            } else { .None },
+        budget_used_pct: used_pct(env.total_cost_micros, env.cfg.budget_limit_micros),
+        quota_used_pct: used_pct(env.total_tokens, env.cfg.quota_limit_tokens),
+        tripped: tripped, baseline_ready: env.baseline_welford.count >= env.cfg.warmup_samples,
+        reason_code: rc.clone(),
+    }
+}
+
+fn classify_envelope(env: BudgetEnvelope, vel: f64, limit: f64) -> (EnvelopeState, str) {
+    let b_pct = used_pct(env.total_cost_micros, env.cfg.budget_limit_micros)
+    let q_pct = used_pct(env.total_tokens, env.cfg.quota_limit_tokens)
+    if env.cfg.budget_limit_micros > 0u64 && b_pct >= env.cfg.hard_stop_pct {
+        return (.BudgetExhausted, "budget_exhausted")
+    }
+    if env.cfg.quota_limit_tokens > 0u64 && q_pct >= env.cfg.hard_stop_pct {
+        return (.QuotaExhausted, "quota_exhausted")
+    }
+    if limit > 0.0 && vel > limit {
+        let rc = if env.cfg.hard_max_micros_per_min > 0u64 && vel > env.cfg.hard_max_micros_per_min.to_f64() {
+            "velocity_hard_cap"
+        } else { "velocity_anomaly" }
+        return (.VelocityTripped, rc)
+    }
+    if (env.cfg.budget_limit_micros > 0u64 && b_pct >= env.cfg.elevated_pct)
+        || (env.cfg.quota_limit_tokens > 0u64 && q_pct >= env.cfg.elevated_pct) {
+        return (.Warning, "envelope_warning")
+    }
+    (.Nominal, "ok")
+}
+
+fn begin_envelope_step(mut env: BudgetEnvelope, ts_ns: u64) -> Option<EnvelopeVerdict> {
+    if !env.config_ok {
+        return .Some(build_envelope_verdict(env, .InvalidConfig, 0.0, 0.0, "invalid_config"))
+    }
+    if env.has_ts && ts_ns < env.last_ts_ns {
+        env.clock_regressions = finops_sat_add(env.clock_regressions, 1u64)
+        env.state = .ClockRegression
+        return .Some(build_envelope_verdict(env, .ClockRegression, env.last_velocity, env.calibrated_limit(), "clock_regression"))
+    }
+    env.last_ts_ns = ts_ns
+    env.has_ts = true
+    evict_expired_spend(mut env, ts_ns)
+    .None
+}
+
+fn finish_envelope_step(mut env: BudgetEnvelope, record_baseline: bool) -> EnvelopeVerdict {
+    let vel = window_velocity_micros_per_min(env.events, env.cfg.window_ns)
+    env.last_velocity = vel
+    let limit = env.calibrated_limit()
+    let (st, rc) = classify_envelope(env, vel, limit)
+    env.state = st.clone()
+    if record_baseline {
+        if st == .VelocityTripped {
+            env.velocity_trips = finops_sat_add(env.velocity_trips, 1u64)
+        } else if st == .Nominal || st == .Warning {
+            push_baseline_sample(mut env, vel)
+        }
+    }
+    build_envelope_verdict(env, st, vel, limit, rc)
+}
+
+/// Records one numeric spend/token event at injected `ts_ns` and evaluates velocity/budget/quota breakers.
+/// Breaching samples are excluded from the self-calibrating baseline to prevent baseline poisoning.
+pub fn BudgetEnvelope.record_spend(
+    mut env: BudgetEnvelope,
+    ts_ns: u64,
+    cost_usd_micros: u64,
+    tokens: u64,
+) -> EnvelopeVerdict {
+    if begin_envelope_step(mut env, ts_ns) is .Some(v) { return v }
+    if env.events.len() >= env.cfg.max_events {
+        let trimmed: Vec<SpendEvent> = []
+        for i in 1u64..env.events.len() { trimmed.push(env.events[i].clone()) }
+        env.events = trimmed
+        env.dropped_window_events = finops_sat_add(env.dropped_window_events, 1u64)
+    }
+    env.events.push(SpendEvent { ts_ns: ts_ns, cost_usd_micros: cost_usd_micros })
+    env.total_cost_micros = finops_sat_add(env.total_cost_micros, cost_usd_micros)
+    env.total_tokens = finops_sat_add(env.total_tokens, tokens)
+    finish_envelope_step(mut env, true)
+}
+
+/// Advances the rolling window to `now_ns` with zero spend so idle periods decay velocity naturally.
+pub fn BudgetEnvelope.advance_to(mut env: BudgetEnvelope, now_ns: u64) -> EnvelopeVerdict {
+    if begin_envelope_step(mut env, now_ns) is .Some(v) { return v }
+    finish_envelope_step(mut env, false)
+}
+
+/// Serialises pure numeric/hash FinOps vitals to compact JSON (zero raw logs or prompts).
+pub fn format_finops_vitals_json(
+    thrash: ContextThrashState,
+    env: BudgetEnvelope,
+    retry: RetryLoopDetector,
+) -> str {
+    let lim = env.calibrated_limit()
+    let cum = thrash.cumulative_ratio() ?? 0.0
+    "{\"context_rebuild_ratio\":${thrash.last_ratio},\"context_rebuild_cum\":${cum},\"thrash_firing\":${thrash.gate.active},\"envelope_state\":\"${env.state.as_str()}\",\"cost_usd_micros_per_min\":${env.last_velocity},\"calibrated_limit_micros_per_min\":${lim},\"total_cost_usd_micros\":${env.total_cost_micros},\"total_tokens\":${env.total_tokens},\"retry_consecutive\":${retry.consecutive_repeats},\"retry_loops_detected\":${retry.loops_detected}}"
+}

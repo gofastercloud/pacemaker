@@ -1,0 +1,400 @@
+/// Agent safety tripwires (zero raw logs or prompts):
+/// - Hash-only `RetryLoopDetector` over validated 64-hex `output_sha256` digests.
+/// - Fail-closed latched liveness `DeadmanTripwire` with caller-injected timestamps.
+namespace pacemaker
+
+const DEADMAN_NS_PER_S: u64 = 1000000000u64
+const DEADMAN_MAX_REASON_LEN: u64 = 48u64
+const RETRY_SHA256_HEX_LEN: u64 = 64u64
+const RETRY_MAX_WINDOW: u64 = 128u64
+
+/// Validates an ASCII 64-character SHA-256 hex digest and normalises it to lowercase.
+/// Returns `.None` for empty, wrong-length, or non-hex input so raw logs cannot be smuggled in.
+pub fn normalise_sha256_hex(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    if bytes.len() != RETRY_SHA256_HEX_LEN {
+        return .None
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..RETRY_SHA256_HEX_LEN {
+        let b = bytes[i].to_u64()
+        let nib = if b >= 48u64 && b <= 57u64 {
+            b - 48u64
+        } else if b >= 65u64 && b <= 70u64 {
+            b - 55u64
+        } else if b >= 97u64 && b <= 102u64 {
+            b - 87u64
+        } else {
+            return .None
+        }
+        out.push(digits[nib..nib + 1u64])
+    }
+    .Some(out)
+}
+
+/// Configuration for the hash-only repeated `output_sha256` retry-loop detector.
+@derive(Eq, Show)
+pub struct RetryLoopConfig {
+    pub consecutive_threshold: u64,
+    pub window_threshold: u64,
+    pub window_cap: u64,
+}
+
+/// Default retry-loop settings: trip on 3 consecutive repeats or 3 hits in last 16 outputs.
+pub fn RetryLoopConfig.defaults() -> RetryLoopConfig {
+    RetryLoopConfig { consecutive_threshold: 3u64, window_threshold: 3u64, window_cap: 16u64 }
+}
+
+/// Verdict emitted for one `output_sha256` observation.
+@derive(Eq, Show)
+pub struct RetryLoopVerdict {
+    pub valid: bool,
+    pub loop_detected: bool,
+    pub consecutive_repeats: u64,
+    pub window_repeats: u64,
+    pub unique_in_window: u64,
+    pub reason_code: str,
+}
+
+/// Bounded hash-only retry-loop detector (stores only validated 64-hex SHA-256 digests).
+pub struct RetryLoopDetector {
+    pub cfg: RetryLoopConfig,
+    pub window: Vec<str>,
+    pub write_idx: u64,
+    pub last_hash: str,
+    pub consecutive_repeats: u64,
+    pub loops_detected: u64,
+    pub invalid_hashes: u64,
+    pub total_observations: u64,
+}
+
+/// Creates a bounded `RetryLoopDetector`.
+pub fn RetryLoopDetector.new(cfg: RetryLoopConfig) -> RetryLoopDetector {
+    let cap = finops_clamp_u64(cfg.window_cap, 2u64, RETRY_MAX_WINDOW)
+    let eff = RetryLoopConfig {
+        consecutive_threshold: finops_clamp_u64(cfg.consecutive_threshold, 2u64, cap),
+        window_threshold: finops_clamp_u64(cfg.window_threshold, 2u64, cap),
+        window_cap: cap,
+    }
+    RetryLoopDetector {
+        cfg: eff, window: Vec.with_capacity<str>(cap), write_idx: 0u64, last_hash: "",
+        consecutive_repeats: 0u64, loops_detected: 0u64, invalid_hashes: 0u64, total_observations: 0u64,
+    }
+}
+
+fn count_hash_hits_and_unique(window: Vec<str>, target: str) -> (u64, u64) {
+    let hits = 0u64
+    let unique = 0u64
+    for i in 0..window.len() {
+        if window[i] == target { hits += 1u64 }
+        let dup = false
+        for j in 0..i {
+            if window[j] == window[i] { dup = true }
+        }
+        if !dup { unique += 1u64 }
+    }
+    (hits, unique)
+}
+
+/// Records one validated `output_sha256` digest; rejects malformed or raw input fail-closed.
+pub fn RetryLoopDetector.observe(mut det: RetryLoopDetector, output_sha256: str) -> RetryLoopVerdict {
+    let digest = match normalise_sha256_hex(output_sha256) {
+        .Some(d) => d,
+        .None => {
+            det.invalid_hashes = finops_sat_add(det.invalid_hashes, 1u64)
+            return RetryLoopVerdict {
+                valid: false, loop_detected: false, consecutive_repeats: det.consecutive_repeats,
+                window_repeats: 0u64, unique_in_window: 0u64, reason_code: "invalid_hash",
+            }
+        }
+    }
+    det.total_observations = finops_sat_add(det.total_observations, 1u64)
+    if !det.last_hash.is_empty() && det.last_hash == digest {
+        det.consecutive_repeats = finops_sat_add(det.consecutive_repeats, 1u64)
+    } else {
+        det.last_hash = digest.clone()
+        det.consecutive_repeats = 1u64
+    }
+    if det.window.len() < det.cfg.window_cap {
+        det.window.push(digest.clone())
+        det.write_idx = det.window.len() % det.cfg.window_cap
+    } else {
+        det.window[det.write_idx] = digest.clone()
+        det.write_idx = (det.write_idx + 1u64) % det.cfg.window_cap
+    }
+    let (hits, uniq) = count_hash_hits_and_unique(det.window, digest)
+    let (looping, rc) = if det.consecutive_repeats >= det.cfg.consecutive_threshold {
+        (true, "consecutive_repeat")
+    } else if hits >= det.cfg.window_threshold {
+        (true, "window_repeat")
+    } else {
+        (false, "ok")
+    }
+    if looping { det.loops_detected = finops_sat_add(det.loops_detected, 1u64) }
+    RetryLoopVerdict {
+        valid: true, loop_detected: looping, consecutive_repeats: det.consecutive_repeats,
+        window_repeats: hits, unique_in_window: uniq, reason_code: rc,
+    }
+}
+
+/// Clears rolling retry-loop state when starting an unrelated task.
+pub fn RetryLoopDetector.reset(mut det: RetryLoopDetector) {
+    det.window = Vec.with_capacity<str>(det.cfg.window_cap)
+    det.write_idx = 0u64
+    det.last_hash = ""
+    det.consecutive_repeats = 0u64
+}
+
+/// Operational state of a `DeadmanTripwire`.
+@derive(Eq, Show)
+pub enum DeadmanState {
+    Armed,
+    Healthy,
+    Warning,
+    Tripped,
+}
+
+/// Wire name for a `DeadmanState`.
+pub fn DeadmanState.as_str(s: DeadmanState) -> str {
+    match s {
+        .Armed => "ARMED",
+        .Healthy => "HEALTHY",
+        .Warning => "WARNING",
+        .Tripped => "TRIPPED",
+    }
+}
+
+/// Maps `DeadmanState` onto Pacemaker's domain-neutral `PressureState`.
+pub fn DeadmanState.to_pressure_state(s: DeadmanState) -> PressureState {
+    match s {
+        .Armed => .Nominal,
+        .Healthy => .Nominal,
+        .Warning => .Elevated,
+        .Tripped => .HaltDeadman,
+    }
+}
+
+/// Configuration for the fail-closed liveness deadman tripwire.
+@derive(Eq, Show)
+pub struct DeadmanConfig {
+    pub timeout_ns: u64,
+    pub warn_ns: u64,
+    pub startup_grace_ns: u64,
+    pub max_future_skew_ns: u64,
+    pub require_monotonic_seq: bool,
+}
+
+/// Default deadman thresholds: 30s startup grace, 40s warning, 60s hard trip, 5s skew limit.
+pub fn DeadmanConfig.defaults() -> DeadmanConfig {
+    DeadmanConfig {
+        timeout_ns: 60u64 * DEADMAN_NS_PER_S, warn_ns: 40u64 * DEADMAN_NS_PER_S,
+        startup_grace_ns: 30u64 * DEADMAN_NS_PER_S, max_future_skew_ns: 5u64 * DEADMAN_NS_PER_S,
+        require_monotonic_seq: true,
+    }
+}
+
+/// Validates deadman timing bounds; invalid configs fail closed immediately in `.Tripped`.
+pub fn DeadmanConfig.is_valid(c: DeadmanConfig) -> bool {
+    c.timeout_ns > 0u64 && c.startup_grace_ns > 0u64 && c.warn_ns > 0u64 && c.warn_ns < c.timeout_ns
+}
+
+/// Verdict returned by every deadman transition or inspection call.
+@derive(Eq, Show)
+pub struct DeadmanVerdict {
+    pub state: DeadmanState,
+    pub tripped: bool,
+    pub accepted: bool,
+    pub reason_code: str,
+    pub elapsed_ns: u64,
+    pub remaining_ns: u64,
+    pub last_seq: u64,
+    pub total_heartbeats: u64,
+    pub replayed_seqs: u64,
+    pub trip_count: u64,
+}
+
+/// Latched fail-closed liveness deadman tripwire.
+pub struct DeadmanTripwire {
+    pub cfg: DeadmanConfig,
+    pub state: DeadmanState,
+    pub reason_code: str,
+    pub armed_at_ns: u64,
+    pub last_heartbeat_ns: u64,
+    pub last_ts_ns: u64,
+    pub has_heartbeat: bool,
+    pub last_seq: u64,
+    pub total_heartbeats: u64,
+    pub replayed_seqs: u64,
+    pub trip_count: u64,
+    pub reset_count: u64,
+    pub config_ok: bool,
+}
+
+/// Sanitises an external trip reason code to lowercase ASCII `[a-z0-9_]` (max 48 bytes).
+pub fn sanitize_reason_code(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    if bytes.len() == 0u64 || bytes.len() > DEADMAN_MAX_REASON_LEN { return "external_trip" }
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        let ok = (b >= 48u64 && b <= 57u64) || (b >= 97u64 && b <= 122u64) || b == 95u64
+        if !ok { return "external_trip" }
+    }
+    raw.clone()
+}
+
+/// Creates a `DeadmanTripwire` armed at `armed_at_ns`. Invalid config starts latched in `.Tripped`.
+pub fn DeadmanTripwire.new(cfg: DeadmanConfig, armed_at_ns: u64) -> DeadmanTripwire {
+    let ok = cfg.is_valid()
+    DeadmanTripwire {
+        cfg: cfg.clone(), state: if ok { .Armed } else { .Tripped },
+        reason_code: if ok { "awaiting_heartbeat" } else { "invalid_config" },
+        armed_at_ns: armed_at_ns, last_heartbeat_ns: 0u64, last_ts_ns: armed_at_ns,
+        has_heartbeat: false, last_seq: 0u64, total_heartbeats: 0u64, replayed_seqs: 0u64,
+        trip_count: if ok { 0u64 } else { 1u64 }, reset_count: 0u64, config_ok: ok,
+    }
+}
+
+/// Creates a `DeadmanTripwire` using `DeadmanConfig.defaults()`.
+pub fn DeadmanTripwire.with_defaults(armed_at_ns: u64) -> DeadmanTripwire {
+    DeadmanTripwire.new(DeadmanConfig.defaults(), armed_at_ns)
+}
+
+fn deadman_elapsed_and_remaining(d: DeadmanTripwire, now_ns: u64) -> (u64, u64) {
+    let base = if d.has_heartbeat { d.last_heartbeat_ns } else { d.armed_at_ns }
+    let limit = if d.has_heartbeat { d.cfg.timeout_ns } else { d.cfg.startup_grace_ns }
+    let elapsed = if now_ns > base { now_ns - base } else { 0u64 }
+    let remaining = if elapsed >= limit { 0u64 } else { limit - elapsed }
+    (elapsed, remaining)
+}
+
+fn build_deadman_verdict(d: DeadmanTripwire, now_ns: u64, accepted: bool) -> DeadmanVerdict {
+    let (elapsed, remaining) = deadman_elapsed_and_remaining(d, now_ns)
+    DeadmanVerdict {
+        state: d.state.clone(), tripped: d.state == .Tripped, accepted: accepted,
+        reason_code: d.reason_code.clone(), elapsed_ns: elapsed, remaining_ns: remaining,
+        last_seq: d.last_seq, total_heartbeats: d.total_heartbeats,
+        replayed_seqs: d.replayed_seqs, trip_count: d.trip_count,
+    }
+}
+
+fn latch_trip(mut d: DeadmanTripwire, reason: str) {
+    if d.state != .Tripped {
+        d.state = .Tripped
+        d.reason_code = reason.clone()
+        d.trip_count += 1u64
+    }
+}
+
+/// Evaluates liveness at `now_ns`. Never clears a latched trip; trips on startup timeout,
+/// heartbeat timeout, or clock regression.
+pub fn DeadmanTripwire.tick(mut d: DeadmanTripwire, now_ns: u64) -> DeadmanVerdict {
+    if d.state == .Tripped { return build_deadman_verdict(d, now_ns, false) }
+    if now_ns < d.last_ts_ns {
+        latch_trip(mut d, "clock_regression")
+        return build_deadman_verdict(d, d.last_ts_ns, false)
+    }
+    d.last_ts_ns = now_ns
+    if !d.has_heartbeat {
+        if now_ns - d.armed_at_ns >= d.cfg.startup_grace_ns { latch_trip(mut d, "startup_timeout") }
+        return build_deadman_verdict(d, now_ns, false)
+    }
+    let gap = now_ns - d.last_heartbeat_ns
+    if gap >= d.cfg.timeout_ns {
+        latch_trip(mut d, "heartbeat_timeout")
+    } else if gap >= d.cfg.warn_ns {
+        d.state = .Warning
+        d.reason_code = "heartbeat_late"
+    } else {
+        d.state = .Healthy
+        d.reason_code = "ok"
+    }
+    build_deadman_verdict(d, now_ns, false)
+}
+
+/// Records a liveness heartbeat with caller timestamp `ts_ns` and sequence counter `seq`.
+/// Replayed sequence numbers do not refresh the timer; regressions and late arrivals trip fail-closed.
+pub fn DeadmanTripwire.heartbeat(mut d: DeadmanTripwire, ts_ns: u64, seq: u64) -> DeadmanVerdict {
+    if d.state == .Tripped { return build_deadman_verdict(d, ts_ns, false) }
+    if ts_ns < d.last_ts_ns {
+        latch_trip(mut d, "clock_regression")
+        return build_deadman_verdict(d, d.last_ts_ns, false)
+    }
+    if !d.has_heartbeat && ts_ns - d.armed_at_ns >= d.cfg.startup_grace_ns {
+        d.last_ts_ns = ts_ns
+        latch_trip(mut d, "startup_timeout")
+        return build_deadman_verdict(d, ts_ns, false)
+    }
+    if d.has_heartbeat && ts_ns - d.last_heartbeat_ns >= d.cfg.timeout_ns {
+        d.last_ts_ns = ts_ns
+        latch_trip(mut d, "heartbeat_timeout")
+        return build_deadman_verdict(d, ts_ns, false)
+    }
+    if d.has_heartbeat && d.cfg.require_monotonic_seq {
+        if seq < d.last_seq {
+            d.last_ts_ns = ts_ns
+            latch_trip(mut d, "seq_regression")
+            return build_deadman_verdict(d, ts_ns, false)
+        }
+        if seq == d.last_seq {
+            d.replayed_seqs += 1u64
+            let _ = d.tick(ts_ns)
+            return build_deadman_verdict(d, ts_ns, false)
+        }
+    }
+    d.has_heartbeat = true
+    d.last_heartbeat_ns = ts_ns
+    d.last_ts_ns = ts_ns
+    d.last_seq = seq
+    d.total_heartbeats += 1u64
+    d.state = .Healthy
+    d.reason_code = "ok"
+    build_deadman_verdict(d, ts_ns, true)
+}
+
+/// Records a heartbeat verified against an authoritative clock `now_ns` to reject future skew
+/// and stale claimed timestamps.
+pub fn DeadmanTripwire.heartbeat_checked(
+    mut d: DeadmanTripwire,
+    now_ns: u64,
+    claimed_ts_ns: u64,
+    seq: u64,
+) -> DeadmanVerdict {
+    if d.state == .Tripped { return build_deadman_verdict(d, now_ns, false) }
+    if claimed_ts_ns > now_ns && claimed_ts_ns - now_ns > d.cfg.max_future_skew_ns {
+        latch_trip(mut d, "future_skew")
+        return build_deadman_verdict(d, now_ns, false)
+    }
+    if now_ns > claimed_ts_ns && now_ns - claimed_ts_ns >= d.cfg.timeout_ns {
+        let _ = d.tick(now_ns)
+        return build_deadman_verdict(d, now_ns, false)
+    }
+    d.heartbeat(if claimed_ts_ns < now_ns { claimed_ts_ns } else { now_ns }, seq)
+}
+
+/// Externally latches the tripwire while preserving the first root-cause reason code.
+pub fn DeadmanTripwire.trip(mut d: DeadmanTripwire, now_ns: u64, reason_code: str) -> DeadmanVerdict {
+    latch_trip(mut d, sanitize_reason_code(reason_code))
+    if now_ns > d.last_ts_ns { d.last_ts_ns = now_ns }
+    build_deadman_verdict(d, now_ns, false)
+}
+
+/// Explicitly acknowledges a latched trip and re-arms the deadman at `now_ns`.
+pub fn DeadmanTripwire.reset(mut d: DeadmanTripwire, now_ns: u64) -> DeadmanVerdict {
+    if !d.config_ok { return build_deadman_verdict(d, now_ns, false) }
+    d.state = .Armed
+    d.reason_code = "awaiting_heartbeat"
+    d.armed_at_ns = now_ns
+    d.last_heartbeat_ns = 0u64
+    d.last_ts_ns = now_ns
+    d.has_heartbeat = false
+    d.last_seq = 0u64
+    d.reset_count += 1u64
+    build_deadman_verdict(d, now_ns, true)
+}
+
+/// Pure numeric/status JSON representation (zero raw payloads).
+pub fn DeadmanTripwire.to_json(d: DeadmanTripwire, now_ns: u64) -> str {
+    let (elapsed, remaining) = deadman_elapsed_and_remaining(d, now_ns)
+    "{\"state\":\"${d.state.as_str()}\",\"tripped\":${d.state == .Tripped},\"reason_code\":\"${d.reason_code}\",\"elapsed_ns\":${elapsed},\"remaining_ns\":${remaining},\"last_seq\":${d.last_seq},\"total_heartbeats\":${d.total_heartbeats},\"replayed_seqs\":${d.replayed_seqs},\"trip_count\":${d.trip_count},\"reset_count\":${d.reset_count}}"
+}

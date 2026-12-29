@@ -1,0 +1,331 @@
+/// Deterministic unit tests for pure numeric/hash FinOps vitals and fail-closed deadman tripwire.
+/// Zero wall-clock sleeps, zero timing assertions, zero `pub` items.
+namespace pacemaker
+
+const FT_NS_S: u64 = 1000000000u64
+const FT_NS_MIN: u64 = 60000000000u64
+
+fn ft_hash_a() -> str {
+    sha256_hex("alpha-output-1")
+}
+
+fn ft_hash_b() -> str {
+    sha256_hex("beta-output-2")
+}
+
+fn ft_hash_c() -> str {
+    sha256_hex("gamma-output-3")
+}
+
+test "normalise_sha256_hex accepts 64-hex and rejects raw text" {
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let expected = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert(normalise_sha256_hex(upper) == .Some(expected))
+    assert(normalise_sha256_hex(ft_hash_a()) is .Some(_))
+    assert(normalise_sha256_hex("") is .None)
+    assert(normalise_sha256_hex("raw prompt text leaked into hash field") is .None)
+    assert(normalise_sha256_hex("0123456789abcdef") is .None)
+    assert(normalise_sha256_hex("zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") is .None)
+}
+
+test "context_rebuild_ratio handles normal, multi-rebuild, and zero denominator" {
+    assert(context_rebuild_ratio(0u64, 0u64) is .None)
+    assert(context_rebuild_ratio(100u64, 0u64) is .None)
+    let r_half = context_rebuild_ratio(500u64, 1000u64) ?? -1.0
+    assert(abs_f64(r_half - 0.5) < 0.0001)
+    let r_thrash = context_rebuild_ratio(2500u64, 1000u64) ?? -1.0
+    assert(abs_f64(r_thrash - 2.5) < 0.0001)
+}
+
+test "ContextThrashState fires on sustained high ratio and clears with hysteresis" {
+    let cfg = ContextThrashConfig {
+        fire_ratio: 0.65,
+        clear_ratio: 0.40,
+        sustained_breaches: 3u64,
+        min_input_tokens: 100u64,
+        ewma_alpha: 0.5,
+    }
+    let st = ContextThrashState.new(cfg)
+
+    // Invalid zero-denominator sample fails closed cleanly without poisoning state.
+    let bad = st.observe(10u64, 0u64)
+    assert(!bad.valid && bad.reason_code == "invalid_sample" && st.invalid_samples == 1u64)
+
+    // Below minimum token floor is ignored.
+    let small = st.observe(50u64, 50u64)
+    assert(small.valid && small.reason_code == "below_min_tokens" && !small.firing)
+
+    // Two breaches do not yet trigger; non-consecutive drop resets counter.
+    assert(!st.observe(800u64, 1000u64).firing)
+    assert(!st.observe(700u64, 1000u64).firing)
+    assert(!st.observe(500u64, 1000u64).firing)
+    assert(st.consecutive_high == 0u64)
+
+    // Three sustained breaches latch alarm firing.
+    assert(!st.observe(700u64, 1000u64).firing)
+    assert(!st.observe(800u64, 1000u64).firing)
+    let trip = st.observe(900u64, 1000u64)
+    assert(trip.firing && trip.newly_fired && trip.reason_code == "context_thrash")
+    assert(st.alarms_fired == 1u64)
+
+    // Mid-band ratio stays latched (hysteresis).
+    let hold = st.observe(500u64, 1000u64)
+    assert(hold.firing)
+
+    // Ratio at or below clear_ratio releases alarm.
+    let clr = st.observe(350u64, 1000u64)
+    assert(!clr.firing && clr.reason_code == "ok")
+    assert((st.cumulative_ratio() ?? 0.0) > 0.5)
+}
+
+test "ContextThrashState rejects invalid config fail-closed" {
+    let bad_cfg = ContextThrashConfig {
+        fire_ratio: 0.30,
+        clear_ratio: 0.60,
+        sustained_breaches: 2u64,
+        min_input_tokens: 0u64,
+        ewma_alpha: 0.5,
+    }
+    let st = ContextThrashState.new(bad_cfg)
+    assert(!st.config_ok)
+    let v = st.observe(10u64, 100u64)
+    assert(!v.valid && v.firing && v.reason_code == "invalid_config")
+}
+
+test "BudgetEnvelope self-calibrates rolling spend velocity and blocks spikes without poisoning" {
+    let cfg = EnvelopeConfig {
+        window_ns: FT_NS_MIN,
+        max_events: 64u64,
+        baseline_cap: 16u64,
+        warmup_samples: 6u64,
+        z_threshold: 3.0,
+        mad_multiplier: 3.0,
+        hard_max_micros_per_min: 10000000u64,
+        budget_limit_micros: 100000000u64,
+        quota_limit_tokens: 0u64,
+        elevated_pct: 75.0,
+        hard_stop_pct: 100.0,
+    }
+    let env = BudgetEnvelope.new(cfg)
+
+    // Feed 6 spaced steady samples (10_000 micros every 60s -> velocity = 10_000 micros/min).
+    for i in 1u64..7u64 {
+        let v = env.record_spend(i * FT_NS_MIN, 10000u64, 100u64)
+        assert(v.state == .Nominal && !v.tripped)
+    }
+    assert(env.baseline_welford.count == 6u64)
+    let cal_before = env.calibrated_limit()
+    assert(cal_before > 10000.0 && cal_before < 50000.0)
+
+    // Sudden spend spike trips self-calibrated velocity breaker before reaching $10/min hard cap.
+    let spike = env.record_spend(7u64 * FT_NS_MIN, 200000u64, 500u64)
+    assert(spike.state == .VelocityTripped && spike.tripped && spike.baseline_ready)
+    assert(spike.reason_code == "velocity_anomaly")
+    assert(env.velocity_trips == 1u64)
+
+    // Baseline was NOT poisoned by the breaching sample.
+    assert(env.baseline_welford.count == 6u64)
+    assert(abs_f64(env.calibrated_limit() - cal_before) < 0.001)
+
+    // Advancing past the rolling window decays velocity back to NOMINAL.
+    let decayed = env.advance_to(9u64 * FT_NS_MIN)
+    assert(decayed.state == .Nominal && !decayed.tripped && decayed.velocity_micros_per_min == 0.0)
+}
+
+test "BudgetEnvelope enforces hard velocity cap, budget warning, exhaustion, quota, and clock regression" {
+    let cfg = EnvelopeConfig {
+        window_ns: FT_NS_MIN,
+        max_events: 16u64,
+        baseline_cap: 8u64,
+        warmup_samples: 8u64,
+        z_threshold: 3.0,
+        mad_multiplier: 3.0,
+        hard_max_micros_per_min: 500u64,
+        budget_limit_micros: 1000u64,
+        quota_limit_tokens: 100u64,
+        elevated_pct: 70.0,
+        hard_stop_pct: 100.0,
+    }
+    let env = BudgetEnvelope.new(cfg)
+
+    // Hard velocity cap triggers even during warmup.
+    let hc = env.record_spend(10u64 * FT_NS_S, 600u64, 10u64)
+    assert(hc.state == .VelocityTripped && hc.reason_code == "velocity_hard_cap")
+
+    // Fresh envelope for budget warning -> exhaustion.
+    let cfg_b = EnvelopeConfig {
+        window_ns: FT_NS_MIN, max_events: 16u64, baseline_cap: 8u64, warmup_samples: 8u64,
+        z_threshold: 3.0, mad_multiplier: 3.0, hard_max_micros_per_min: 0u64,
+        budget_limit_micros: 1000u64, quota_limit_tokens: 0u64, elevated_pct: 70.0, hard_stop_pct: 100.0,
+    }
+    let eb = BudgetEnvelope.new(cfg_b)
+    let w = eb.record_spend(10u64 * FT_NS_S, 750u64, 20u64)
+    assert(w.state == .Warning && !w.tripped && w.budget_remaining_micros == .Some(250u64))
+    let ex = eb.record_spend(20u64 * FT_NS_S, 300u64, 20u64)
+    assert(ex.state == .BudgetExhausted && ex.tripped && ex.budget_remaining_micros == .Some(0u64))
+
+    // Clock regression fails closed without adding spend.
+    let reg = eb.record_spend(5u64 * FT_NS_S, 10u64, 1u64)
+    assert(reg.state == .ClockRegression && reg.tripped && eb.clock_regressions == 1u64)
+
+    // Token quota exhaustion.
+    let cfg_q = EnvelopeConfig {
+        window_ns: FT_NS_MIN, max_events: 16u64, baseline_cap: 8u64, warmup_samples: 8u64,
+        z_threshold: 3.0, mad_multiplier: 3.0, hard_max_micros_per_min: 0u64,
+        budget_limit_micros: 0u64, quota_limit_tokens: 100u64, elevated_pct: 75.0, hard_stop_pct: 100.0,
+    }
+    let eq = BudgetEnvelope.new(cfg_q)
+    let qe = eq.record_spend(10u64 * FT_NS_S, 1u64, 100u64)
+    assert(qe.state == .QuotaExhausted && qe.tripped && qe.quota_remaining_tokens == .Some(0u64))
+
+    // Invalid config fails closed immediately.
+    let bad_env = BudgetEnvelope.new(EnvelopeConfig {
+        window_ns: 0u64, max_events: 8u64, baseline_cap: 4u64, warmup_samples: 4u64,
+        z_threshold: 3.0, mad_multiplier: 3.0, hard_max_micros_per_min: 0u64,
+        budget_limit_micros: 0u64, quota_limit_tokens: 0u64, elevated_pct: 80.0, hard_stop_pct: 50.0,
+    })
+    assert(bad_env.state == .InvalidConfig)
+    assert(bad_env.record_spend(10u64 * FT_NS_S, 1u64, 1u64).tripped)
+    assert(EnvelopeState.Nominal.as_str() == "NOMINAL")
+    assert(EnvelopeState.Warning.as_str() == "WARNING")
+    assert(EnvelopeState.VelocityTripped.as_str() == "VELOCITY_TRIPPED")
+    assert(EnvelopeState.QuotaExhausted.as_str() == "QUOTA_EXHAUSTED")
+    assert(EnvelopeState.BudgetExhausted.as_str() == "BUDGET_EXHAUSTED")
+    assert(EnvelopeState.ClockRegression.as_str() == "CLOCK_REGRESSION")
+    assert(EnvelopeState.InvalidConfig.as_str() == "INVALID_CONFIG")
+}
+
+test "RetryLoopDetector catches consecutive and cyclic hash repeats and rejects raw output" {
+    let det = RetryLoopDetector.new(RetryLoopConfig {
+        consecutive_threshold: 3u64,
+        window_threshold: 3u64,
+        window_cap: 6u64,
+    })
+    let ha = ft_hash_a()
+    let hb = ft_hash_b()
+    let hc = ft_hash_c()
+
+    // Raw text is rejected fail-closed and never stored.
+    let bad = det.observe("ERROR: model emitted raw log string instead of sha256")
+    assert(!bad.valid && bad.reason_code == "invalid_hash" && det.invalid_hashes == 1u64)
+
+    // Consecutive retry loop detection.
+    assert(!det.observe(ha).loop_detected)
+    assert(!det.observe(ha).loop_detected)
+    let c3 = det.observe(ha)
+    assert(c3.valid && c3.loop_detected && c3.consecutive_repeats == 3u64)
+    assert(c3.reason_code == "consecutive_repeat")
+
+    // Cyclic ping-pong loop (A -> B -> A -> C -> A) triggers rolling window threshold.
+    det.reset()
+    assert(!det.observe(ha).loop_detected)
+    assert(!det.observe(hb).loop_detected)
+    assert(!det.observe(ha).loop_detected)
+    assert(!det.observe(hc).loop_detected)
+    let cyc = det.observe(ha)
+    assert(cyc.valid && cyc.loop_detected && cyc.window_repeats == 3u64 && cyc.unique_in_window == 3u64)
+    assert(cyc.reason_code == "window_repeat")
+}
+
+test "DeadmanTripwire enforces fail-closed startup grace, warning, timeout, and latch" {
+    let cfg = DeadmanConfig {
+        timeout_ns: 60u64 * FT_NS_S,
+        warn_ns: 40u64 * FT_NS_S,
+        startup_grace_ns: 20u64 * FT_NS_S,
+        max_future_skew_ns: 5u64 * FT_NS_S,
+        require_monotonic_seq: true,
+    }
+    let dm = DeadmanTripwire.new(cfg, 100u64 * FT_NS_S)
+    assert(dm.state == .Armed && dm.state.to_pressure_state() == .Nominal)
+    assert(dm.state.as_str() == "ARMED")
+
+    // Missing first heartbeat trips fail-closed at startup_grace_ns.
+    let v_wait = dm.tick(115u64 * FT_NS_S)
+    assert(v_wait.state == .Armed && !v_wait.tripped && v_wait.remaining_ns == 5u64 * FT_NS_S)
+    let v_start = dm.tick(120u64 * FT_NS_S)
+    assert(v_start.state == .Tripped && v_start.tripped && v_start.reason_code == "startup_timeout")
+    assert(v_start.state.to_pressure_state() == .HaltDeadman)
+
+    // Subsequent heartbeat does NOT clear a latched trip.
+    let v_latched = dm.heartbeat(121u64 * FT_NS_S, 1u64)
+    assert(v_latched.state == .Tripped && !v_latched.accepted && v_latched.reason_code == "startup_timeout")
+
+    // Explicit reset re-arms and preserves cumulative trip_count.
+    let v_rst = dm.reset(200u64 * FT_NS_S)
+    assert(v_rst.state == .Armed && v_rst.accepted && v_rst.trip_count == 1u64)
+
+    // Valid monotonic heartbeat transitions to Healthy, then Warning, then Tripped.
+    let hb1 = dm.heartbeat(205u64 * FT_NS_S, 1u64)
+    assert(hb1.state == .Healthy && hb1.accepted && hb1.state.as_str() == "HEALTHY")
+    let warn = dm.tick(246u64 * FT_NS_S)
+    assert(warn.state == .Warning && !warn.tripped && warn.state.to_pressure_state() == .Elevated)
+    assert(warn.state.as_str() == "WARNING")
+    let to = dm.tick(265u64 * FT_NS_S)
+    assert(to.state == .Tripped && to.tripped && to.reason_code == "heartbeat_timeout")
+    assert(to.trip_count == 2u64 && to.state.as_str() == "TRIPPED")
+}
+
+test "DeadmanTripwire rejects replayed seq, seq regression, clock regression, skew, and bad config" {
+    let dm = DeadmanTripwire.with_defaults(100u64 * FT_NS_S)
+    assert(dm.heartbeat(110u64 * FT_NS_S, 5u64).accepted)
+
+    // Replayed sequence number does not refresh heartbeat timer.
+    let rep = dm.heartbeat(145u64 * FT_NS_S, 5u64)
+    assert(!rep.accepted && rep.replayed_seqs == 1u64 && dm.last_heartbeat_ns == 110u64 * FT_NS_S)
+    // Advancing past timeout from the LAST VALID heartbeat trips even after replay.
+    let exp = dm.tick(171u64 * FT_NS_S)
+    assert(exp.tripped && exp.reason_code == "heartbeat_timeout")
+
+    // Sequence regression trips immediately.
+    let _ = dm.reset(200u64 * FT_NS_S)
+    assert(dm.heartbeat(205u64 * FT_NS_S, 10u64).accepted)
+    let sreg = dm.heartbeat(210u64 * FT_NS_S, 9u64)
+    assert(sreg.tripped && sreg.reason_code == "seq_regression")
+
+    // Clock regression trips immediately.
+    let _ = dm.reset(300u64 * FT_NS_S)
+    assert(dm.heartbeat(310u64 * FT_NS_S, 1u64).accepted)
+    let creg = dm.tick(305u64 * FT_NS_S)
+    assert(creg.tripped && creg.reason_code == "clock_regression")
+
+    // Future skew rejected fail-closed.
+    let _ = dm.reset(400u64 * FT_NS_S)
+    let skew = dm.heartbeat_checked(410u64 * FT_NS_S, 420u64 * FT_NS_S, 1u64)
+    assert(skew.tripped && skew.reason_code == "future_skew")
+
+    // External trip sanitises raw reason strings and preserves first root cause.
+    let _ = dm.reset(500u64 * FT_NS_S)
+    let ext1 = dm.trip(510u64 * FT_NS_S, "RAW PROMPT LEAK!!")
+    assert(ext1.tripped && ext1.reason_code == "external_trip")
+    let ext2 = dm.trip(515u64 * FT_NS_S, "velocity_anomaly")
+    assert(ext2.tripped && ext2.reason_code == "external_trip")
+
+    // Invalid config fails closed immediately and refuses reset.
+    let bad = DeadmanTripwire.new(DeadmanConfig {
+        timeout_ns: 10u64 * FT_NS_S, warn_ns: 20u64 * FT_NS_S,
+        startup_grace_ns: 10u64 * FT_NS_S, max_future_skew_ns: 1u64 * FT_NS_S, require_monotonic_seq: true,
+    }, 0u64)
+    assert(bad.state == .Tripped && bad.reason_code == "invalid_config")
+    assert(!bad.reset(100u64 * FT_NS_S).accepted)
+}
+
+test "format_finops_vitals_json and DeadmanTripwire.to_json emit numeric/hash-only payloads" {
+    let thrash = ContextThrashState.new(ContextThrashConfig.defaults())
+    let _ = thrash.observe(400u64, 1000u64)
+    let env = BudgetEnvelope.new(EnvelopeConfig.defaults())
+    let _ = env.record_spend(60u64 * FT_NS_S, 25000u64, 500u64)
+    let retry = RetryLoopDetector.new(RetryLoopConfig.defaults())
+    let _ = retry.observe(ft_hash_a())
+    let fjson = format_finops_vitals_json(thrash, env, retry)
+    assert(fjson.contains("\"context_rebuild_ratio\":0.4"))
+    assert(fjson.contains("\"cost_usd_micros_per_min\":25000"))
+    assert(fjson.contains("\"total_cost_usd_micros\":25000"))
+    assert(fjson.contains("\"envelope_state\":\"NOMINAL\""))
+
+    let dm = DeadmanTripwire.with_defaults(10u64 * FT_NS_S)
+    let _ = dm.heartbeat(15u64 * FT_NS_S, 1u64)
+    let djson = dm.to_json(20u64 * FT_NS_S)
+    assert(djson.contains("\"state\":\"HEALTHY\""))
+    assert(djson.contains("\"tripped\":false"))
+    assert(djson.contains("\"total_heartbeats\":1"))
+}
