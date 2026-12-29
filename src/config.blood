@@ -1,4 +1,4 @@
-/// Declarative `pacemaker.toml` configuration (TOML subset) and atomic persistence of runtime alarms/subscriptions.
+/// Declarative `pacemaker.toml` configuration (`pkg/toml`) and hardened atomic persistence of runtime state.
 namespace pacemaker
 
 /// Parsed `pacemaker.toml`: base daemon config plus declarative alarms/subscriptions and Prometheus bind.
@@ -10,251 +10,156 @@ pub struct FileConfig {
     pub subs: Vec<Subscription>,
 }
 
-/// Raw TOML tables: root keys, `[[alarm]]` tables and `[[subscription]]` tables.
-@derive(Eq, Show)
-pub struct TomlDoc {
-    pub root: Vec<(str, str)>,
-    pub alarms: Vec<Vec<(str, str)>>,
-    pub subs: Vec<Vec<(str, str)>>,
-}
-
-fn bad(reason: str) -> PacemakerError {
-    .InvalidConfig { reason: reason.clone() }
-}
-
-fn strip_comment(line: str) -> str {
-    let in_q = false
-    for i in 0..line.len() {
-        let ch = line[i..i + 1u64]
-        if ch == "\"" {
-            in_q = !in_q
-        } else if ch == "#" && !in_q {
-            return line[0u64..i].clone()
-        }
-    }
-    line.clone()
-}
+fn bad(reason: str) -> PacemakerError { .InvalidConfig { reason: reason.clone() } }
 
 fn index_of(s: str, needle: str) -> Option<u64> {
     for i in 0..s.len() {
-        if s[i..i + 1u64] == needle {
-            return .Some(i)
-        }
+        if s[i..i + 1u64] == needle { return .Some(i) }
     }
     .None
 }
 
-fn unquote(v: str) -> str {
-    let t = v.trim()
-    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
-        return t[1u64..t.len() - 1u64].clone()
-    }
-    t.clone()
+fn is_finite(f: f64) -> bool { f == f && (f - f) == 0.0 }
+
+fn as_str(v: toml.Value, key: str) -> str fails { PacemakerError } {
+    if v is .Str { v: s } { return s.clone() }
+    fail bad("${key} must be a string")
 }
 
-/// Parses the supported TOML subset: `key = value` lines, `# comments`, `[[alarm]]` and `[[subscription]]`.
-pub fn toml_parse(text: str) -> TomlDoc fails { PacemakerError } {
-    let doc = TomlDoc { root: [], alarms: [], subs: [] }
-    let cur = 0u64
-    let lines = text.split("\n")
-    for n in 0..lines.len() {
-        let line = strip_comment(lines[n]).trim().clone()
-        if line.is_empty() {
-            continue
-        }
-        if line == "[[alarm]]" {
-            doc.alarms.push([])
-            cur = 1u64
-            continue
-        }
-        if line == "[[subscription]]" {
-            doc.subs.push([])
-            cur = 2u64
-            continue
-        }
-        let eq = match index_of(line, "=") {
-            .Some(i) => i,
-            .None => fail bad("config line ${n + 1u64}: expected key = value or [[alarm]]/[[subscription]]"),
-        }
-        let k = line[0u64..eq].trim().clone()
-        let v = line[eq + 1u64..line.len()].trim().clone()
-        if k.is_empty() || v.is_empty() || k.starts_with("[") {
-            fail bad("config line ${n + 1u64}: malformed entry")
-        }
-        if cur == 0u64 {
-            doc.root.push((k, v))
-        } else if cur == 1u64 {
-            let i = doc.alarms.len() - 1u64
-            doc.alarms[i].push((k, v))
-        } else {
-            let i = doc.subs.len() - 1u64
-            doc.subs[i].push((k, v))
-        }
-    }
-    doc
+fn as_u64(v: toml.Value, key: str, min_val: u64) -> u64 fails { PacemakerError } {
+    let .Int { v: n } = v else { fail bad("${key} must be an integer") }
+    if n < 0i64 || n.to_u64() < min_val { fail bad("${key} must be >= ${min_val}") }
+    n.to_u64()
 }
 
-fn tlist(raw: str, key: str) -> Vec<str> fails { PacemakerError } {
-    let t = raw.trim()
-    if !t.starts_with("[") || !t.ends_with("]") {
-        fail bad("${key} must be an array of strings")
+fn as_f64(v: toml.Value, key: str) -> f64 fails { PacemakerError } {
+    let f = match v {
+        .Float { v: x } => x,
+        .Int { v: x } => x.to_f64(),
+        _ => fail bad("${key} must be a number"),
     }
-    let out: Vec<str> = []
-    let inner = t[1u64..t.len() - 1u64].clone()
-    let parts = inner.split(",")
-    for i in 0..parts.len() {
-        let e = unquote(parts[i])
-        if !e.is_empty() {
-            out.push(e)
-        }
-    }
-    out
+    if !is_finite(f) { fail bad("${key} must be a finite number") }
+    f
 }
 
-fn tu64(raw: str, key: str, min_val: u64) -> u64 fails { PacemakerError } {
-    let v = std.num.parse_u64(raw.trim()) catch { _ => fail bad("invalid ${key} '${raw}'") }
-    if v < min_val {
-        fail bad("${key} must be >= ${min_val}")
-    }
-    v
-}
-
-fn tbool(raw: str, key: str) -> bool fails { PacemakerError } {
-    let t = raw.trim()
-    if t == "true" {
-        return true
-    }
-    if t == "false" {
-        return false
-    }
+fn as_bool(v: toml.Value, key: str) -> bool fails { PacemakerError } {
+    if v is .Bool { v: b } { return b }
     fail bad("${key} must be true or false")
 }
 
-fn parse_labels(raw: Option<str>) -> Vec<MetricLabel> fails { PacemakerError } {
+fn as_str_list(v: toml.Value, key: str) -> Vec<str> fails { PacemakerError } {
+    let .Array(items) = v else { fail bad("${key} must be an array of strings") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(as_str(items[i], key)?) }
+    out
+}
+
+fn parse_labels(v: toml.Value) -> Vec<MetricLabel> fails { PacemakerError } {
     let out: Vec<MetricLabel> = []
-    if raw is .Some(r) {
-        let items = tlist(r, "labels")?
-        for i in 0..items.len() {
-            let eq = match index_of(items[i], "=") {
-                .Some(p) => p,
-                .None => fail bad("label '${items[i]}' must be key=value"),
-            }
-            out.push(MetricLabel { key: items[i][0u64..eq].clone(), value: items[i][eq + 1u64..items[i].len()].clone() })
-        }
+    let items = as_str_list(v, "labels")?
+    for i in 0..items.len() {
+        let .Some(eq) = index_of(items[i], "=") else { fail bad("label '${items[i]}' must be key=value") }
+        out.push(MetricLabel { key: items[i][0u64..eq].clone(), value: items[i][eq + 1u64..items[i].len()].clone() })
     }
     out
 }
 
-fn check_keys(t: Vec<(str, str)>, allowed: [str], what: str) fails { PacemakerError } {
-    for i in 0..t.len() {
+fn entry_val(es: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
+    for i in 0..es.len() {
+        if es[i].key == key { return .Some(es[i].value.clone()) }
+    }
+    .None
+}
+
+fn check_entries(es: Vec<toml.Entry>, allowed: [str], what: str) fails { PacemakerError } {
+    for i in 0..es.len() {
         let ok = false
         for j in 0..allowed.len() {
-            if allowed[j] == t[i].0 {
-                ok = true
-            }
+            if allowed[j] == es[i].key { ok = true }
         }
-        if !ok {
-            fail bad("unknown key '${t[i].0}' in ${what}")
-        }
+        if !ok { fail bad("unknown key '${es[i].key}' in ${what}") }
     }
 }
 
-fn build_alarm(t: Vec<(str, str)>) -> Alarm fails { PacemakerError } {
-    check_keys(t, ["name", "op", "threshold", "labels"], "[[alarm]]")?
-    let name = unquote(param(t, "name") ?? "")
-    let op = unquote(param(t, "op") ?? "")
-    let th_raw = param(t, "threshold") ?? ""
-    if !validate_metric_name(name) {
-        fail bad("[[alarm]] needs a valid metric name")
-    }
-    if op != "gt" && op != "lt" {
-        fail bad("[[alarm]] op must be gt or lt")
-    }
-    let th = std.num.parse_f64(th_raw.trim()) catch { _ => fail bad("[[alarm]] invalid threshold '${th_raw}'") }
-    Alarm { id: 0u64, name: name, labels: parse_labels(param(t, "labels"))?, gt: op == "gt", threshold: th, firing: false }
+fn opt_labels(es: Vec<toml.Entry>) -> Vec<MetricLabel> fails { PacemakerError } {
+    match entry_val(es, "labels") { .Some(v) => parse_labels(v)?, .None => [] }
 }
-
-fn build_sub(t: Vec<(str, str)>) -> Subscription fails { PacemakerError } {
-    check_keys(t, ["name", "labels"], "[[subscription]]")?
-    let name = unquote(param(t, "name") ?? "")
-    if !validate_metric_name(name) {
-        fail bad("[[subscription]] needs a valid metric name")
-    }
-    Subscription { id: 0u64, name: name, labels: parse_labels(param(t, "labels"))?, last_ts: 0u64 }
+fn toml_req_str(es: Vec<toml.Entry>, key: str, what: str) -> str fails { PacemakerError } {
+    match entry_val(es, key) { .Some(v) => as_str(v, key)?, .None => fail bad("${what} needs ${key}") }
+}
+fn build_alarm(es: Vec<toml.Entry>) -> Alarm fails { PacemakerError } {
+    check_entries(es, ["name", "op", "threshold", "labels"], "[[alarm]]")?
+    let name = toml_req_str(es, "name", "[[alarm]]")?
+    let op = toml_req_str(es, "op", "[[alarm]]")?
+    let th = match entry_val(es, "threshold") { .Some(v) => as_f64(v, "threshold")?, .None => fail bad("[[alarm]] needs threshold") }
+    if !validate_metric_name(name) { fail bad("[[alarm]] needs a valid metric name") }
+    if op != "gt" && op != "lt" { fail bad("[[alarm]] op must be gt or lt") }
+    Alarm { id: 0u64, name: name, labels: opt_labels(es)?, gt: op == "gt", threshold: th, firing: false }
+}
+fn build_sub(es: Vec<toml.Entry>) -> Subscription fails { PacemakerError } {
+    check_entries(es, ["name", "labels"], "[[subscription]]")?
+    let name = toml_req_str(es, "name", "[[subscription]]")?
+    if !validate_metric_name(name) { fail bad("[[subscription]] needs a valid metric name") }
+    Subscription { id: 0u64, name: name, labels: opt_labels(es)?, last_ts: 0u64 }
 }
 
 fn apply_harness_list(items: Vec<str>, mut h: HarnessConfig) fails { PacemakerError } {
     for i in 0..items.len() {
         let it = items[i]
-        if it == "agy" || it == "all" {
-            h.agy_enabled = true
-        }
-        if it == "opencode" || it == "all" {
-            h.opencode_enabled = true
-        }
-        if it == "claude" || it == "all" {
-            h.claude_jsonl_enabled = true
-        }
+        if it == "agy" || it == "all" { h.agy_enabled = true }
+        if it == "opencode" || it == "all" { h.opencode_enabled = true }
+        if it == "claude" || it == "all" { h.claude_jsonl_enabled = true }
         if it != "agy" && it != "opencode" && it != "claude" && it != "all" {
             fail bad("unknown harness '${it}' (expected agy|opencode|claude|all)")
         }
     }
 }
 
-fn apply_list_key(k: str, v: str, mut fc: FileConfig) -> bool fails { PacemakerError } {
-    if k == "watch_dirs" {
-        let items = tlist(v, k)?
-        for i in 0..items.len() {
-            fc.cfg.dir_budgets.push(parse_dir_budget(items[i])?)
-        }
-    } else if k == "watch_procs" {
-        let items = tlist(v, k)?
-        for i in 0..items.len() {
-            fc.cfg.proc_prefixes.push(items[i].clone())
-        }
-    } else if k == "harness" {
-        apply_harness_list(tlist(v, k)?, mut fc.cfg.harness)?
-    } else {
-        return false
-    }
-    true
-}
-
-fn apply_root_key(k: str, v: str, mut fc: FileConfig) fails { PacemakerError } {
-    if apply_list_key(k, v, mut fc)? {
-        return
-    }
+fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { PacemakerError } {
     match k {
-        "interval_ms" => fc.cfg.interval_ms = tu64(v, k, 100u64)?,
-        "retention" => fc.cfg.history_capacity = tu64(v, k, 1u64)?,
-        "z_threshold" => fc.cfg.z_threshold = std.num.parse_f64(v.trim()) catch { _ => fail bad("invalid z_threshold '${v}'") },
-        "learn" => fc.cfg.learn_secs = parse_duration_secs(unquote(v))?,
-        "learn_mute_backstops" => fc.cfg.learn_mute_backstops = tbool(v, k)?,
-        "state_dir" => fc.cfg.state_dir = .Some(unquote(v)),
-        "notify_uds" => fc.cfg.notify_uds = .Some(unquote(v)),
-        "prometheus_bind" => fc.metrics_bind = .Some(unquote(v)),
+        "watch_dirs" => {
+            let items = as_str_list(v, k)?
+            for i in 0..items.len() { fc.cfg.dir_budgets.push(parse_dir_budget(items[i])?) }
+        }
+        "watch_procs" => {
+            let items = as_str_list(v, k)?
+            for i in 0..items.len() { fc.cfg.proc_prefixes.push(items[i].clone()) }
+        }
+        "harness" => apply_harness_list(as_str_list(v, k)?, mut fc.cfg.harness)?,
+        "interval_ms" => fc.cfg.interval_ms = as_u64(v, k, 100u64)?,
+        "retention" => fc.cfg.history_capacity = as_u64(v, k, 1u64)?,
+        "z_threshold" => fc.cfg.z_threshold = as_f64(v, k)?,
+        "learn" => fc.cfg.learn_secs = parse_duration_secs(as_str(v, k)?)?,
+        "learn_mute_backstops" => fc.cfg.learn_mute_backstops = as_bool(v, k)?,
+        "state_dir" => fc.cfg.state_dir = .Some(as_str(v, k)?),
+        "notify_uds" => fc.cfg.notify_uds = .Some(as_str(v, k)?),
+        "prometheus_bind" => fc.metrics_bind = .Some(as_str(v, k)?),
         "claude_dir" => {
-            fc.cfg.harness.claude_jsonl_dir = .Some(unquote(v))
+            fc.cfg.harness.claude_jsonl_dir = .Some(as_str(v, k)?)
             fc.cfg.harness.claude_jsonl_enabled = true
         }
-        "harness_interval_ms" => fc.cfg.harness.poll_interval_ms = tu64(v, k, 100u64)?,
-        "opencode_days" => fc.cfg.harness.opencode_days = tu64(v, k, 0u64)?,
+        "harness_interval_ms" => fc.cfg.harness.poll_interval_ms = as_u64(v, k, 100u64)?,
+        "opencode_days" => fc.cfg.harness.opencode_days = as_u64(v, k, 0u64)?,
         _ => fail bad("unknown key '${k}'"),
     }
 }
 
-/// Parses `pacemaker.toml` text on top of `PacemakerConfig.defaults()`.
+/// Parses `pacemaker.toml` text using 1P Blood `pkg/toml` on top of `PacemakerConfig.defaults()`.
 pub fn parse_file_config(text: str) -> FileConfig fails { PacemakerError } {
-    let doc = toml_parse(text)?
+    let doc = toml.parse(text) catch { e => fail bad("toml line ${e.line}:${e.col}: ${e.msg}") }
+    let .Table(entries) = doc else { fail bad("config root must be a TOML table") }
     let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [] }
-    for i in 0..doc.root.len() {
-        apply_root_key(doc.root[i].0, doc.root[i].1, mut fc)?
-    }
-    for i in 0..doc.alarms.len() {
-        fc.alarms.push(build_alarm(doc.alarms[i])?)
-    }
-    for i in 0..doc.subs.len() {
-        fc.subs.push(build_sub(doc.subs[i])?)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.key == "alarm" || e.key == "subscription" {
+            let .Array(items) = e.value else { fail bad("[[${e.key}]] must be an array of tables") }
+            for j in 0..items.len() {
+                let .Table(es) = items[j] else { fail bad("[[${e.key}]] entry must be a table") }
+                if e.key == "alarm" { fc.alarms.push(build_alarm(es)?) } else { fc.subs.push(build_sub(es)?) }
+            }
+        } else {
+            apply_root_key(e.key, e.value, mut fc)?
+        }
     }
     if fc.alarms.len() > API_MAX_ENTRIES || fc.subs.len() > API_MAX_ENTRIES {
         fail bad("too many declarative alarms/subscriptions (max ${API_MAX_ENTRIES})")
@@ -271,28 +176,28 @@ pub fn load_file_config(path: str) -> FileConfig needs { std.sys.Fs } fails { Pa
 /// Returns the value following `--config` in `args`, if present.
 pub fn find_config_path(args: [str]) -> Option<str> {
     for i in 0..args.len() {
-        if args[i] == "--config" && i + 1u64 < args.len() {
-            return .Some(args[i + 1u64].clone())
-        }
+        if args[i] == "--config" && i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
     }
     .None
 }
 
-fn has_alarm(st: ApiState, a: Alarm) -> bool {
-    for i in 0..st.alarms.len() {
-        let x = st.alarms[i]
-        if x.name == a.name && x.gt == a.gt && x.threshold == a.threshold && x.labels == a.labels {
-            return true
-        }
+fn has_alarm(list: Vec<Alarm>, a: Alarm) -> bool {
+    for i in 0..list.len() {
+        let x = list[i]
+        if x.name == a.name && x.gt == a.gt && x.threshold == a.threshold && x.labels == a.labels { return true }
     }
     false
 }
-
-fn has_sub(st: ApiState, s: Subscription) -> bool {
-    for i in 0..st.subs.len() {
-        if st.subs[i].name == s.name && st.subs[i].labels == s.labels {
-            return true
-        }
+fn has_sub(list: Vec<Subscription>, s: Subscription) -> bool {
+    for i in 0..list.len() {
+        if list[i].name == s.name && list[i].labels == s.labels { return true }
+    }
+    false
+}
+fn has_rule(list: Vec<AdvRule>, r: AdvRule) -> bool {
+    for i in 0..list.len() {
+        let x = list[i]
+        if x.name == r.name && x.combine_and == r.combine_and && x.for_s == r.for_s && x.conds == r.conds { return true }
     }
     false
 }
@@ -300,7 +205,7 @@ fn has_sub(st: ApiState, s: Subscription) -> bool {
 /// Installs declarative alarms/subscriptions into `st`, skipping duplicates and respecting limits.
 pub fn apply_declarative(mut st: ApiState, fc: FileConfig) {
     for i in 0..fc.alarms.len() {
-        if st.alarms.len() < API_MAX_ENTRIES && !has_alarm(st, fc.alarms[i]) {
+        if st.alarms.len() < API_MAX_ENTRIES && !has_alarm(st.alarms, fc.alarms[i]) {
             let a = fc.alarms[i].clone()
             a.id = st.next_id
             st.next_id += 1u64
@@ -308,7 +213,7 @@ pub fn apply_declarative(mut st: ApiState, fc: FileConfig) {
         }
     }
     for i in 0..fc.subs.len() {
-        if st.subs.len() < API_MAX_ENTRIES && !has_sub(st, fc.subs[i]) {
+        if st.subs.len() < API_MAX_ENTRIES && !has_sub(st.subs, fc.subs[i]) {
             let s = fc.subs[i].clone()
             s.id = st.next_id
             st.next_id += 1u64
@@ -318,11 +223,10 @@ pub fn apply_declarative(mut st: ApiState, fc: FileConfig) {
 }
 
 fn esc(s: str) -> str {
-    s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace(";", "%3B").replace("=", "%3D")
+    s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace(";", "%3B").replace("=", "%3D").replace(",", "%2C").replace("|", "%7C")
 }
-
 fn unesc(s: str) -> str {
-    s.replace("%09", "\t").replace("%0A", "\n").replace("%3B", ";").replace("%3D", "=").replace("%25", "%")
+    s.replace("%7C", "|").replace("%2C", ",").replace("%09", "\t").replace("%0A", "\n").replace("%3B", ";").replace("%3D", "=").replace("%25", "%")
 }
 
 fn enc_labels(ls: Vec<MetricLabel>) -> str {
@@ -336,9 +240,7 @@ fn enc_labels(ls: Vec<MetricLabel>) -> str {
 
 fn dec_labels(raw: str) -> Vec<MetricLabel> {
     let out: Vec<MetricLabel> = []
-    if raw.is_empty() {
-        return out
-    }
+    if raw.is_empty() { return out }
     let parts = raw.split(";")
     for i in 0..parts.len() {
         if index_of(parts[i], "=") is .Some(p) {
@@ -348,93 +250,150 @@ fn dec_labels(raw: str) -> Vec<MetricLabel> {
     out
 }
 
-fn declared_alarm(list: Vec<Alarm>, a: Alarm) -> bool {
-    for i in 0..list.len() {
-        let x = list[i]
-        if x.name == a.name && x.gt == a.gt && x.threshold == a.threshold && x.labels == a.labels {
-            return true
-        }
+fn enc_conds(cs: Vec<AdvCond>) -> str {
+    let out = ""
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let s = "${c.name}|${c.op}|${c.threshold}|${c.horizon_s}|${enc_labels(c.labels)}"
+        out = if i == 0u64 { s } else { "${out},${s}" }
     }
-    false
+    out
 }
 
-fn declared_sub(list: Vec<Subscription>, s: Subscription) -> bool {
-    for i in 0..list.len() {
-        if list[i].name == s.name && list[i].labels == s.labels {
-            return true
+fn dec_conds(raw: str) -> Vec<AdvCond> fails { PacemakerError } {
+    if raw.is_empty() { fail bad("corrupt runtime rule: empty conditions") }
+    let parts = raw.split(",")
+    if parts.len() > ADV_MAX_CONDS { fail bad("corrupt runtime rule: too many conditions") }
+    let out: Vec<AdvCond> = []
+    for i in 0..parts.len() {
+        let f = parts[i].split("|")
+        if f.len() != 5u64 || !validate_metric_name(f[0]) || !valid_adv_op(f[1]) {
+            fail bad("corrupt runtime rule condition")
         }
+        let th = std.num.parse_f64(f[2]) catch { _ => fail bad("corrupt runtime rule threshold '${f[2]}'") }
+        let h = std.num.parse_u64(f[3]) catch { _ => fail bad("corrupt runtime rule horizon '${f[3]}'") }
+        if !is_finite(th) || ((f[1] == "runway" || f[1] == "runway_lt") && h == 0u64) {
+            fail bad("corrupt runtime rule threshold/horizon")
+        }
+        out.push(AdvCond { name: f[0].clone(), labels: dec_labels(f[4]), op: f[1].clone(), threshold: th, horizon_s: h })
     }
-    false
+    out
 }
 
-/// Serialises runtime-created alarms/subscriptions (those not declared in `fc`) to a line format.
+/// Serialises runtime-created alarms, subscriptions, and advanced rules to a line format.
 pub fn runtime_encode(st: ApiState, fc: FileConfig) -> str {
     let out = "pacemaker-runtime-v1\n"
     for i in 0..st.alarms.len() {
         let a = st.alarms[i]
-        let declared = declared_alarm(fc.alarms, a)
-        if !declared {
+        if !has_alarm(fc.alarms, a) {
             out.push("A\t${a.name}\t${if a.gt { "gt" } else { "lt" }}\t${a.threshold}\t${enc_labels(a.labels)}\n")
         }
     }
     for i in 0..st.subs.len() {
         let s = st.subs[i]
-        let declared = declared_sub(fc.subs, s)
-        if !declared {
-            out.push("S\t${s.name}\t${enc_labels(s.labels)}\n")
-        }
+        if !has_sub(fc.subs, s) { out.push("S\t${s.name}\t${enc_labels(s.labels)}\n") }
+    }
+    for i in 0..st.adv.rules.len() {
+        let r = st.adv.rules[i]
+        out.push("R\t${esc(r.name)}\t${if r.combine_and { "and" } else { "or" }}\t${r.for_s}\t${enc_conds(r.conds)}\n")
     }
     out
 }
 
-/// Restores runtime alarms/subscriptions from `text` into `st` (assigns fresh ids).
+fn decode_rule(f: Vec<str>) -> AdvRule fails { PacemakerError } {
+    let name = unesc(f[1])
+    if name.is_empty() || (f[2] != "and" && f[2] != "or") { fail bad("corrupt runtime rule header") }
+    let for_s = std.num.parse_u64(f[3]) catch { _ => fail bad("corrupt runtime rule for_s '${f[3]}'") }
+    if for_s > ADV_MAX_FOR_S { fail bad("corrupt runtime rule for_s out of range") }
+    AdvRule { id: 0u64, name: name, conds: dec_conds(f[4])?, combine_and: f[2] == "and", for_s: for_s, firing: false, pending: false, pending_since_ns: 0u64, fingerprint: "" }
+}
+
+/// Restores runtime alarms, subscriptions, and advanced rules from `text` into `st` (assigns fresh ids).
 pub fn runtime_decode_into(mut st: ApiState, text: str) fails { PacemakerError } {
     let lines = text.split("\n")
-    if lines.len() == 0u64 || lines[0] != "pacemaker-runtime-v1" {
-        fail bad("unrecognised runtime state header")
-    }
+    if lines.len() == 0u64 || lines[0] != "pacemaker-runtime-v1" { fail bad("unrecognised runtime state header") }
     let alarms: Vec<Alarm> = []
     let subs: Vec<Subscription> = []
+    let rules: Vec<AdvRule> = []
     for i in 1u64..lines.len() {
-        if lines[i].is_empty() {
-            continue
-        }
+        if lines[i].is_empty() { continue }
         let f = lines[i].split("\t")
         if f.len() == 5u64 && f[0] == "A" && validate_metric_name(f[1]) && (f[2] == "gt" || f[2] == "lt") {
             let th = std.num.parse_f64(f[3]) catch { _ => fail bad("corrupt runtime alarm threshold '${f[3]}'") }
             alarms.push(Alarm { id: 0u64, name: f[1].clone(), labels: dec_labels(f[4]), gt: f[2] == "gt", threshold: th, firing: false })
         } else if f.len() == 3u64 && f[0] == "S" && validate_metric_name(f[1]) {
             subs.push(Subscription { id: 0u64, name: f[1].clone(), labels: dec_labels(f[2]), last_ts: 0u64 })
+        } else if f.len() == 5u64 && f[0] == "R" {
+            rules.push(decode_rule(f)?)
         } else {
             fail bad("corrupt runtime state record at line ${i + 1u64}")
         }
     }
     apply_declarative(mut st, FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: alarms, subs: subs })
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if st.adv.rules.len() < API_MAX_ENTRIES && !has_rule(st.adv.rules, r) {
+            if st.adv.add_rule(st.next_id, r.name, r.conds, r.combine_and, r.for_s) is .Some(_) { st.next_id += 1u64 }
+        }
+    }
 }
 
 /// State file path inside `dir`.
-pub fn runtime_state_path(dir: str) -> str {
-    "${dir}/runtime.state"
+pub fn runtime_state_path(dir: str) -> str { "${dir}/runtime.state" }
+
+fn lstat_opt(path: str, label: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { PacemakerError } {
+    match (try { std.sys.Fs.lstat(path)? }) {
+        .Ok(s) => .Some(s),
+        .Err(e) => if e.kind == .NotFound { .None } else { fail .SinkFailed { reason: "${label} '${path}': ${e}" } },
+    }
 }
 
-/// Atomically persists `text` (from `runtime_encode`) under `dir` (created 0700 if missing; tmp + rename).
+fn check_state_dir(st: std.sys.Stat, dir: str, label: str) fails { PacemakerError } {
+    if st.kind == .Symlink { fail .SinkFailed { reason: "${label} dir '${dir}' must not be a symlink" } }
+    if st.kind != .Dir { fail .SinkFailed { reason: "${label} dir '${dir}' is not a directory" } }
+    if (st.mode & 511u16) != 448u16 {
+        fail .SinkFailed { reason: "${label} dir '${dir}' must have mode 0700" }
+    }
+}
+
+/// Atomically writes `text` to `path` with mode 0600 inside a verified non-symlink 0700 `dir`.
+pub fn state_write_atomic(dir: str, path: str, text: str, label: str) needs { std.sys.Fs } fails { PacemakerError } {
+    let dir_st = match lstat_opt(dir, label)? {
+        .Some(s) => s,
+        .None => {
+            std.sys.Fs.create_dir_mode(dir, 448u32) catch { e => fail .SinkFailed { reason: "${label} dir '${dir}': ${e}" } }
+            std.sys.Fs.lstat(dir) catch { e => fail .SinkFailed { reason: "${label} dir '${dir}': ${e}" } }
+        }
+    }
+    check_state_dir(dir_st, dir, label)?
+    let f = std.sys.AtomicFile.create(path, 384u32) catch { e => fail .SinkFailed { reason: "${label} write: ${e}" } }
+    let wr = try { f.write_all(std.bytes.of_str(text).view_of())? }
+    if wr is .Err(e) {
+        f.abort()
+        fail .SinkFailed { reason: "${label} write: ${e}" }
+    }
+    f.commit_durable(std.os.SyncMode.Ordered) catch { e => fail .SinkFailed { reason: "${label} commit: ${e}" } }
+}
+
+/// Reads `path` inside a verified non-symlink 0700 `dir`; returns `.None` when missing.
+pub fn state_read_text(dir: str, path: str, label: str) -> Option<str> needs { std.sys.Fs } fails { PacemakerError } {
+    let .Some(dir_st) = lstat_opt(dir, label)? else { return .None }
+    check_state_dir(dir_st, dir, label)?
+    let .Some(fst) = lstat_opt(path, label)? else { return .None }
+    if fst.kind == .Symlink || fst.kind != .File {
+        fail .SinkFailed { reason: "${label} path '${path}' must be a regular file" }
+    }
+    .Some(std.sys.Fs.read_text(path) catch { _ => fail .SinkFailed { reason: "${label} read failed: ${path}" } })
+}
+
+/// Atomically persists `text` (from `runtime_encode`) under `dir` with mode 0600 in a non-symlink 0700 dir.
 pub fn runtime_save(dir: str, text: str) needs { std.sys.Fs } fails { PacemakerError } {
-    let ex = std.sys.Fs.exists(dir) catch { _ => false }
-    if !ex {
-        std.sys.Fs.create_dir_mode(dir, 448u32) catch { e => fail .SinkFailed { reason: "runtime state dir '${dir}': ${e}" } }
-    }
-    std.sys.Fs.write_atomic(runtime_state_path(dir), std.bytes.of_str(text).view_of()) catch {
-        e => fail .SinkFailed { reason: "runtime state write: ${e}" }
-    }
+    state_write_atomic(dir, runtime_state_path(dir), text, "runtime state")?
 }
 
-/// Loads persisted runtime alarms/subscriptions from `dir`; a missing file is a no-op.
+/// Loads persisted runtime state from `dir`; a missing dir/file is a no-op.
 pub fn runtime_load(mut st: ApiState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
-    let path = runtime_state_path(dir)
-    let ex = std.sys.Fs.exists(path) catch { _ => false }
-    if !ex {
-        return
+    if state_read_text(dir, runtime_state_path(dir), "runtime state")? is .Some(text) {
+        runtime_decode_into(mut st, text)?
     }
-    let text = std.sys.Fs.read_text(path) catch { _ => fail .SinkFailed { reason: "runtime state read failed: ${path}" } }
-    runtime_decode_into(mut st, text)?
 }

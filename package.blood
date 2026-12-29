@@ -6,7 +6,7 @@ Package {
     entry: "pacemaker.main"
     // `pacemaker mcp` serves MCP over the process stdin/stdout, so the stdio transport needs .Stdio.
     // bandage-ignore-next-line new-access -- MCP stdio transport reads requests from and writes replies to stdout
-    deps: [Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }]
+    deps: [Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "toml", source: .Blood }]
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
 }

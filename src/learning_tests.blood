@@ -95,7 +95,25 @@ test "state encodes/decodes round trip and baseline has EWMA + MAD" {
     assert((try { st2.decode_into("garbage")? }) is .Err(_))
 }
 
-test "baseline persists atomically in 0700 dir and resumes across restart" {
+test "baseline circular ring wraps in O(1) and preserves chronological encode round-trip" {
+    let b = Baseline.new()
+    for i in 1u64..81u64 {
+        b.update(i.to_f64())
+    }
+    assert(b.window.len() == LEARN_WINDOW_CAP)
+    assert(b.write_idx == (80u64 % LEARN_WINDOW_CAP))
+    assert(b.mad_value() > 0.0)
+    let st = LearningState.new(3600u64, 3u64, false)
+    st.mem = b
+    let encoded = st.encode()
+    let st2 = LearningState.new(3600u64, 3u64, false)
+    st2.decode_into(encoded)?
+    assert(st2.mem.window.len() == LEARN_WINDOW_CAP)
+    assert(st2.mem.window[0] == 17.0 && st2.mem.window[63] == 80.0)
+    assert(st2.encode() == encoded)
+}
+
+test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes across restart" {
     provide { std.sys.Host } {
         let dir = "/tmp/pacemaker-learn-${std.sys.Process.pid()}"
         let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
@@ -108,6 +126,8 @@ test "baseline persists atomically in 0700 dir and resumes across restart" {
         assert(leftovers.len() == 1u64)
         let stat = std.sys.Fs.stat(dir) catch { _ => { assert(false); return } }
         assert(stat.mode & 511u16 == 448u16)
+        let fstat = std.sys.Fs.stat(learning_state_path(dir)) catch { _ => { assert(false); return } }
+        assert(fstat.mode & 511u16 == 384u16)
         // "Restart": fresh state loads progress and keeps counting from the persisted start time.
         let st2 = LearningState.new(100u64, 3u64, false)
         st2.load(dir)?

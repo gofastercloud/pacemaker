@@ -26,6 +26,19 @@ test "rejects bad config" {
     assert((try { parse_file_config("[[subscription]]\nname = \"a\"\nzzz = 1")? }) is .Err(_))
     assert((try { parse_file_config("[other]")? }) is .Err(_))
     assert((try { parse_file_config("learn = \"zz\"")? }) is .Err(_))
+    assert((try { parse_file_config("interval_ms = 100\ninterval_ms = 200")? }) is .Err(_))
+    assert((try { parse_file_config("z_threshold = nan")? }) is .Err(_))
+    assert((try { parse_file_config("alarm = \"oops\"")? }) is .Err(_))
+    assert((try { parse_file_config("subscription = 1")? }) is .Err(_))
+}
+
+test "pkg/toml handles literal strings, escapes, multiline arrays, and integer underscores" {
+    let txt = "interval_ms = 1_500\nstate_dir = '/tmp/a # not a comment'\nwatch_procs = [\n  'nginx', # web\n  \"post\\\"gres\",\n]\n\n[[alarm]]\nname = 'host_load_1m'\nop = 'gt'\nthreshold = 4\n"
+    let fc = parse_file_config(txt)?
+    assert(fc.cfg.interval_ms == 1500u64)
+    assert(fc.cfg.state_dir is .Some("/tmp/a # not a comment"))
+    assert(fc.cfg.proc_prefixes.len() == 2u64 && fc.cfg.proc_prefixes[1] == "post\"gres")
+    assert(fc.alarms.len() == 1u64 && fc.alarms[0].threshold == 4.0)
 }
 
 test "empty config yields defaults and CLI flags override file" {
@@ -70,24 +83,64 @@ test "declarative apply is idempotent; runtime entries round-trip and exclude de
     assert(st6.subs.len() == 1u64 && st6.subs[0u64].labels[0u64].key == "a=b;c" && st6.subs[0u64].labels[0u64].value == "x%y=z\tq")
 }
 
-test "runtime state persists atomically in 0700 dir across restart" {
+test "runtime state persists 0600 atomically in verified non-symlink 0700 dir across restart" {
     provide { std.sys.Host } {
-        let dir = "/tmp/pacemaker-rt-${std.sys.Process.pid()}"
+        let pid = std.sys.Process.pid()
+        let dir = "/tmp/pacemaker-rt-${pid}"
+        let bad_dir = "/tmp/pacemaker-rt-bad-${pid}"
+        let sym_dir = "/tmp/pacemaker-rt-sym-${pid}"
         let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+        let _ = std.sys.Fs.remove_tree(bad_dir) catch { _ => () }
+        let _ = std.sys.Fs.remove(sym_dir) catch { _ => () }
         let fc = parse_file_config("")?
         let st = ApiState.new(MetricRegistry.with_defaults())
         let _ = handle_request(mut st, "POST", "/v1/alarms", "name=host_load_1m&op=gt&threshold=3")
-        runtime_save(dir, runtime_encode(st, fc))?
+        let rr = handle_request(mut st, "POST", "/v1/alarms/rules", "name=disk_soon&combine=or&for_s=60&l.host=web&c0=host_load_1m,runway,10,300&c1=host_cpu_busy_pct,gt,90")
+        assert(rr.status == 201u16)
+        let enc = runtime_encode(st, fc)
+        runtime_save(dir, enc)?
         let files = std.sys.Fs.list(dir) catch { _ => Vec.new<std.sys.DirEntry>() }
         assert(files.len() == 1u64)
         let stat = std.sys.Fs.stat(dir) catch { _ => { assert(false); return } }
         assert(stat.mode & 511u16 == 448u16)
+        let fstat = std.sys.Fs.stat(runtime_state_path(dir)) catch { _ => { assert(false); return } }
+        assert(fstat.mode & 511u16 == 384u16)
         let st2 = ApiState.new(MetricRegistry.with_defaults())
         runtime_load(mut st2, dir)?
         assert(st2.alarms.len() == 1u64 && st2.alarms[0].threshold == 3.0)
+        assert(st2.adv.rules.len() == 1u64 && st2.adv.rules[0].name == "disk_soon" && !st2.adv.rules[0].combine_and && st2.adv.rules[0].for_s == 60u64)
+        assert(st2.adv.rules[0].conds.len() == 2u64 && st2.adv.rules[0].conds[0].horizon_s == 300u64 && st2.adv.rules[0].conds[0].labels[0].value == "web")
+        assert(runtime_encode(st2, fc) == enc)
+        // Corrupt R record rejected without mutating state.
+        let st_bad = ApiState.new(MetricRegistry.with_defaults())
+        assert((try { runtime_decode_into(mut st_bad, "pacemaker-runtime-v1\nR\tbad\tand\t5\thost_load_1m|runway|10|0|\n")? }) is .Err(_))
+        assert(st_bad.adv.rules.is_empty())
+        // Symlink dir and non-0700 dir rejected on save and load.
+        std.sys.Fs.symlink(dir, sym_dir) catch { _ => { assert(false); return } }
+        assert((try { runtime_save(sym_dir, enc)? }) is .Err(_))
+        assert((try { runtime_load(mut st2, sym_dir)? }) is .Err(_))
+        std.sys.Fs.create_dir_mode(bad_dir, 493u32) catch { _ => { assert(false); return } }
+        assert((try { runtime_save(bad_dir, enc)? }) is .Err(_))
+        assert((try { runtime_load(mut st2, bad_dir)? }) is .Err(_))
+        // Mode 0000 dir must fail closed (no exemption for mode 0).
+        let zero_dir = "/tmp/pacemaker-rt-zero-${pid}"
+        let _ = std.sys.Fs.remove(zero_dir) catch { _ => () }
+        std.sys.Fs.create_dir_mode(zero_dir, 0u32) catch { _ => { assert(false); return } }
+        assert((try { runtime_save(zero_dir, enc)? }) is .Err(_))
+        assert((try { runtime_load(mut st2, zero_dir)? }) is .Err(_))
+        let _ = std.sys.Fs.remove(zero_dir) catch { _ => () }
+        // Symlink state file rejected on load.
+        let sym_file_dir = "/tmp/pacemaker-rt-sf-${pid}"
+        let _ = std.sys.Fs.remove_tree(sym_file_dir) catch { _ => () }
+        std.sys.Fs.create_dir_mode(sym_file_dir, 448u32) catch { _ => { assert(false); return } }
+        std.sys.Fs.symlink(runtime_state_path(dir), runtime_state_path(sym_file_dir)) catch { _ => { assert(false); return } }
+        assert((try { runtime_load(mut st2, sym_file_dir)? }) is .Err(_))
         let st3 = ApiState.new(MetricRegistry.with_defaults())
-        runtime_load(mut st3, "/tmp/pacemaker-rt-missing-${std.sys.Process.pid()}")?
+        runtime_load(mut st3, "/tmp/pacemaker-rt-missing-${pid}")?
         assert(st3.alarms.is_empty())
+        let _ = std.sys.Fs.remove(sym_dir) catch { _ => () }
+        let _ = std.sys.Fs.remove_tree(bad_dir) catch { _ => () }
+        let _ = std.sys.Fs.remove_tree(sym_file_dir) catch { _ => () }
         let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
     }
 }

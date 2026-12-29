@@ -7,30 +7,36 @@ pub const LEARN_WINDOW_CAP: u64 = 64u64
 /// Persist the baseline every this many samples (and always on maturity).
 pub const LEARN_PERSIST_EVERY: u64 = 30u64
 
-/// Per-metric baseline: Welford mean/variance, EWMA level, and a bounded window for MAD.
+/// Per-metric baseline: Welford mean/variance, EWMA level, and an O(1) circular ring for MAD.
 @derive(Eq, Show)
 pub struct Baseline {
     pub welford: OnlineSeries,
     pub ewma: Ewma,
     pub window: Vec<f64>,
+    pub write_idx: u64,
 }
 
 /// Creates an empty `Baseline`.
 pub fn Baseline.new() -> Baseline {
-    Baseline { welford: OnlineSeries.new(), ewma: Ewma.new(0.1), window: Vec.new<f64>() }
+    Baseline {
+        welford: OnlineSeries.new(),
+        ewma: Ewma.new(0.1),
+        window: Vec.with_capacity<f64>(LEARN_WINDOW_CAP),
+        write_idx: 0u64,
+    }
 }
 
-/// Folds `value` into all three estimators.
+/// Folds `value` into all three estimators in O(1) time.
 pub fn Baseline.update(mut b: Baseline, value: f64) {
     b.welford.update(value)
     b.ewma.update(value)
-    let next = Vec.new<f64>()
-    let start = if b.window.len() >= LEARN_WINDOW_CAP { b.window.len() - LEARN_WINDOW_CAP + 1u64 } else { 0u64 }
-    for i in start..b.window.len() {
-        next.push(b.window[i])
+    if b.window.len() < LEARN_WINDOW_CAP {
+        b.window.push(value)
+        b.write_idx = b.window.len() % LEARN_WINDOW_CAP
+    } else {
+        b.window[b.write_idx] = value
+        b.write_idx = (b.write_idx + 1u64) % LEARN_WINDOW_CAP
     }
-    next.push(value)
-    b.window = next
 }
 
 /// Median absolute deviation of the retained window (0.0 when empty).
@@ -163,8 +169,11 @@ pub fn parse_duration_secs(raw: str) -> u64 fails { PacemakerError } {
 
 priv fn encode_baseline(key: str, b: Baseline) -> str {
     let w = ""
-    for i in 0..b.window.len() {
-        w = if i == 0u64 { "${b.window[i]}" } else { "${w},${b.window[i]}" }
+    let n = b.window.len()
+    let oldest = if n < LEARN_WINDOW_CAP { 0u64 } else { b.write_idx }
+    for i in 0..n {
+        let v = b.window[(oldest + i) % n]
+        w = if i == 0u64 { "${v}" } else { "${w},${v}" }
     }
     "${key}=${b.welford.count};${b.welford.mean};${b.welford.m2};${b.ewma.count};${b.ewma.mean};${b.ewma.var};${w}\n"
 }
@@ -187,9 +196,11 @@ priv fn decode_baseline(v: str) -> Baseline fails { PacemakerError } {
     b.ewma = Ewma { alpha: 0.1, mean: pf(f[4])?, var: pf(f[5])?, count: pu(f[3])? }
     if !f[6].is_empty() {
         let ws = f[6].split(",")
-        for i in 0..ws.len() {
+        let start = if ws.len() > LEARN_WINDOW_CAP { ws.len() - LEARN_WINDOW_CAP } else { 0u64 }
+        for i in start..ws.len() {
             b.window.push(pf(ws[i])?)
         }
+        b.write_idx = b.window.len() % LEARN_WINDOW_CAP
     }
     b
 }
@@ -237,28 +248,14 @@ pub fn learning_state_path(dir: str) -> str {
     "${dir}/learning.state"
 }
 
-/// Atomically persists `st` under `dir` (created 0700 if missing; write-tmp + rename).
+/// Atomically persists `st` under `dir` with mode 0600 inside a verified non-symlink 0700 dir.
 pub fn LearningState.save(st: LearningState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
-    let ex = std.sys.Fs.exists(dir) catch { _ => false }
-    if !ex {
-        std.sys.Fs.create_dir_mode(dir, 448u32) catch {
-            e => fail .SinkFailed { reason: "learning state dir '${dir}': ${e}" }
-        }
-    }
-    std.sys.Fs.write_atomic(learning_state_path(dir), std.bytes.of_str(st.encode()).view_of()) catch {
-        e => fail .SinkFailed { reason: "learning state write: ${e}" }
-    }
+    state_write_atomic(dir, learning_state_path(dir), st.encode(), "learning state")?
 }
 
-/// Loads persisted state from `dir` if present; a missing file is a no-op, a corrupt file is an error.
+/// Loads persisted state from `dir` if present; a missing dir/file is a no-op, a corrupt file is an error.
 pub fn LearningState.load(mut st: LearningState, dir: str) needs { std.sys.Fs } fails { PacemakerError } {
-    let path = learning_state_path(dir)
-    let ex = std.sys.Fs.exists(path) catch { _ => false }
-    if !ex {
-        return
+    if state_read_text(dir, learning_state_path(dir), "learning state")? is .Some(text) {
+        st.decode_into(text)?
     }
-    let text = std.sys.Fs.read_text(path) catch {
-        _ => fail .SinkFailed { reason: "learning state read failed: ${path}" }
-    }
-    st.decode_into(text)?
 }
