@@ -14,12 +14,16 @@ fn series_err(name: str, labels: Vec<MetricLabel>) -> Option<str> {
     .None
 }
 
-fn create_sub(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
-    let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
+fn checked_series(ps: Vec<(str, str)>) -> (str, Vec<MetricLabel>, Option<ApiResponse>) {
+    let .Some(name) = param(ps, "name") else { return ("", [], .Some(err_reply(400u16, "missing name"))) }
     let labels = labels_of(ps)
-    if series_err(name, labels) is .Some(msg) {
-        return err_reply(400u16, msg)
-    }
+    if series_err(name, labels) is .Some(msg) { return ("", [], .Some(err_reply(400u16, msg))) }
+    (name, labels, .None)
+}
+
+fn create_sub(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let (name, labels, bad) = checked_series(ps)
+    if bad is .Some(r) { return r }
     if st.subs.len() >= API_MAX_ENTRIES {
         return err_reply(429u16, "subscription limit reached")
     }
@@ -60,11 +64,22 @@ fn create_alarm(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
 }
 
 fn query(st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
-    let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
-    let labels = labels_of(ps)
-    if series_err(name, labels) is .Some(msg) {
-        return err_reply(400u16, msg)
-    }
+    let (name, labels, bad) = checked_series(ps)
+    if bad is .Some(r) { return r }
+    let dec = st.ingest.auth.check_read_metric(st.ingest.auth.owner_principal(), name)
+    if !dec.ok { return err_reply(dec.status, dec.error) }
+    query_inner(st, ps, name, labels)
+}
+
+fn query_for(mut st: ApiState, ps: Vec<(str, str)>, p: AuthPrincipal) -> ApiResponse {
+    let (name, labels, bad) = checked_series(ps)
+    if bad is .Some(r) { return r }
+    let dec = st.ingest.auth.authorize_read_metric(p, name)
+    if !dec.ok { return err_reply(dec.status, dec.error) }
+    query_inner(st, ps, name, labels)
+}
+
+fn query_inner(st: ApiState, ps: Vec<(str, str)>, name: str, labels: Vec<MetricLabel>) -> ApiResponse {
     let n = 60u64
     if param(ps, "n") is .Some(raw) {
         n = std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid n") }
@@ -72,13 +87,21 @@ fn query(st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
     if n > API_MAX_POINTS {
         n = API_MAX_POINTS
     }
+    let ns = metric_namespace(name)
+    let src = metric_source(name)
     match st.registry.slot_of(name, labels) {
         .None => err_reply(404u16, "unknown series"),
-        .Some(_) => reply(200u16, "{\"name\":${std.json.encode(name)},\"labels\":${labels_json(labels)},\"points\":${points_json(st.registry.recent(name, labels, n))}}")
+        .Some(_) => reply(200u16, "{\"name\":${std.json.encode(name)},\"namespace\":${std.json.encode(ns)},\"source\":\"${src}\",\"labels\":${labels_json(labels)},\"points\":${points_json(st.registry.recent(name, labels, n))}}")
     }
 }
 
 fn ingest_request(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
+    let p = st.ingest.auth.owner_principal()
+    let enforce_ns = st.ingest.auth.enforce_namespace
+    ingest_request_for(mut st, ps, p, enforce_ns)
+}
+
+fn ingest_request_for(mut st: ApiState, ps: Vec<(str, str)>, p: AuthPrincipal, enforce_ns: bool) -> ApiResponse {
     let .Some(name) = param(ps, "name") else { return err_reply(400u16, "missing name") }
     let .Some(val_raw) = param(ps, "value") else { return err_reply(400u16, "missing value") }
     let val = std.num.parse_f64(val_raw) catch { _ => return err_reply(400u16, "invalid value") }
@@ -96,7 +119,7 @@ fn ingest_request(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
     let labels = labels_of(ps)
     let ls = labels_json(labels)
     let sample = IngestSample { name: name.clone(), labels: labels, kind: kind, value: val, ts_ns: ts_ns }
-    let res = st.ingest.ingest(mut st.registry, sample)
+    let res = st.ingest.ingest_with_auth(mut st.registry, sample, p, enforce_ns)
     if !res.accepted {
         return err_reply(res.status, res.error)
     }
@@ -104,7 +127,59 @@ fn ingest_request(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
     if has_anomaly {
         push_anomaly(mut st, "{\"type\":\"ingest_anomaly\",\"name\":${std.json.encode(name)},\"labels\":${ls},\"ts\":${ts_ns},\"value\":${val}}")
     }
-    reply(res.status, "{\"accepted\":true,\"name\":${std.json.encode(name)},\"type\":\"${kind.as_str()}\",\"value\":${val},\"ts\":${ts_ns},\"anomaly\":${has_anomaly}}")
+    let ns = metric_namespace(name)
+    reply(res.status, "{\"accepted\":true,\"name\":${std.json.encode(name)},\"namespace\":${std.json.encode(ns)},\"source\":\"custom\",\"type\":\"${kind.as_str()}\",\"value\":${val},\"ts\":${ts_ns},\"anomaly\":${has_anomaly}}")
+}
+
+fn metric_entry_json(reg: MetricRegistry, name: str) -> str {
+    let (series, keys) = match reg.schema_of(name) {
+        .Some(sc) => (sc.series_count, std.json.encode(sc.label_keys)),
+        .None => (0u64, "[]"),
+    }
+    "{\"name\":${std.json.encode(name)},\"namespace\":${std.json.encode(metric_namespace(name))},\"source\":\"${metric_source(name)}\",\"series\":${series},\"label_keys\":${keys}}"
+}
+
+fn metrics_json_for(reg: MetricRegistry, p: AuthPrincipal, ns_filter: Option<str>) -> str {
+    let names = reg.metric_names()
+    let s = "{\"metrics\":["
+    let first = true
+    for i in 0..names.len() {
+        if !metric_visible_to(names[i], p, ns_filter) { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push(metric_entry_json(reg, names[i]))
+    }
+    s.push("]}")
+    s
+}
+
+/// Authenticated router enforcing namespace isolation, scope checks, and `?namespace=` filtering
+/// on `POST /v1/ingest`, `GET /v1/metrics`, `GET /v1/query`, and `GET /metrics`.
+pub fn handle_request_authed(mut st: ApiState, method: str, target: str, body: str, p: AuthPrincipal) -> ApiResponse {
+    let pq = target.split("?")
+    let path = pq[0].clone()
+    let ps: Vec<(str, str)> = []
+    if pq.len() > 1u64 {
+        let q = pq[1].clone()
+        for i in 2..pq.len() { q.push("?"); q.push(pq[i]) }
+        if parse_params_into(mut ps, q) is .Some(err) { return err_reply(400u16, err) }
+    }
+    if parse_params_into(mut ps, body) is .Some(err) { return err_reply(400u16, err) }
+    if method == "POST" && path == "/v1/ingest" { return ingest_request_for(mut st, ps, p, true) }
+    if method == "GET" && path == "/v1/metrics" {
+        let ns_f = param(ps, "namespace")
+        let dec = authorize_read_ns(mut st.ingest.auth.denied, p, ns_f)
+        if !dec.ok { return err_reply(dec.status, dec.error) }
+        return reply(200u16, metrics_json_for(st.registry, p, ns_f))
+    }
+    if method == "GET" && path == "/v1/query" { return query_for(mut st, ps, p) }
+    if method == "GET" && path == "/metrics" {
+        let ns_f = param(ps, "namespace")
+        let dec = authorize_read_ns(mut st.ingest.auth.denied, p, ns_f)
+        if !dec.ok { return err_reply(dec.status, dec.error) }
+        return reply(200u16, st.ingest.render_prometheus_for(p, ns_f))
+    }
+    handle_request(mut st, method, target, body)
 }
 
 fn parse_cond(raw: str) -> Option<AdvCond> {

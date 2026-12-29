@@ -9,7 +9,7 @@ pub fn main() -> u8 {
     if argv.len() > 0u64 && is_cli_verb(argv[0]) {
         return provide { std.sys.Host } { cli_main(argv) }
     }
-    let fcfg = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [] }
+    let fcfg = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
     let parsed = provide { std.sys.Host } {
         let raw_args = std.os.args()
         if find_config_path(raw_args.view_of()) is .Some(path) {
@@ -71,6 +71,7 @@ pub fn main() -> u8 {
                 let gate = DaemonLoopGate.new(state)
                 let saved = runtime_encode(state, fcfg)
                 let my_uid = current_uid()
+                configure_daemon_auth(mut engine, mut state, fcfg, .Some(my_uid))
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
                 let slice = std.time.millis(100i64)
                 while true {

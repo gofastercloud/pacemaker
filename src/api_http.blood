@@ -109,17 +109,73 @@ pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServ
     srv
 }
 
+fn auth_err_resp(status: u16, msg: str) -> str {
+    format_http_response(ApiResponse { status: status, body: "{\"error\":${std.json.encode(msg)}}" })
+}
+
+fn is_public_http_path(method: str, path: str) -> bool {
+    method == "GET" && (path == "/healthz" || is_webui_path(path))
+}
+
+fn resolve_conn_principal(
+    mut st: ApiState,
+    head_bytes: [u8],
+    method: str,
+    path: str,
+    is_http: bool,
+    peer_uid: Option<u32>,
+) -> (Option<AuthPrincipal>, u16, str) {
+    if is_http {
+        if is_public_http_path(method, path) {
+            return (.Some(AuthPrincipal.loopback_default_read()), 200u16, "")
+        }
+        return st.ingest.auth.authenticate_http(head_bytes, method == "GET" && path == "/metrics")
+    }
+    if peer_uid is .Some(uid) {
+        return st.ingest.auth.authenticate_uds(uid)
+    }
+    let p = st.ingest.auth.owner_principal()
+    if p.authenticated { (.Some(p), 200u16, "") } else { st.ingest.auth.denied.inc(AUTH_DENY_MISSING); (.None, 401u16, "authentication required") }
+}
+
+fn serve_sse_conn(
+    mut st: ApiState,
+    mut srv: ApiServer,
+    move fd: std.os.Fd,
+    target: str,
+    p: AuthPrincipal,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let ns_f = target_query_param(target, "namespace")
+    let dec = authorize_read_ns(mut st.ingest.auth.denied, p, ns_f)
+    if !dec.ok {
+        send_resp_and_close(move fd, auth_err_resp(dec.status, dec.error))
+        return
+    }
+    if srv.sse.len() >= API_MAX_SSE {
+        send_resp_and_close(move fd, auth_err_resp(429u16, "sse limit"))
+        return
+    }
+    let wr = send_all_fd(fd, sse_header(), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+    if wr is .Complete { written: _ } {
+        let raw_fd = std.os.into_raw(move fd)
+        srv.sse.push(raw_fd)
+        st.ingest.auth.register_sse(raw_fd, p, ns_f)
+    } else {
+        close_quiet(move fd)
+    }
+}
+
 fn serve_conn_with_guard(
     mut st: ApiState,
     mut srv: ApiServer,
     move fd: std.os.Fd,
     is_http: bool,
     expected_port: Option<u16>,
+    peer_uid: Option<u32>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
     if is_http && expected_port is .None {
-        let resp = format_http_response(ApiResponse { status: 403u16, body: "{\"error\":\"loopback port unavailable\"}" })
-        send_resp_and_close(move fd, resp)
+        send_resp_and_close(move fd, auth_err_resp(403u16, "loopback port unavailable"))
         return
     }
     let read_res = api_read_request(fd, API_MAX_REQUEST, METRICS_READ_DEADLINE_NS, METRICS_READ_MAX_POLLS)
@@ -127,53 +183,49 @@ fn serve_conn_with_guard(
         .Complete { raw, head_end, content_length } => {
             let head_bytes = raw.view_of()[0u64..(head_end - 4u64)]
             let .Some((method, target, _cl)) = parse_head_meta(head_bytes) else {
-                send_resp_and_close(move fd, format_http_response(ApiResponse { status: 400u16, body: "{\"error\":\"bad request\"}" }))
+                send_resp_and_close(move fd, auth_err_resp(400u16, "bad request"))
                 return
             }
+            let path = target.split("?")[0].clone()
             if is_http {
-                let path = target.split("?")[0].clone()
                 if check_loopback_csrf(head_bytes, method, path, expected_port) is .Some(reason) {
-                    send_resp_and_close(move fd, format_http_response(ApiResponse { status: 403u16, body: "{\"error\":${std.json.encode(reason)}}" }))
+                    send_resp_and_close(move fd, auth_err_resp(403u16, reason))
                     return
                 }
             }
-            if method == "GET" && target == "/v1/events" {
-                if srv.sse.len() < API_MAX_SSE {
-                    let wr = send_all_fd(fd, sse_header(), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
-                    if wr is .Complete { written: _ } {
-                        srv.sse.push(std.os.into_raw(move fd))
-                    } else {
-                        close_quiet(move fd)
-                    }
-                    return
-                }
-                format_http_response(ApiResponse { status: 429u16, body: "{\"error\":\"sse limit\"}" })
-            } else {
-                let body = std.text.from_utf8_lossy(raw.view_of()[head_end..(head_end + content_length)])
-                format_http_response(handle_request(mut st, method, target, body))
+            let (p_opt, a_status, a_err) = resolve_conn_principal(mut st, head_bytes, method, path, is_http, peer_uid)
+            let .Some(principal) = p_opt else {
+                send_resp_and_close(move fd, auth_err_resp(a_status, a_err))
+                return
             }
+            if method == "GET" && path == "/v1/events" {
+                serve_sse_conn(mut st, mut srv, move fd, target, principal)
+                return
+            }
+            let body = std.text.from_utf8_lossy(raw.view_of()[head_end..(head_end + content_length)])
+            format_http_response(handle_request_authed(mut st, method, target, body, principal))
         }
-        .TooLarge => format_http_response(ApiResponse { status: 413u16, body: "{\"error\":\"request too large\"}" }),
-        .BadRequest => format_http_response(ApiResponse { status: 400u16, body: "{\"error\":\"bad request\"}" }),
+        .TooLarge => auth_err_resp(413u16, "request too large"),
+        .BadRequest => auth_err_resp(400u16, "bad request"),
         .Timeout => { close_quiet(move fd); return },
         .Closed => { close_quiet(move fd); return },
     }
     send_resp_and_close(move fd, resp)
 }
 
-/// Reads one loopback HTTP request from `fd` enforcing Host/Origin/Sec-Fetch-Site CSRF checks (fails closed if port is `.None`).
+/// Reads one loopback HTTP request from `fd` enforcing Host/Origin/Sec-Fetch-Site CSRF and Bearer auth checks.
 pub fn serve_http_conn(
     mut st: ApiState,
     mut srv: ApiServer,
     move fd: std.os.Fd,
     expected_port: Option<u16>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    serve_conn_with_guard(mut st, mut srv, move fd, true, expected_port)
+    serve_conn_with_guard(mut st, mut srv, move fd, true, expected_port, .None)
 }
 
 /// Reads one request from `fd` (UDS transport), routes it, replies, closes (SSE `GET /v1/events` is retained in `srv.sse`).
 pub fn serve_conn(mut st: ApiState, mut srv: ApiServer, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    serve_conn_with_guard(mut st, mut srv, move fd, false, .None)
+    serve_conn_with_guard(mut st, mut srv, move fd, false, .None, .None)
 }
 
 fn accept_some(
@@ -192,6 +244,7 @@ fn accept_some(
                 return
             }
         }
+        let peer_uid_opt: Option<u32> = .None
         if check_uid is .Some(uid) {
             if uid == API_INVALID_UID {
                 close_quiet(move c)
@@ -207,8 +260,9 @@ fn accept_some(
                 close_quiet(move c)
                 continue
             }
+            peer_uid_opt = .Some(peer.uid())
         }
-        serve_conn_with_guard(mut st, mut srv, c, is_http, expected_port)
+        serve_conn_with_guard(mut st, mut srv, c, is_http, expected_port, peer_uid_opt)
     }
     let _ = std.os.into_raw(move listener)
 }
@@ -229,8 +283,13 @@ pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs {
     }
     let alive: Vec<i32> = []
     for i in 0..srv.sse.len() {
-        let fd = std.os.from_raw(srv.sse[i])
+        let raw_fd = srv.sse[i]
+        let scope = st.ingest.auth.sse_scope_of(raw_fd)
+        let fd = std.os.from_raw(raw_fd)
         let ok = for j in 0..evs.len() {
+            if !event_visible_to(evs[j], scope.principal, scope.ns_filter) {
+                continue
+            }
             let wr = send_all_fd(fd, sse_frame(evs[j]), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
             if !(wr is .Complete { written: _ }) {
                 break false
@@ -244,6 +303,7 @@ pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs {
             close_quiet(move fd)
         }
     }
+    st.ingest.auth.prune_sse(alive.clone())
     srv.sse = alive
 }
 

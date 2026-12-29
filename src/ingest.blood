@@ -115,6 +115,7 @@ pub struct IngestEngine {
     pub anomalies_total: u64,
     pub default_ts_ns: u64,
     pub extra_prom: str,
+    pub auth: IngestAuth,
 }
 
 /// Creates a new `IngestEngine` capped at `max_series` distinct series.
@@ -133,6 +134,7 @@ pub fn IngestEngine.new(max_series: u64) -> IngestEngine {
         anomalies_total: 0u64,
         default_ts_ns: 0u64,
         extra_prom: "",
+        auth: IngestAuth.new(),
     }
 }
 
@@ -274,6 +276,17 @@ pub fn IngestEngine.ingest(
     mut reg: MetricRegistry,
     sample: IngestSample,
 ) -> IngestResult {
+    eng.ingest_with_auth(mut reg, sample, eng.auth.owner_principal(), true)
+}
+
+/// Like `ingest`, checking namespace/prefix/scope policy against `principal`.
+pub fn IngestEngine.ingest_with_auth(
+    mut eng: IngestEngine,
+    mut reg: MetricRegistry,
+    sample: IngestSample,
+    principal: AuthPrincipal,
+    enforce_ns: bool,
+) -> IngestResult {
     if !is_finite_f64(sample.value) {
         return reject(mut eng, 400u16, "non-finite value")
     }
@@ -290,6 +303,10 @@ pub fn IngestEngine.ingest(
             return reject(mut eng, 400u16, msg)
         }
     }
+    let dec = eng.auth.authorize_ingest(principal, sample.name, enforce_ns)
+    if !dec.ok {
+        return reject(mut eng, dec.status, dec.error)
+    }
     let key = format_series_key(sample.name, sorted.view_of())
     let existing = eng.series_index.lookup(key.clone())
     match existing {
@@ -304,6 +321,9 @@ pub fn IngestEngine.ingest(
         .None => {
             if eng.states.len() >= eng.max_series {
                 return reject(mut eng, 429u16, "series limit reached")
+            }
+            if !dec.ns.is_empty() && eng.auth.ns_count(dec.ns) >= eng.auth.max_series_for(dec.ns) {
+                return reject(mut eng, 429u16, "namespace series limit reached")
             }
         }
     }
@@ -333,6 +353,7 @@ pub fn IngestEngine.ingest(
                 window_idx: 0u64,
             })
             eng.series_index.insert(key, idx)
+            if !dec.ns.is_empty() { eng.auth.inc_ns_series(dec.ns) }
             idx
         }
     }
@@ -384,5 +405,11 @@ pub fn IngestEngine.render_prometheus(eng: IngestEngine) -> str {
     out.push("# HELP pacemaker_ingest_rejected_total Total rejected external metric samples.\n# TYPE pacemaker_ingest_rejected_total counter\npacemaker_ingest_rejected_total ${eng.rejected_total}\n")
     out.push("# HELP pacemaker_ingest_anomalies_total Total anomalies detected on external metrics.\n# TYPE pacemaker_ingest_anomalies_total counter\npacemaker_ingest_anomalies_total ${eng.anomalies_total}\n")
     out.push("# HELP pacemaker_ingest_series Number of active external metric series.\n# TYPE pacemaker_ingest_series gauge\npacemaker_ingest_series ${eng.states.len()}\n")
+    out.push(eng.auth.denied.render_prometheus())
     out
+}
+
+/// Renders Prometheus exposition filtered to metrics visible to `p` and optional `ns_filter`.
+pub fn IngestEngine.render_prometheus_for(eng: IngestEngine, p: AuthPrincipal, ns_filter: Option<str>) -> str {
+    filter_prom_blocks(eng.render_prometheus(), p, ns_filter)
 }

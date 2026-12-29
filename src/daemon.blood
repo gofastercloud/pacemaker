@@ -23,6 +23,7 @@ pub struct PacemakerEngine {
     pub learning_loaded: bool,
     pub learning_persisted: u64,
     pub metrics_bind: Option<str>,
+    pub metrics_auth: MetricsAuthState,
 }
 
 /// Creates a new `PacemakerEngine` for `cfg`.
@@ -39,6 +40,7 @@ pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
         learning_loaded: false,
         learning_persisted: 0u64,
         metrics_bind: .None,
+        metrics_auth: MetricsAuthState.new(),
     }
 }
 
@@ -83,6 +85,11 @@ pub fn PacemakerEngine.init_metrics(
     let srv_opt = MetricsServer.from_env()?
     if srv_opt is .None && engine.metrics_bind is .Some(addr) {
         srv_opt = .Some(MetricsServer.bind(addr)?)
+    }
+    if srv_opt is .Some(ms) {
+        let m = ms.clone()
+        m.auth = engine.metrics_auth.clone()
+        srv_opt = .Some(m)
     }
     engine.metrics_server = srv_opt
     engine.metrics_init = true

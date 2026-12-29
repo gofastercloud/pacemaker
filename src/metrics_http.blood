@@ -250,20 +250,37 @@ pub fn parse_metrics_request_line(head: str) -> Option<(str, str)> {
 
 /// Routes a parsed HTTP header block to `/metrics`, `/healthz`, or an error response.
 pub fn route_metrics_request(head: str, exp: MetricsExporter, scrapes_total: u64, platform: str) -> MetricsHttpResponse {
+    let auth = MetricsAuthState.new()
+    route_metrics_request_authed(head, exp, scrapes_total, platform, mut auth)
+}
+
+/// Like `route_metrics_request`, enforcing AuthN/AuthZ and `?namespace=` filtering when grants exist.
+pub fn route_metrics_request_authed(head: str, exp: MetricsExporter, scrapes_total: u64, platform: str, mut auth: MetricsAuthState) -> MetricsHttpResponse {
     let plain = "text/plain; charset=utf-8"
     let .Some((method, path)) = parse_metrics_request_line(head) else {
         return MetricsHttpResponse { status: 400u16, content_type: plain, body: "bad request\n", is_metrics_scrape: false }
     }
+    let target = head.split("\r\n")[0].split(" ")[1].clone()
     if path == "/metrics" {
-        if method == "GET" {
-            return MetricsHttpResponse {
-                status: 200u16,
-                content_type: "text/plain; version=0.0.4; charset=utf-8",
-                body: exp.render_for_scrape(platform, scrapes_total + 1u64),
-                is_metrics_scrape: true,
-            }
+        if method != "GET" {
+            return MetricsHttpResponse { status: 405u16, content_type: plain, body: "method not allowed\n", is_metrics_scrape: false }
         }
-        return MetricsHttpResponse { status: 405u16, content_type: plain, body: "method not allowed\n", is_metrics_scrape: false }
+        let (p_opt, st_code, err) = auth.authenticate_http(std.bytes.of_str(head).view_of())
+        let .Some(p) = p_opt else {
+            return MetricsHttpResponse { status: st_code, content_type: plain, body: "${err}\n", is_metrics_scrape: false }
+        }
+        let ns_f = target_query_param(target, "namespace")
+        let dec = authorize_read_ns(mut auth.denied, p, ns_f)
+        if !dec.ok {
+            return MetricsHttpResponse { status: dec.status, content_type: plain, body: "${dec.error}\n", is_metrics_scrape: false }
+        }
+        let raw_body = "${exp.render_for_scrape(platform, scrapes_total + 1u64)}${auth.denied.render_prometheus()}"
+        return MetricsHttpResponse {
+            status: 200u16,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: filter_prom_blocks(raw_body, p, ns_f),
+            is_metrics_scrape: true,
+        }
     }
     if path == "/healthz" {
         if method == "GET" {
@@ -284,6 +301,8 @@ pub struct MetricsServer {
     pub errors_total: u64,
     /// Platform series (GPU, cgroup, host pressure) rendered at the most recent accepted client.
     pub platform: str,
+    /// Namespace/auth state for loopback `GET /metrics`.
+    pub auth: MetricsAuthState,
 }
 
 fn close_metrics_fd(move fd: std.os.Fd) needs { std.sys.Net } {
@@ -309,6 +328,7 @@ pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fail
         scrapes_total: 0u64,
         errors_total: 0u64,
         platform: "",
+        auth: MetricsAuthState.new(),
     }
 }
 
@@ -335,7 +355,7 @@ pub fn MetricsServer.serve_conn(
     }
     let head_res = recv_http_head_fd(fd, METRICS_MAX_HEADER_BYTES, METRICS_READ_DEADLINE_NS, METRICS_READ_MAX_POLLS)
     let resp = match head_res {
-        .Complete { head } => route_metrics_request(head, exp, srv.scrapes_total, srv.platform),
+        .Complete { head } => route_metrics_request_authed(head, exp, srv.scrapes_total, srv.platform, mut srv.auth),
         .TooLarge => MetricsHttpResponse { status: 400u16, content_type: "text/plain; charset=utf-8", body: "request header too large\n", is_metrics_scrape: false },
         .Timeout => { srv.errors_total += 1u64; close_metrics_fd(move fd); return false }
         .Closed => { close_metrics_fd(move fd); return false }

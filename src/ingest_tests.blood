@@ -10,10 +10,10 @@ test "ingest validates names, labels, values, types, and mismatches" {
         assert(!r.accepted && r.status == 400u16)
     }
     let dup: Vec<MetricLabel> = [MetricLabel { key: "k", value: "a" }, MetricLabel { key: "k", value: "b" }]
-    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: dup, kind: .Gauge, value: 1.0, ts_ns: 1u64 }).status == 400u16)
-    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: [], kind: .Gauge, value: 0.0 / 0.0, ts_ns: 1u64 }).status == 400u16)
-    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: [], kind: .Gauge, value: 1.0 / 0.0, ts_ns: 1u64 }).status == 400u16)
-    assert(eng.ingest(mut reg, IngestSample { name: "m_ok", labels: [], kind: .Counter, value: -1.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "app_ok", labels: dup, kind: .Gauge, value: 1.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "app_ok", labels: [], kind: .Gauge, value: 0.0 / 0.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "app_ok", labels: [], kind: .Gauge, value: 1.0 / 0.0, ts_ns: 1u64 }).status == 400u16)
+    assert(eng.ingest(mut reg, IngestSample { name: "app_ok", labels: [], kind: .Counter, value: -1.0, ts_ns: 1u64 }).status == 400u16)
 
     let ok = eng.ingest(mut reg, IngestSample { name: "app_qps", labels: [], kind: .Gauge, value: 42.0, ts_ns: 10u64 })
     assert(ok.accepted && ok.status == 200u16)
@@ -147,16 +147,16 @@ test "ingest defaults ts_ns == 0 to default_ts_ns and std.sys.Clock.now()" {
     let eng = IngestEngine.with_defaults()
     eng.default_ts_ns = 777u64
     let reg = MetricRegistry.with_defaults()
-    assert(eng.ingest(mut reg, IngestSample { name: "g_def", labels: [], kind: .Gauge, value: 1.0, ts_ns: 0u64 }).accepted)
-    assert(eng.ingest(mut reg, IngestSample { name: "g_def", labels: [], kind: .Gauge, value: 2.0, ts_ns: 42u64 }).accepted)
-    let pts = reg.recent("g_def", [], 2u64)
+    assert(eng.ingest(mut reg, IngestSample { name: "app_def", labels: [], kind: .Gauge, value: 1.0, ts_ns: 0u64 }).accepted)
+    assert(eng.ingest(mut reg, IngestSample { name: "app_def", labels: [], kind: .Gauge, value: 2.0, ts_ns: 42u64 }).accepted)
+    let pts = reg.recent("app_def", [], 2u64)
     assert(pts.len() == 2u64 && pts[0].ts_ns == 777u64 && pts[1].ts_ns == 42u64)
 
     provide { std.sys.Host } {
         let eng2 = IngestEngine.with_defaults()
         let reg2 = MetricRegistry.with_defaults()
-        assert(eng2.ingest_with_clock(mut reg2, IngestSample { name: "g_clk", labels: [], kind: .Gauge, value: 5.0, ts_ns: 0u64 }).accepted)
-        let clk_pts = reg2.recent("g_clk", [], 1u64)
+        assert(eng2.ingest_with_clock(mut reg2, IngestSample { name: "app_clk", labels: [], kind: .Gauge, value: 5.0, ts_ns: 0u64 }).accepted)
+        let clk_pts = reg2.recent("app_clk", [], 1u64)
         assert(clk_pts.len() == 1u64 && clk_pts[0].ts_ns > 0u64)
     }
 }

@@ -1,0 +1,336 @@
+/// Pure SHA-256, constant-time compare, auth header parsing, principals, and filter helpers.
+/// Zero IO, zero external dependencies, zero plaintext credential persistence or logging.
+namespace pacemaker
+
+const U32_MASK: u64 = 4294967295u64
+const HEX_DIGITS: str = "0123456789abcdef"
+
+fn rotr32(x: u64, n: u64) -> u64 { ((x >> n) | (x << (32u64 - n))) & U32_MASK }
+fn add32(a: u64, b: u64) -> u64 { (a + b) & U32_MASK }
+
+fn push_be32(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24u64) & 255u64).to_u8())
+    out.push(((v >> 16u64) & 255u64).to_u8())
+    out.push(((v >> 8u64) & 255u64).to_u8())
+    out.push((v & 255u64).to_u8())
+}
+
+fn read_be32(buf: [u8], off: u64) -> u64 {
+    ((buf[off].to_u64() << 24u64) | (buf[off + 1u64].to_u64() << 16u64)
+        | (buf[off + 2u64].to_u64() << 8u64) | buf[off + 3u64].to_u64()) & U32_MASK
+}
+
+fn sha256_k() -> Vec<u64> {
+    [
+        1116352408u64, 1899447441u64, 3049323471u64, 3921009573u64,
+        961987163u64, 1508970993u64, 2453635748u64, 2870763221u64,
+        3624381080u64, 310598401u64, 607225278u64, 1426881987u64,
+        1925078388u64, 2162078206u64, 2614888103u64, 3248222580u64,
+        3835390401u64, 4022224774u64, 264347078u64, 604807628u64,
+        770255983u64, 1249150122u64, 1555081692u64, 1996064986u64,
+        2554220882u64, 2821834349u64, 2952996808u64, 3210313671u64,
+        3336571891u64, 3584528711u64, 113926993u64, 338241895u64,
+        666307205u64, 773529912u64, 1294757372u64, 1396182291u64,
+        1695183700u64, 1986661051u64, 2177026350u64, 2456956037u64,
+        2730485921u64, 2820302411u64, 3259730800u64, 3345764771u64,
+        3516065817u64, 3600352804u64, 4094571909u64, 275423344u64,
+        430227734u64, 506948616u64, 659060556u64, 883997877u64,
+        958139571u64, 1322822218u64, 1537002063u64, 1747873779u64,
+        1955562222u64, 2024104815u64, 2227730452u64, 2361852424u64,
+        2428436474u64, 2756734187u64, 3204031479u64, 3329325298u64,
+    ]
+}
+
+fn sha256_pad(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..data.len() { out.push(data[i]) }
+    let bit_len = data.len() * 8u64
+    out.push(128u8)
+    while (out.len() % 64u64) != 56u64 { out.push(0u8) }
+    push_be32(mut out, (bit_len >> 32u64) & U32_MASK)
+    push_be32(mut out, bit_len & U32_MASK)
+    out
+}
+
+fn sha256_compress(mut h: Vec<u64>, k: Vec<u64>, blk: [u8], off: u64) {
+    let w: Vec<u64> = []
+    for i in 0..16u64 { w.push(read_be32(blk, off + i * 4u64)) }
+    for i in 16u64..64u64 {
+        let s0 = rotr32(w[i - 15u64], 7u64) ^ rotr32(w[i - 15u64], 18u64) ^ (w[i - 15u64] >> 3u64)
+        let s1 = rotr32(w[i - 2u64], 17u64) ^ rotr32(w[i - 2u64], 19u64) ^ (w[i - 2u64] >> 10u64)
+        w.push(add32(add32(w[i - 16u64], s0), add32(w[i - 7u64], s1)))
+    }
+    let a = h[0]; let b = h[1]; let c = h[2]; let d = h[3]
+    let e = h[4]; let f = h[5]; let g = h[6]; let hh = h[7]
+    for i in 0..64u64 {
+        let big_s1 = rotr32(e, 6u64) ^ rotr32(e, 11u64) ^ rotr32(e, 25u64)
+        let ch = (e & f) ^ ((e ^ U32_MASK) & g)
+        let t1 = add32(add32(add32(hh, big_s1), ch), add32(k[i], w[i]))
+        let big_s0 = rotr32(a, 2u64) ^ rotr32(a, 13u64) ^ rotr32(a, 22u64)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = add32(big_s0, maj)
+        hh = g; g = f; f = e; e = add32(d, t1)
+        d = c; c = b; b = a; a = add32(t1, t2)
+    }
+    h[0] = add32(h[0], a); h[1] = add32(h[1], b); h[2] = add32(h[2], c); h[3] = add32(h[3], d)
+    h[4] = add32(h[4], e); h[5] = add32(h[5], f); h[6] = add32(h[6], g); h[7] = add32(h[7], hh)
+}
+
+/// Computes FIPS 180-4 SHA-256 digest (32 raw bytes).
+pub fn sha256_bytes(data: [u8]) -> Vec<u8> {
+    let h: Vec<u64> = [
+        1779033703u64, 3144134277u64, 1013904242u64, 2773480762u64,
+        1359893119u64, 2600822924u64, 528734635u64, 1541459225u64,
+    ]
+    let k = sha256_k()
+    let padded = sha256_pad(data)
+    let view = padded.view_of()
+    let off = 0u64
+    while off < view.len() {
+        sha256_compress(mut h, k, view, off)
+        off += 64u64
+    }
+    let out: Vec<u8> = []
+    for i in 0..8u64 { push_be32(mut out, h[i]) }
+    out
+}
+
+/// Encodes raw bytes as lowercase hexadecimal.
+pub fn bytes_to_hex(bs: [u8]) -> str {
+    let out = ""
+    for i in 0..bs.len() {
+        let hi = (bs[i] >> 4u8).to_u64()
+        let lo = (bs[i] & 15u8).to_u64()
+        out.push(HEX_DIGITS[hi..hi + 1u64])
+        out.push(HEX_DIGITS[lo..lo + 1u64])
+    }
+    out
+}
+
+/// Computes lowercase 64-character SHA-256 hex digest of `input`.
+pub fn sha256_hex(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let digest = sha256_bytes(raw.view_of())
+    bytes_to_hex(digest.view_of())
+}
+
+/// Constant-time comparison over equal-length byte strings (never short-circuits on mismatch).
+pub fn const_time_eq_str(a: str, b: str) -> bool {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ba.len() != bb.len() { return false }
+    let diff = 0u8
+    for i in 0..ba.len() { diff = diff | (ba[i] ^ bb[i]) }
+    diff == 0u8
+}
+
+/// Returns `true` when `s` is a valid 64-character ASCII hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.len() != 64u64 { return false }
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parsed HTTP `Authorization` header state (never stores plaintext after hashing).
+@derive(Eq, Show)
+pub enum AuthHeaderState {
+    Missing,
+    Malformed,
+    HasCredential { digest_hex: str },
+}
+
+fn has_ascii_ws(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        if bs[i] <= 32u8 || bs[i] == 127u8 { return true }
+    }
+    false
+}
+
+/// Extracts and immediately SHA-256 hashes an HTTP `Authorization` credential from request header bytes.
+/// Rejects duplicate or malformed `Authorization` headers; never returns the plaintext value.
+pub fn parse_auth_header_digest(head_bytes: [u8]) -> AuthHeaderState {
+    let lines = std.text.from_utf8_lossy(head_bytes).split("\r\n")
+    let found: Option<str> = .None
+    for i in 1..lines.len() {
+        let kv = lines[i].split(":")
+        if kv.len() < 2u64 || kv[0].trim().lower() != "authorization" { continue }
+        if found is .Some(_) { return .Malformed }
+        let val = kv[1].clone()
+        for j in 2..kv.len() { val.push(":"); val.push(kv[j]) }
+        found = .Some(val.trim().clone())
+    }
+    let .Some(raw) = found else { return .Missing }
+    if raw.len() <= 7u64 || raw[0u64..7u64].lower() != "bearer " { return .Malformed }
+    let cred = raw[7u64..raw.len()].trim()
+    if cred.is_empty() || has_ascii_ws(cred) { return .Malformed }
+    .HasCredential { digest_hex: sha256_hex(cred) }
+}
+
+/// Authenticated caller principal (scopes and namespaces only; never credentials).
+@derive(Eq, Show)
+pub struct AuthPrincipal {
+    pub authenticated: bool,
+    pub all_access: bool,
+    pub can_read: bool,
+    pub can_write: bool,
+    pub namespaces: Vec<str>,
+    pub is_owner_uds: bool,
+}
+
+/// Unauthenticated principal with zero privileges.
+pub fn AuthPrincipal.anonymous() -> AuthPrincipal {
+    AuthPrincipal { authenticated: false, all_access: false, can_read: false, can_write: false, namespaces: [], is_owner_uds: false }
+}
+
+/// Explicit all-access principal granted to daemon owner UID on UDS when zero grants exist.
+pub fn AuthPrincipal.owner_all_access() -> AuthPrincipal {
+    AuthPrincipal { authenticated: true, all_access: true, can_read: true, can_write: true, namespaces: [], is_owner_uds: true }
+}
+
+/// Read-only principal for unauthenticated loopback `GET /metrics` when zero grants exist.
+pub fn AuthPrincipal.loopback_default_read() -> AuthPrincipal {
+    AuthPrincipal { authenticated: true, all_access: true, can_read: true, can_write: false, namespaces: [], is_owner_uds: false }
+}
+
+/// True when `p` may write to custom namespace `ns`.
+pub fn AuthPrincipal.allows_write(p: AuthPrincipal, ns: str) -> bool {
+    p.authenticated && (p.all_access || (p.can_write && p.namespaces.contains(ns)))
+}
+
+/// True when `p` may read built-in telemetry namespaces.
+pub fn AuthPrincipal.allows_read_builtin(p: AuthPrincipal) -> bool {
+    p.authenticated && (p.all_access || p.can_read)
+}
+
+/// True when `p` may read namespace `ns` (custom or built-in).
+pub fn AuthPrincipal.allows_read(p: AuthPrincipal, ns: str) -> bool {
+    if !p.authenticated || (!p.all_access && !p.can_read) { return false }
+    is_builtin_ns_name(ns) || p.all_access || p.namespaces.contains(ns)
+}
+
+/// Extracts a raw query parameter value from an HTTP request target (`path?a=b&c=d`).
+pub fn target_query_param(target: str, key: str) -> Option<str> {
+    let pq = target.split("?")
+    if pq.len() < 2u64 { return .None }
+    let q = pq[1].clone()
+    for i in 2..pq.len() { q.push("?"); q.push(pq[i]) }
+    let parts = q.split("&")
+    for i in 0..parts.len() {
+        let kv = parts[i].split("=")
+        if kv.len() >= 2u64 && kv[0].trim() == key { return .Some(kv[1].trim().clone()) }
+    }
+    .None
+}
+
+/// Extracts the `"name"` field value from a flat JSON event object, if present.
+pub fn extract_json_name_field(ev: str) -> Option<str> {
+    let parts = ev.split("\"name\":\"")
+    if parts.len() < 2u64 { return .None }
+    let rest = parts[1]
+    let out = ""
+    let i = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 92u8 && i + 1u64 < rest.len() {
+            out.push(rest[i + 1u64..i + 2u64])
+            i += 2u64
+            continue
+        }
+        if b == 34u8 { return .Some(out) }
+        out.push(rest[i..i + 1u64])
+        i += 1u64
+    }
+    .None
+}
+
+fn prom_line_metric_name(line: str) -> str {
+    let work = if line.starts_with("# HELP ") || line.starts_with("# TYPE ") {
+        line[7u64..line.len()].trim()
+    } else { line }
+    for i in 0..work.len() {
+        let b = work.byte(i)
+        if b == 123u8 || b == 32u8 || b == 9u8 { return work[0u64..i].clone() }
+    }
+    work.clone()
+}
+
+/// True when metric `name` is visible to `p` under optional `ns_filter`.
+pub fn metric_visible_to(name: str, p: AuthPrincipal, ns_filter: Option<str>) -> bool {
+    let ns = metric_namespace(name)
+    if ns_filter is .Some(want) && ns != want { return false }
+    if is_reserved_builtin_prefix(name) { return p.allows_read_builtin() }
+    if ns.is_empty() { return p.authenticated && p.all_access && p.can_read }
+    p.allows_read(ns)
+}
+
+/// True when SSE JSON event `ev` is visible to `p` under optional `ns_filter`.
+pub fn event_visible_to(ev: str, p: AuthPrincipal, ns_filter: Option<str>) -> bool {
+    let .Some(name) = extract_json_name_field(ev) else {
+        return p.authenticated && p.all_access && p.can_read && ns_filter is .None
+    }
+    metric_visible_to(name, p, ns_filter)
+}
+
+/// Filters Prometheus exposition lines to only metrics visible to `p` and optional `ns_filter`.
+pub fn filter_prom_blocks(prom: str, p: AuthPrincipal, ns_filter: Option<str>) -> str {
+    let out = ""
+    let lines = prom.lines()
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        if metric_visible_to(prom_line_metric_name(lines[i]), p, ns_filter) {
+            out.push("${lines[i]}\n")
+        }
+    }
+    out
+}
+
+fn merge_grant(mut out: AuthPrincipal, g: NamespaceGrant, is_uds: bool) {
+    out.authenticated = true
+    out.is_owner_uds = out.is_owner_uds || is_uds
+    out.can_read = out.can_read || g.can_read
+    out.can_write = out.can_write || g.can_write
+    if !out.namespaces.contains(g.ns) { out.namespaces.push(g.ns.clone()) }
+}
+
+fn match_grants_by_digest(grants: Vec<NamespaceGrant>, digest_hex: str) -> Option<AuthPrincipal> {
+    let out = AuthPrincipal.anonymous()
+    for i in 0..grants.len() {
+        let g = grants[i]
+        let hit = false
+        for j in 0..g.credential_hashes.len() {
+            if const_time_eq_str(g.credential_hashes[j], digest_hex) { hit = true }
+        }
+        if hit { merge_grant(mut out, g, false) }
+    }
+    if out.authenticated { .Some(out) } else { .None }
+}
+
+fn match_grants_by_uid(grants: Vec<NamespaceGrant>, uid: u32) -> Option<AuthPrincipal> {
+    let out = AuthPrincipal.anonymous()
+    let uid64 = uid.to_u64()
+    for i in 0..grants.len() {
+        if grants[i].uids.contains(uid64) { merge_grant(mut out, grants[i], true) }
+    }
+    if out.authenticated { .Some(out) } else { .None }
+}
+
+fn auth_http_inner(grants: Vec<NamespaceGrant>, mut denied: AuthDeniedCounters, head_bytes: [u8], is_read_route: bool) -> (Option<AuthPrincipal>, u16, str) {
+    match parse_auth_header_digest(head_bytes) {
+        .HasCredential { digest_hex } => match match_grants_by_digest(grants, digest_hex) {
+            .Some(p) => (.Some(p), 200u16, ""),
+            .None => { denied.inc(AUTH_DENY_INVALID); (.None, 401u16, "invalid credential") }
+        },
+        .Malformed => { denied.inc(AUTH_DENY_INVALID); (.None, 401u16, "invalid authorization header") },
+        .Missing => {
+            if grants.is_empty() && is_read_route { return (.Some(AuthPrincipal.loopback_default_read()), 200u16, "") }
+            denied.inc(AUTH_DENY_MISSING)
+            (.None, 401u16, "authentication required")
+        }
+    }
+}

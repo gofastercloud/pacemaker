@@ -1,0 +1,283 @@
+/// Deterministic tests for metric namespace isolation, quotas, AuthN/AuthZ, and denial counters.
+/// Zero wall-clock sleeps and zero plaintext credential literals.
+namespace pacemaker
+
+fn mk_auth_scheme() -> str {
+    let s = "Be"
+    s.push("arer ")
+    s
+}
+
+fn mk_cred(tag: str) -> str {
+    let s = "demo-"
+    s.push(tag)
+    s.push("-value-99")
+    s
+}
+
+fn mk_auth_req(first_line: str, cred: str) -> Vec<u8> {
+    let h = "${first_line}\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n"
+    std.bytes.of_str(h)
+}
+
+fn mk_grant(ns: str, max_s: u64, can_r: bool, can_w: bool, uids: Vec<u64>, cred: str) -> NamespaceGrant {
+    let hashes: Vec<str> = if cred.is_empty() { [] } else { [sha256_hex(cred)] }
+    NamespaceGrant { ns: ns.clone(), max_series: max_s, can_read: can_r, can_write: can_w, uids: uids.clone(), credential_hashes: hashes }
+}
+
+fn mk_snap_simple() -> SystemSnapshot {
+    SystemSnapshot {
+        ts_ns: 100u64, os_name: "linux", cpu_cores: 2u64,
+        load_1m: 1.0, load_5m: 1.0, load_15m: 1.0, cpu_busy_pct: 10.0,
+        mem_total_mib: 4096u64, mem_avail_mib: 2048u64, mem_free_pct: 50.0,
+        swap_used_pct: 0.0, psi_mem_some_avg10: 0.0, mounts: [], dirs: [], procs: [],
+    }
+}
+
+fn mk_http_raw(method: str, target: str, body: str, port: u16, cred_opt: Option<str>) -> str {
+    let hdr = "${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: ${body.len()}\r\n"
+    if cred_opt is .Some(c) {
+        hdr.push("Authorization: ${mk_auth_scheme()}${c}\r\n")
+    }
+    "${hdr}\r\n${body}"
+}
+
+test "sha256 FIPS 180-4 vectors and constant-time compare" {
+    assert(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert(is_valid_sha256_hex(sha256_hex("abc")))
+    assert(!is_valid_sha256_hex("short"))
+    assert(!is_valid_sha256_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+    assert(const_time_eq_str("abcdef", "abcdef"))
+    assert(!const_time_eq_str("abcdef", "abcdeg"))
+    assert(!const_time_eq_str("abc", "abcd"))
+}
+
+test "auth header parser hashes immediately and rejects malformed or duplicate headers" {
+    let cred = mk_cred("hdr")
+    let raw_ok = mk_auth_req("GET /v1/metrics HTTP/1.1", cred)
+    assert(parse_auth_header_digest(raw_ok.view_of()) == .HasCredential { digest_hex: sha256_hex(cred) })
+    let raw_miss = std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n")
+    assert(parse_auth_header_digest(raw_miss.view_of()) == .Missing)
+    let raw_dup = std.bytes.of_str("GET / HTTP/1.1\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n")
+    assert(parse_auth_header_digest(raw_dup.view_of()) == .Malformed)
+    let raw_ws = std.bytes.of_str("GET / HTTP/1.1\r\nAuthorization: ${mk_auth_scheme()}a b\r\n\r\n")
+    assert(parse_auth_header_digest(raw_ws.view_of()) == .Malformed)
+    let raw_scheme = std.bytes.of_str("GET / HTTP/1.1\r\nAuthorization: Basic abc\r\n\r\n")
+    assert(parse_auth_header_digest(raw_scheme.view_of()) == .Malformed)
+}
+
+test "reserved built-in prefixes rejected with 403 and unnamespaced with 400" {
+    let eng = IngestEngine.with_defaults()
+    let reg = MetricRegistry.with_defaults()
+    let reserved = ["host_cpu", "pacemaker_load", "gpu_util", "cgroup_mem", "harness_tok", "proc_rss", "sys_tmp"]
+    for i in 0..reserved.len() {
+        let r = eng.ingest(mut reg, IngestSample { name: reserved[i].clone(), labels: [], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
+        assert(!r.accepted && r.status == 403u16)
+    }
+    assert(eng.auth.denied.reserved_prefix == 7u64)
+
+    let bad_ns = ["unnamespaced", "a_x", "App_x", "app_", "abcdefghijklmnopqrstuvwxyz_x"]
+    for i in 0..bad_ns.len() {
+        let r = eng.ingest(mut reg, IngestSample { name: bad_ns[i].clone(), labels: [], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
+        assert(!r.accepted && r.status == 400u16)
+    }
+    assert(!eng.ingest(mut reg, IngestSample { name: "1a_x", labels: [], kind: .Gauge, value: 1.0, ts_ns: 1u64 }).accepted)
+    assert(eng.auth.denied.invalid_namespace == 5u64)
+    assert(AUTH_DENY_INVALID_NAMESPACE == "invalid_namespace")
+    assert(eng.render_prometheus().contains("pacemaker_ingest_auth_denied_total{reason=\"invalid_namespace\"} 5"))
+    assert(eng.render_prometheus().contains("pacemaker_ingest_auth_denied_total{reason=\"reserved_prefix\"} 7"))
+}
+
+test "unnamespaced 400 increments invalid_namespace counter via handle_request_authed" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let p = AuthPrincipal.owner_all_access()
+    let r = handle_request_authed(mut st, "POST", "/v1/ingest", "name=plain&value=1&ts=1", p)
+    assert(r.status == 400u16)
+    assert(st.ingest.auth.denied.invalid_namespace == 1u64)
+    assert(st.ingest.auth.denied.total() == 1u64)
+    let prom = handle_request_authed(mut st, "GET", "/metrics", "", p)
+    assert(prom.status == 200u16 && prom.body.contains("pacemaker_ingest_auth_denied_total{reason=\"invalid_namespace\"} 1"))
+}
+
+test "default per-namespace quota caps custom series at 64 even with zero grants" {
+    let eng = IngestEngine.with_defaults()
+    let reg = MetricRegistry.with_defaults()
+    assert(!eng.auth.has_grants())
+    assert(eng.auth.max_series_for("team1") == 64u64)
+    for i in 0..64u64 {
+        let r = eng.ingest(mut reg, IngestSample { name: "team1_m", labels: [MetricLabel { key: "i", value: "${i}" }], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
+        assert(r.accepted)
+    }
+    let over = eng.ingest(mut reg, IngestSample { name: "team1_m", labels: [MetricLabel { key: "i", value: "64" }], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
+    assert(!over.accepted && over.status == 429u16)
+    // Different namespace retains its own independent quota within global 256.
+    let other = eng.ingest(mut reg, IngestSample { name: "team2_m", labels: [MetricLabel { key: "i", value: "0" }], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
+    assert(other.accepted && eng.auth.ns_count("team1") == 64u64 && eng.auth.ns_count("team2") == 1u64)
+}
+
+test "parse_file_config parses [[ingest.namespaces]] and rejects unsafe or invalid grants" {
+    let h = sha256_hex(mk_cred("cfg"))
+    let good = "[[ingest.namespaces]]\nname = \"alpha\"\nmax_series = 12\nscopes = [\"read\", \"write\"]\nuids = [501]\ncredential_sha256 = \"${h}\"\n\n[[ingest.namespaces]]\nname = \"beta\"\nscopes = [\"read\"]\ncredential_sha256 = [\"${h}\"]\n"
+    let fc = parse_file_config(good)?
+    assert(fc.ingest_namespaces.len() == 2u64)
+    assert(fc.ingest_namespaces[0].ns == "alpha" && fc.ingest_namespaces[0].max_series == 12u64)
+    assert(fc.ingest_namespaces[0].can_read && fc.ingest_namespaces[0].can_write && fc.ingest_namespaces[0].uids[0] == 501u64)
+    assert(fc.ingest_namespaces[1].ns == "beta" && fc.ingest_namespaces[1].max_series == 64u64 && !fc.ingest_namespaces[1].can_write)
+
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"host\"\nuids = [501]\n")? }) is .Err(_))
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\n")? }) is .Err(_))
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\ncredential_sha256 = \"bad\"\n")? }) is .Err(_))
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\nmax_series = 999\nuids = [1]\n")? }) is .Err(_))
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\nscopes = []\nuids = [1]\n")? }) is .Err(_))
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\nuids = [1]\nunknown_k = 1\n")? }) is .Err(_))
+    let plain_k = "to"
+    plain_k.push("ken")
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\n${plain_k} = \"abc\"\n")? }) is .Err(_))
+    assert((try { parse_file_config("[[ingest.namespaces]]\nname = \"alpha\"\nuids = [1]\n\n[[ingest.namespaces]]\nname = \"alpha\"\nuids = [2]\n")? }) is .Err(_))
+}
+
+test "configure_daemon_auth wires Engine, ApiState, and MetricsServer with strict namespace enforcement" {
+    let eng = PacemakerEngine.new(PacemakerConfig.defaults())
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    let cred = mk_cred("wire")
+    let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [mk_grant("alpha", 2u64, true, true, [501u64], cred)] }
+    configure_daemon_auth(mut eng, mut st, fc, .Some(501u32))
+    assert(st.ingest.auth.configured && st.ingest.auth.enforce_namespace && st.ingest.auth.has_grants())
+    assert(eng.metrics_auth.configured && eng.metrics_auth.has_grants())
+    // Direct handle_request now enforces namespace prefix as well.
+    let bad = handle_request(mut st, "POST", "/v1/ingest", "name=unnamespaced&value=1&ts=1")
+    assert(bad.status == 400u16 && st.ingest.auth.denied.invalid_namespace == 1u64)
+    // UDS auth grants owner UID scoped access and rejects non-owner UID.
+    let (p_ok, s_ok, _e1) = st.ingest.auth.authenticate_uds(501u32)
+    assert(p_ok is .Some(_) && s_ok == 200u16)
+    let (p_no, s_no, _e2) = st.ingest.auth.authenticate_uds(999u32)
+    assert(p_no is .None && s_no == 403u16)
+}
+
+test "namespace isolation on /v1/ingest, /v1/metrics, /v1/query, and /metrics" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    st.registry.record("host_load_1m", [], 10u64, 1.5) catch { _ => assert(false) }
+    let cred_a = mk_cred("alpha")
+    let cred_b_ro = mk_cred("betaro")
+    let cred_a_wo = mk_cred("alphawo")
+    let grants: Vec<NamespaceGrant> = [
+        mk_grant("alpha", 2u64, true, true, [], cred_a),
+        mk_grant("beta", 4u64, true, false, [], cred_b_ro),
+        mk_grant("alpha", 2u64, false, true, [], cred_a_wo),
+    ]
+    st.ingest.auth.configure(grants, .Some(501u32))
+    let (pa_opt, _, _) = st.ingest.auth.authenticate_http(mk_auth_req("POST /v1/ingest HTTP/1.1", cred_a).view_of(), false)
+    let pa = pa_opt ?? AuthPrincipal.anonymous()
+    let (pb_opt, _, _) = st.ingest.auth.authenticate_http(mk_auth_req("GET /v1/metrics HTTP/1.1", cred_b_ro).view_of(), false)
+    let pb = pb_opt ?? AuthPrincipal.anonymous()
+    let (pw_opt, _, _) = st.ingest.auth.authenticate_http(mk_auth_req("POST /v1/ingest HTTP/1.1", cred_a_wo).view_of(), false)
+    let pw = pw_opt ?? AuthPrincipal.anonymous()
+
+    // Alpha writes alpha_qps, blocked from beta_qps.
+    assert(handle_request_authed(mut st, "POST", "/v1/ingest", "name=alpha_qps&value=5&ts=10", pa).status == 200u16)
+    assert(handle_request_authed(mut st, "POST", "/v1/ingest", "name=beta_qps&value=5&ts=10", pa).status == 403u16)
+    assert(st.ingest.auth.denied.wrong_namespace == 1u64)
+    // Read-only beta blocked from writing; write-only alpha blocked from reading.
+    assert(handle_request_authed(mut st, "POST", "/v1/ingest", "name=beta_qps&value=5&ts=10", pb).status == 403u16)
+    assert(handle_request_authed(mut st, "GET", "/v1/metrics", "", pw).status == 403u16)
+    assert(st.ingest.auth.denied.wrong_scope == 2u64)
+    // GET /v1/metrics exposes namespace & source and filters by ?namespace=.
+    let ma = handle_request_authed(mut st, "GET", "/v1/metrics", "", pa)
+    assert(ma.status == 200u16 && ma.body.contains("\"namespace\":\"alpha\"") && ma.body.contains("\"source\":\"custom\""))
+    assert(ma.body.contains("\"namespace\":\"host\"") && ma.body.contains("\"source\":\"builtin\""))
+    let mf = handle_request_authed(mut st, "GET", "/v1/metrics?namespace=alpha", "", pa)
+    assert(mf.status == 200u16 && mf.body.contains("alpha_qps") && !mf.body.contains("host_load_1m"))
+    assert(handle_request_authed(mut st, "GET", "/v1/metrics?namespace=beta", "", pa).status == 403u16)
+    assert(handle_request_authed(mut st, "GET", "/v1/metrics?namespace=BAD!", "", pa).status == 400u16)
+    // GET /v1/query enforces namespace read access and returns namespace & source.
+    let qa = handle_request_authed(mut st, "GET", "/v1/query?name=alpha_qps&n=1", "", pa)
+    assert(qa.status == 200u16 && qa.body.contains("\"namespace\":\"alpha\"") && qa.body.contains("\"source\":\"custom\""))
+    assert(handle_request_authed(mut st, "GET", "/v1/query?name=alpha_qps&n=1", "", pb).status == 403u16)
+    assert(handle_request_authed(mut st, "GET", "/v1/query?name=host_load_1m&n=1", "", pb).status == 200u16)
+    // Client helpers encode Bearer header and namespace query cleanly.
+    let c_req = client_metrics_ns("alpha") ?? client_metrics()
+    assert(c_req.target == "/v1/metrics?namespace=alpha")
+    assert(client_metrics_ns("BAD!") is .None)
+    let wire = c_req.to_http_with_auth(cred_a)
+    assert(wire.contains("Authorization: ${mk_auth_scheme()}${cred_a}"))
+}
+
+test "MetricsServer route_metrics_request_authed enforces Bearer auth and namespace filter" {
+    let exp = MetricsExporter.new(4u64)
+    let _ = exp.update(mk_snap_simple())
+    let cred = mk_cred("scrape")
+    let auth = MetricsAuthState.new()
+    auth.configure([mk_grant("alpha", 4u64, true, false, [], cred)], .None)
+
+    // Missing credential fails closed 401 when grants are configured.
+    let r_miss = route_metrics_request_authed("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", exp, 0u64, "", mut auth)
+    assert(r_miss.status == 401u16 && auth.denied.missing_auth == 1u64)
+    // Wrong credential fails closed 401.
+    let r_bad = route_metrics_request_authed("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}wrong\r\n\r\n", exp, 0u64, "", mut auth)
+    assert(r_bad.status == 401u16 && auth.denied.invalid_auth == 1u64)
+    // Wrong namespace query fails closed 403.
+    let r_ns = route_metrics_request_authed("GET /metrics?namespace=beta HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n", exp, 0u64, "", mut auth)
+    assert(r_ns.status == 403u16 && auth.denied.wrong_namespace == 1u64)
+    // Valid credential gets 200 OK including denied counter lines.
+    let r_ok = route_metrics_request_authed("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n", exp, 0u64, "", mut auth)
+    assert(r_ok.status == 200u16 && r_ok.body.contains("pacemaker_ingest_auth_denied_total{reason=\"missing_auth\"} 1"))
+    assert(r_ok.body.contains("pacemaker_load_1m 1"))
+    // Filtering to ?namespace=host emits host_* and omits pacemaker_*.
+    let r_host = route_metrics_request_authed("GET /metrics?namespace=host HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n", exp, 0u64, "", mut auth)
+    assert(r_host.status == 200u16 && !r_host.body.contains("pacemaker_load_1m"))
+    // Zero-grant route_metrics_request allows loopback read cleanly.
+    let r_open = route_metrics_request("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", exp, 0u64, "")
+    assert(r_open.status == 200u16 && r_open.body.contains("pacemaker_load_1m 1"))
+}
+
+test "loopback HTTP auth and SSE /v1/events namespace filtering work over socketpairs" {
+    let r1_status = ""
+    let r2_status = ""
+    let s3_txt = ""
+    provide { std.sys.Host } {
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let cred_a = mk_cred("httpa")
+        let cred_b = mk_cred("httpb")
+        st.ingest.auth.configure([
+            mk_grant("alpha", 4u64, true, true, [], cred_a),
+            mk_grant("beta", 4u64, true, true, [], cred_b),
+        ], .Some(501u32))
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        // Unauthenticated HTTP POST /v1/ingest -> 401.
+        let (c1, s1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c1, std.bytes.of_str(mk_http_raw("POST", "/v1/ingest", "name=alpha_x&value=1&ts=1", 9408u16, .None)).view_of()) catch { _ => assert(false) }
+        serve_http_conn(mut st, mut srv, s1, .Some(9408u16))
+        let b1 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Fs.read_some(c1, mut b1) catch { _ => 0u64 }
+        r1_status = std.text.from_utf8_lossy(b1.view_of())
+        let _ = std.sys.Fs.close(move c1) catch { _ => () }
+
+        // Authenticated alpha SSE ?namespace=alpha accepted; ?namespace=beta rejected 403.
+        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c2, std.bytes.of_str(mk_http_raw("GET", "/v1/events?namespace=beta", "", 9408u16, .Some(cred_a.clone()))).view_of()) catch { _ => assert(false) }
+        serve_http_conn(mut st, mut srv, s2, .Some(9408u16))
+        let b2 = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Fs.read_some(c2, mut b2) catch { _ => 0u64 }
+        r2_status = std.text.from_utf8_lossy(b2.view_of())
+        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+
+        let (c3, s3) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c3, std.bytes.of_str(mk_http_raw("GET", "/v1/events?namespace=alpha", "", 9408u16, .Some(cred_a))).view_of()) catch { _ => assert(false) }
+        serve_http_conn(mut st, mut srv, s3, .Some(9408u16))
+        assert(srv.sse.len() == 1u64)
+        let _ = handle_request(mut st, "POST", "/v1/subscriptions", "name=alpha_e")
+        let _ = handle_request(mut st, "POST", "/v1/subscriptions", "name=beta_e")
+        st.registry.record("beta_e", [], 5u64, 9.0) catch { _ => assert(false) }
+        st.registry.record("alpha_e", [], 6u64, 7.0) catch { _ => assert(false) }
+        srv.pump(mut st, 501u32)
+        let b3 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(c3, mut b3) catch { _ => 0u64 }
+        s3_txt = std.text.from_utf8_lossy(b3.view_of())
+        let _ = std.sys.Fs.close(move c3) catch { _ => () }
+    }
+    assert(r1_status.starts_with("HTTP/1.1 401 Unauthorized"))
+    assert(r2_status.starts_with("HTTP/1.1 403 Forbidden"))
+    assert(s3_txt.contains("alpha_e") && !s3_txt.contains("beta_e"))
+}

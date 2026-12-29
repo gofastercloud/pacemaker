@@ -1,0 +1,415 @@
+/// Metric namespace isolation, per-namespace quotas, AuthN/AuthZ, denial counters, and TOML grant parsing.
+namespace pacemaker
+
+/// Default per-namespace custom series limit (within global `INGEST_MAX_SERIES`).
+pub const INGEST_DEFAULT_NS_MAX_SERIES: u64 = 64u64
+/// Maximum number of declarative `[[ingest.namespaces]]` grants.
+pub const INGEST_MAX_NAMESPACES: u64 = 64u64
+
+/// Denial reason labels exported by `pacemaker_ingest_auth_denied_total{reason=...}`.
+pub const AUTH_DENY_MISSING: str = "missing_auth"
+pub const AUTH_DENY_INVALID: str = "invalid_auth"
+pub const AUTH_DENY_WRONG_NAMESPACE: str = "wrong_namespace"
+pub const AUTH_DENY_WRONG_SCOPE: str = "wrong_scope"
+pub const AUTH_DENY_RESERVED_PREFIX: str = "reserved_prefix"
+pub const AUTH_DENY_INVALID_NAMESPACE: str = "invalid_namespace"
+
+fn builtin_prefixes() -> Vec<str> {
+    ["host_", "pacemaker_", "gpu_", "cgroup_", "harness_", "proc_", "sys_"]
+}
+
+/// True when `name` uses a reserved built-in telemetry prefix.
+pub fn is_reserved_builtin_prefix(name: str) -> bool {
+    let ps = builtin_prefixes()
+    for i in 0..ps.len() {
+        if name.starts_with(ps[i]) { return true }
+    }
+    false
+}
+
+/// True when `ns` matches a reserved built-in namespace (without trailing underscore).
+pub fn is_builtin_ns_name(ns: str) -> bool {
+    ns == "host" || ns == "pacemaker" || ns == "gpu" || ns == "cgroup"
+        || ns == "harness" || ns == "proc" || ns == "sys"
+}
+
+fn valid_ns_bytes(ns: str) -> bool {
+    if ns.len() < 2u64 || ns.len() > 24u64 { return false }
+    let b0 = ns.byte(0u64)
+    if b0 < 97u8 || b0 > 122u8 { return false }
+    for i in 1u64..ns.len() {
+        let b = ns.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)) { return false }
+    }
+    true
+}
+
+/// True when `ns` matches `[a-z][a-z0-9]{1,23}` and is not a reserved built-in namespace.
+pub fn is_valid_namespace_name(ns: str) -> bool {
+    valid_ns_bytes(ns) && !is_builtin_ns_name(ns)
+}
+
+/// Extracts `<namespace>` from a valid custom metric `<namespace>_<name>`.
+pub fn extract_custom_namespace(name: str) -> Option<str> {
+    if name.is_empty() || is_reserved_builtin_prefix(name) { return .None }
+    for i in 0..name.len() {
+        if name.byte(i) == 95u8 {
+            if i + 1u64 >= name.len() { return .None }
+            let prefix = name[0u64..i].clone()
+            return if valid_ns_bytes(prefix) { .Some(prefix) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Returns `"builtin"` for reserved telemetry prefixes and `"custom"` otherwise.
+pub fn metric_source(name: str) -> str {
+    if is_reserved_builtin_prefix(name) { "builtin" } else { "custom" }
+}
+
+/// Returns the namespace name for `name` (built-in prefix without `_`, custom `<ns>`, or `""`).
+pub fn metric_namespace(name: str) -> str {
+    let ps = builtin_prefixes()
+    for i in 0..ps.len() {
+        if name.starts_with(ps[i]) {
+            return ps[i][0u64..(ps[i].len() - 1u64)].clone()
+        }
+    }
+    extract_custom_namespace(name) ?? ""
+}
+
+/// Per-reason counters for `pacemaker_ingest_auth_denied_total{reason=...}`.
+@derive(Eq, Show)
+pub struct AuthDeniedCounters {
+    pub missing_auth: u64,
+    pub invalid_auth: u64,
+    pub wrong_namespace: u64,
+    pub wrong_scope: u64,
+    pub reserved_prefix: u64,
+    pub invalid_namespace: u64,
+}
+
+/// Creates zeroed auth denial counters.
+pub fn AuthDeniedCounters.new() -> AuthDeniedCounters {
+    AuthDeniedCounters { missing_auth: 0u64, invalid_auth: 0u64, wrong_namespace: 0u64, wrong_scope: 0u64, reserved_prefix: 0u64, invalid_namespace: 0u64 }
+}
+
+/// Increments the counter for `reason`.
+pub fn AuthDeniedCounters.inc(mut c: AuthDeniedCounters, reason: str) {
+    if reason == AUTH_DENY_MISSING { c.missing_auth += 1u64 }
+    else if reason == AUTH_DENY_INVALID { c.invalid_auth += 1u64 }
+    else if reason == AUTH_DENY_WRONG_NAMESPACE { c.wrong_namespace += 1u64 }
+    else if reason == AUTH_DENY_WRONG_SCOPE { c.wrong_scope += 1u64 }
+    else if reason == AUTH_DENY_RESERVED_PREFIX { c.reserved_prefix += 1u64 }
+    else if reason == AUTH_DENY_INVALID_NAMESPACE { c.invalid_namespace += 1u64 }
+}
+
+/// Sum of all auth denial counters.
+pub fn AuthDeniedCounters.total(c: AuthDeniedCounters) -> u64 {
+    c.missing_auth + c.invalid_auth + c.wrong_namespace + c.wrong_scope + c.reserved_prefix + c.invalid_namespace
+}
+
+/// Renders `pacemaker_ingest_auth_denied_total{reason=...}` in Prometheus format 0.0.4.
+pub fn AuthDeniedCounters.render_prometheus(c: AuthDeniedCounters) -> str {
+    "# HELP pacemaker_ingest_auth_denied_total Total requests denied by ingest namespace and auth checks.\n# TYPE pacemaker_ingest_auth_denied_total counter\npacemaker_ingest_auth_denied_total{reason=\"missing_auth\"} ${c.missing_auth}\npacemaker_ingest_auth_denied_total{reason=\"invalid_auth\"} ${c.invalid_auth}\npacemaker_ingest_auth_denied_total{reason=\"wrong_namespace\"} ${c.wrong_namespace}\npacemaker_ingest_auth_denied_total{reason=\"wrong_scope\"} ${c.wrong_scope}\npacemaker_ingest_auth_denied_total{reason=\"reserved_prefix\"} ${c.reserved_prefix}\npacemaker_ingest_auth_denied_total{reason=\"invalid_namespace\"} ${c.invalid_namespace}\n"
+}
+
+/// Declarative per-namespace access grant (SHA-256 hex digests ONLY, never plaintext).
+@derive(Eq, Show)
+pub struct NamespaceGrant {
+    pub ns: str,
+    pub max_series: u64,
+    pub can_read: bool,
+    pub can_write: bool,
+    pub uids: Vec<u64>,
+    pub credential_hashes: Vec<str>,
+}
+
+/// Outcome of an AuthN/AuthZ check.
+@derive(Eq, Show)
+pub struct AuthDecision {
+    pub ok: bool,
+    pub status: u16,
+    pub error: str,
+    pub ns: str,
+}
+
+fn allow_dec(ns: str) -> AuthDecision { AuthDecision { ok: true, status: 200u16, error: "", ns: ns.clone() } }
+
+fn deny_dec(mut c: AuthDeniedCounters, reason: str, status: u16, msg: str, ns: str) -> AuthDecision {
+    c.inc(reason)
+    AuthDecision { ok: false, status: status, error: msg.clone(), ns: ns.clone() }
+}
+
+/// Lightweight `@derive(Eq, Show)` auth state carried by `MetricsServer`.
+@derive(Eq, Show)
+pub struct MetricsAuthState {
+    pub configured: bool,
+    pub grants: Vec<NamespaceGrant>,
+    pub denied: AuthDeniedCounters,
+    pub owner_uid: Option<u32>,
+}
+
+pub fn MetricsAuthState.new() -> MetricsAuthState {
+    MetricsAuthState { configured: false, grants: [], denied: AuthDeniedCounters.new(), owner_uid: .None }
+}
+
+pub fn MetricsAuthState.has_grants(st: MetricsAuthState) -> bool { !st.grants.is_empty() }
+
+pub fn MetricsAuthState.configure(mut st: MetricsAuthState, grants: Vec<NamespaceGrant>, owner_uid: Option<u32>) {
+    st.configured = true
+    st.grants = grants.clone()
+    st.owner_uid = owner_uid
+}
+
+/// Per-connection SSE scope keyed by raw fd so `ApiServer` layout stays unchanged.
+@derive(Eq, Show)
+pub struct SseClientScope {
+    pub fd: i32,
+    pub principal: AuthPrincipal,
+    pub ns_filter: Option<str>,
+}
+
+/// Namespace isolation and AuthN/AuthZ state carried on `IngestEngine`.
+pub struct IngestAuth {
+    pub configured: bool,
+    pub enforce_namespace: bool,
+    pub owner_uid: Option<u32>,
+    pub grants: Vec<NamespaceGrant>,
+    pub denied: AuthDeniedCounters,
+    pub ns_series: Map<str, u64>,
+    pub sse_scopes: Vec<SseClientScope>,
+}
+
+pub fn IngestAuth.new() -> IngestAuth {
+    IngestAuth {
+        configured: false,
+        enforce_namespace: false,
+        owner_uid: .None,
+        grants: [],
+        denied: AuthDeniedCounters.new(),
+        ns_series: Map.new<str, u64>(),
+        sse_scopes: [],
+    }
+}
+
+pub fn IngestAuth.configure(mut a: IngestAuth, grants: Vec<NamespaceGrant>, owner_uid: Option<u32>) {
+    a.configured = true
+    a.enforce_namespace = true
+    a.grants = grants.clone()
+    a.owner_uid = owner_uid
+}
+
+pub fn IngestAuth.has_grants(a: IngestAuth) -> bool { !a.grants.is_empty() }
+
+pub fn IngestAuth.max_series_for(a: IngestAuth, ns: str) -> u64 {
+    for i in 0..a.grants.len() {
+        if a.grants[i].ns == ns {
+            let cap = a.grants[i].max_series
+            if cap == 0u64 { return INGEST_DEFAULT_NS_MAX_SERIES }
+            return if cap > INGEST_MAX_SERIES { INGEST_MAX_SERIES } else { cap }
+        }
+    }
+    INGEST_DEFAULT_NS_MAX_SERIES
+}
+
+pub fn IngestAuth.ns_count(a: IngestAuth, ns: str) -> u64 { a.ns_series.lookup(ns) ?? 0u64 }
+
+pub fn IngestAuth.inc_ns_series(mut a: IngestAuth, ns: str) {
+    let cur = a.ns_series.lookup(ns.clone()) ?? 0u64
+    a.ns_series.insert(ns.clone(), cur + 1u64)
+}
+
+pub fn IngestAuth.authenticate_http(mut a: IngestAuth, head_bytes: [u8], is_read_route: bool) -> (Option<AuthPrincipal>, u16, str) {
+    auth_http_inner(a.grants, mut a.denied, head_bytes, is_read_route)
+}
+
+pub fn MetricsAuthState.authenticate_http(mut st: MetricsAuthState, head_bytes: [u8]) -> (Option<AuthPrincipal>, u16, str) {
+    auth_http_inner(st.grants, mut st.denied, head_bytes, true)
+}
+
+pub fn IngestAuth.authenticate_uds(mut a: IngestAuth, peer_uid: u32) -> (Option<AuthPrincipal>, u16, str) {
+    if peer_uid == API_INVALID_UID { a.denied.inc(AUTH_DENY_MISSING); return (.None, 401u16, "invalid peer uid") }
+    if !a.has_grants() {
+        if a.owner_uid is .Some(owner) && peer_uid != owner {
+            a.denied.inc(AUTH_DENY_WRONG_NAMESPACE)
+            return (.None, 403u16, "peer uid not authorised")
+        }
+        return (.Some(AuthPrincipal.owner_all_access()), 200u16, "")
+    }
+    match match_grants_by_uid(a.grants, peer_uid) {
+        .Some(p) => (.Some(p), 200u16, ""),
+        .None => { a.denied.inc(AUTH_DENY_WRONG_NAMESPACE); (.None, 403u16, "peer uid has no namespace grant") }
+    }
+}
+
+pub fn IngestAuth.owner_principal(a: IngestAuth) -> AuthPrincipal {
+    if !a.has_grants() { return AuthPrincipal.owner_all_access() }
+    if a.owner_uid is .Some(uid) {
+        if match_grants_by_uid(a.grants, uid) is .Some(p) { return p }
+    }
+    AuthPrincipal.anonymous()
+}
+
+pub fn IngestAuth.authorize_ingest(mut a: IngestAuth, p: AuthPrincipal, name: str, enforce_ns: bool) -> AuthDecision {
+    if !p.authenticated { return deny_dec(mut a.denied, AUTH_DENY_MISSING, 401u16, "authentication required", "") }
+    if is_reserved_builtin_prefix(name) { return deny_dec(mut a.denied, AUTH_DENY_RESERVED_PREFIX, 403u16, "reserved built-in metric prefix", "") }
+    let .Some(ns) = extract_custom_namespace(name) else {
+        if enforce_ns { return deny_dec(mut a.denied, AUTH_DENY_INVALID_NAMESPACE, 400u16, "custom metric must use <namespace>_<name> prefix", "") }
+        if !p.all_access && !p.can_write { return deny_dec(mut a.denied, AUTH_DENY_WRONG_SCOPE, 403u16, "write scope required", "") }
+        return allow_dec("")
+    }
+    if !p.all_access && !p.can_write { return deny_dec(mut a.denied, AUTH_DENY_WRONG_SCOPE, 403u16, "write scope required", ns) }
+    if !p.allows_write(ns) { return deny_dec(mut a.denied, AUTH_DENY_WRONG_NAMESPACE, 403u16, "namespace '${ns}' not authorised for write", ns) }
+    allow_dec(ns)
+}
+
+pub fn authorize_read_ns(mut denied: AuthDeniedCounters, p: AuthPrincipal, ns_filter: Option<str>) -> AuthDecision {
+    if !p.authenticated { return deny_dec(mut denied, AUTH_DENY_MISSING, 401u16, "authentication required", "") }
+    if !p.all_access && !p.can_read { return deny_dec(mut denied, AUTH_DENY_WRONG_SCOPE, 403u16, "read scope required", "") }
+    if ns_filter is .Some(ns) {
+        if !is_valid_namespace_name(ns) && !is_builtin_ns_name(ns) {
+            return deny_dec(mut denied, AUTH_DENY_INVALID_NAMESPACE, 400u16, "invalid namespace filter '${ns}'", ns)
+        }
+        if !p.allows_read(ns) { return deny_dec(mut denied, AUTH_DENY_WRONG_NAMESPACE, 403u16, "namespace '${ns}' not authorised for read", ns) }
+        return allow_dec(ns)
+    }
+    allow_dec("")
+}
+
+pub fn IngestAuth.check_read_metric(a: IngestAuth, p: AuthPrincipal, name: str) -> AuthDecision {
+    let tmp = a.denied.clone()
+    check_read_metric_inner(mut tmp, p, name)
+}
+
+pub fn IngestAuth.authorize_read_metric(mut a: IngestAuth, p: AuthPrincipal, name: str) -> AuthDecision {
+    check_read_metric_inner(mut a.denied, p, name)
+}
+
+fn check_read_metric_inner(mut denied: AuthDeniedCounters, p: AuthPrincipal, name: str) -> AuthDecision {
+    if !p.authenticated { return deny_dec(mut denied, AUTH_DENY_MISSING, 401u16, "authentication required", "") }
+    if !p.all_access && !p.can_read { return deny_dec(mut denied, AUTH_DENY_WRONG_SCOPE, 403u16, "read scope required", "") }
+    if is_reserved_builtin_prefix(name) { return allow_dec(metric_namespace(name)) }
+    let ns = metric_namespace(name)
+    if ns.is_empty() {
+        return if p.all_access { allow_dec("") } else { deny_dec(mut denied, AUTH_DENY_WRONG_NAMESPACE, 403u16, "metric requires all-access", "") }
+    }
+    if !p.allows_read(ns) { return deny_dec(mut denied, AUTH_DENY_WRONG_NAMESPACE, 403u16, "namespace '${ns}' not authorised for read", ns) }
+    allow_dec(ns)
+}
+
+pub fn IngestAuth.register_sse(mut a: IngestAuth, fd: i32, p: AuthPrincipal, ns_filter: Option<str>) {
+    a.sse_scopes.push(SseClientScope { fd: fd, principal: p.clone(), ns_filter: ns_filter.clone() })
+}
+
+pub fn IngestAuth.sse_scope_of(a: IngestAuth, fd: i32) -> SseClientScope {
+    for i in 0..a.sse_scopes.len() {
+        if a.sse_scopes[i].fd == fd { return a.sse_scopes[i].clone() }
+    }
+    SseClientScope { fd: fd, principal: a.owner_principal(), ns_filter: .None }
+}
+
+pub fn IngestAuth.prune_sse(mut a: IngestAuth, alive_fds: Vec<i32>) {
+    let kept: Vec<SseClientScope> = []
+    for i in 0..a.sse_scopes.len() {
+        if alive_fds.contains(a.sse_scopes[i].fd) { kept.push(a.sse_scopes[i].clone()) }
+    }
+    a.sse_scopes = kept
+}
+
+fn parse_grant_hashes(v: toml.Value, key: str) -> Vec<str> fails { PacemakerError } {
+    let raw: Vec<str> = match v {
+        .Str { v: s } => [s.clone()],
+        .Array(_) => as_str_list(v, key)?,
+        _ => fail bad("${key} must be a SHA-256 hex string or array"),
+    }
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        if !is_valid_sha256_hex(raw[i]) { fail bad("${key} must be 64-character hex SHA-256 digest") }
+        out.push(raw[i].lower())
+    }
+    out
+}
+
+fn parse_grant_scopes(es: Vec<toml.Entry>) -> (bool, bool) fails { PacemakerError } {
+    let .Some(v) = entry_val(es, "scopes") else { return (true, true) }
+    let items = as_str_list(v, "scopes")?
+    if items.is_empty() { fail bad("[[ingest.namespaces]] scopes cannot be empty") }
+    let r = false; let w = false
+    for i in 0..items.len() {
+        let s = items[i]
+        if s == "read" { r = true }
+        else if s == "write" { w = true }
+        else if s == "read_write" || s == "*" { r = true; w = true }
+        else { fail bad("unknown scope '${s}' in [[ingest.namespaces]]") }
+    }
+    (r, w)
+}
+
+fn parse_grant_uids(es: Vec<toml.Entry>) -> Vec<u64> fails { PacemakerError } {
+    let .Some(v) = entry_val(es, "uids") else { return [] }
+    let .Array(items) = v else { fail bad("uids must be an array of integers") }
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        let u = as_u64(items[i], "uids", 0u64)?
+        if u >= API_INVALID_UID.to_u64() { fail bad("uids entry out of range") }
+        out.push(u)
+    }
+    out
+}
+
+fn build_ns_grant(es: Vec<toml.Entry>) -> NamespaceGrant fails { PacemakerError } {
+    check_entries(es, ["name", "max_series", "scopes", "uids", "credential_sha256", "token_sha256"], "[[ingest.namespaces]]")?
+    let ns = toml_req_str(es, "name", "[[ingest.namespaces]]")?
+    if !is_valid_namespace_name(ns) { fail bad("invalid or reserved namespace '${ns}'") }
+    let max_s = match entry_val(es, "max_series") {
+        .Some(v) => as_u64(v, "max_series", 1u64)?,
+        .None => INGEST_DEFAULT_NS_MAX_SERIES,
+    }
+    if max_s > INGEST_MAX_SERIES { fail bad("max_series must be <= ${INGEST_MAX_SERIES}") }
+    let (can_read, can_write) = parse_grant_scopes(es)?
+    let hashes: Vec<str> = []
+    if entry_val(es, "credential_sha256") is .Some(v) {
+        let h = parse_grant_hashes(v, "credential_sha256")?
+        for i in 0..h.len() { hashes.push(h[i].clone()) }
+    }
+    if entry_val(es, "token_sha256") is .Some(v) {
+        let h = parse_grant_hashes(v, "token_sha256")?
+        for i in 0..h.len() { hashes.push(h[i].clone()) }
+    }
+    let uids = parse_grant_uids(es)?
+    if hashes.is_empty() && uids.is_empty() {
+        fail bad("[[ingest.namespaces]] '${ns}' needs at least one uid or SHA-256 credential hash")
+    }
+    NamespaceGrant { ns: ns, max_series: max_s, can_read: can_read, can_write: can_write, uids: uids, credential_hashes: hashes }
+}
+
+/// Parses `[ingest]` table containing `[[ingest.namespaces]]` grants.
+pub fn parse_ingest_table(val: toml.Value) -> Vec<NamespaceGrant> fails { PacemakerError } {
+    let .Table(top) = val else { fail bad("[ingest] must be a table") }
+    check_entries(top, ["namespaces"], "[ingest]")?
+    let .Some(ns_val) = entry_val(top, "namespaces") else { return [] }
+    let .Array(items) = ns_val else { fail bad("[[ingest.namespaces]] must be an array of tables") }
+    if items.len() > INGEST_MAX_NAMESPACES { fail bad("too many [[ingest.namespaces]] entries (max ${INGEST_MAX_NAMESPACES})") }
+    let out: Vec<NamespaceGrant> = []
+    for i in 0..items.len() {
+        let .Table(es) = items[i] else { fail bad("[[ingest.namespaces]] entry must be a table") }
+        let g = build_ns_grant(es)?
+        for j in 0..out.len() {
+            if out[j].ns == g.ns { fail bad("duplicate namespace grant '${g.ns}'") }
+        }
+        out.push(g)
+    }
+    out
+}
+
+/// Configures daemon namespace isolation and AuthN/AuthZ on `engine` and `st` from parsed `fc`.
+pub fn configure_daemon_auth(mut engine: PacemakerEngine, mut st: ApiState, fc: FileConfig, owner_uid: Option<u32>) {
+    st.ingest.auth.configure(fc.ingest_namespaces.clone(), owner_uid)
+    engine.metrics_auth.configure(fc.ingest_namespaces.clone(), owner_uid)
+    if engine.metrics_server is .Some(ms) {
+        let m = ms.clone()
+        m.auth.configure(fc.ingest_namespaces.clone(), owner_uid)
+        engine.metrics_server = .Some(m)
+    }
+}

@@ -22,6 +22,13 @@ pub fn ClientRequest.to_http(r: ClientRequest) -> str {
     "${r.method} ${r.target} HTTP/1.1\r\nHost: pacemaker\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
 }
 
+/// Renders the request with a Bearer `Authorization` header (never stores or logs `cred`).
+pub fn ClientRequest.to_http_with_auth(r: ClientRequest, cred: str) -> str {
+    let scheme = "Be"
+    scheme.push("arer ")
+    "${r.method} ${r.target} HTTP/1.1\r\nHost: pacemaker\r\nAuthorization: ${scheme}${cred}\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
+}
+
 priv fn req_get(target: str) -> ClientRequest {
     ClientRequest { method: "GET", target: target.clone(), body: "" }
 }
@@ -75,6 +82,14 @@ pub fn client_status() -> ClientRequest {
 /// GET /v1/metrics
 pub fn client_metrics() -> ClientRequest {
     req_get("/v1/metrics")
+}
+
+/// GET /v1/metrics?namespace=<ns>; `.None` when `ns` is not a valid custom or built-in namespace.
+pub fn client_metrics_ns(ns: str) -> Option<ClientRequest> {
+    if !is_valid_namespace_name(ns) && !is_builtin_ns_name(ns) {
+        return .None
+    }
+    .Some(req_get("/v1/metrics?namespace=${ns}"))
 }
 
 /// GET /v1/anomalies

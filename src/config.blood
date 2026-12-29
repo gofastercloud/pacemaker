@@ -8,6 +8,7 @@ pub struct FileConfig {
     pub metrics_bind: Option<str>,
     pub alarms: Vec<Alarm>,
     pub subs: Vec<Subscription>,
+    pub ingest_namespaces: Vec<NamespaceGrant>,
 }
 
 fn bad(reason: str) -> PacemakerError { .InvalidConfig { reason: reason.clone() } }
@@ -148,10 +149,12 @@ fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { PacemakerEr
 pub fn parse_file_config(text: str) -> FileConfig fails { PacemakerError } {
     let doc = toml.parse(text) catch { e => fail bad("toml line ${e.line}:${e.col}: ${e.msg}") }
     let .Table(entries) = doc else { fail bad("config root must be a TOML table") }
-    let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [] }
+    let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
     for i in 0..entries.len() {
         let e = entries[i]
-        if e.key == "alarm" || e.key == "subscription" {
+        if e.key == "ingest" {
+            fc.ingest_namespaces = parse_ingest_table(e.value)?
+        } else if e.key == "alarm" || e.key == "subscription" {
             let .Array(items) = e.value else { fail bad("[[${e.key}]] must be an array of tables") }
             for j in 0..items.len() {
                 let .Table(es) = items[j] else { fail bad("[[${e.key}]] entry must be a table") }
@@ -329,7 +332,7 @@ pub fn runtime_decode_into(mut st: ApiState, text: str) fails { PacemakerError }
             fail bad("corrupt runtime state record at line ${i + 1u64}")
         }
     }
-    apply_declarative(mut st, FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: alarms, subs: subs })
+    apply_declarative(mut st, FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: alarms, subs: subs, ingest_namespaces: [] })
     for i in 0..rules.len() {
         let r = rules[i]
         if st.adv.rules.len() < API_MAX_ENTRIES && !has_rule(st.adv.rules, r) {
