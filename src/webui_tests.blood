@@ -59,14 +59,20 @@ test "healthz uptime uses start instant, not sample timestamps" {
     assert(r1.body.contains("\"samples\":0"))
 }
 
-test "webui HTML is under 20KB, zero-CDN, and matches BorderSquirrel palette" {
+test "webui HTML is under 28KB, zero-CDN, and matches BorderSquirrel BDS palette" {
     let html = render_webui_html()
     assert(html.starts_with("<!doctype html>"))
     assert(html.len() > 1000u64)
     assert(html.len() < WEBUI_MAX_BYTES)
+    assert(WEBUI_MAX_BYTES == 28672u64)
     assert(html.contains(BS_BG_OBSIDIAN))
     assert(html.contains(BS_ACCENT_CRIMSON))
     assert(html.contains(BS_ACCENT_CHERENKOV))
+    assert(html.contains("--bds-bg"))
+    assert(html.contains("--bds-red"))
+    assert(html.contains("--bds-red-t"))
+    assert(html.contains("--bds-cyan"))
+    assert(!html.contains("bsq-"))
     assert(html.contains("oklch("))
     assert(html.contains("prefers-reduced-motion"))
     assert(html.contains("aria-label=\"BorderSquirrel Telltale\""))
@@ -84,6 +90,135 @@ test "webui HTML is under 20KB, zero-CDN, and matches BorderSquirrel palette" {
     assert(html.contains("/v1/alarms"))
     assert(!html.contains("://"))
     assert(!html.contains("cdn."))
+}
+
+test "webui custom metrics panel is BDS-styled, read-only, and aligns SSE anomaly badge lookup" {
+    let html = render_webui_html()
+    // BDS custom panel structure, namespace pills, quota bar, and inline SVG sparklines.
+    assert(html.contains("bds-custom"))
+    assert(html.contains("bds-cpills"))
+    assert(html.contains("bds-cgrid"))
+    assert(html.contains("bds-qbar"))
+    assert(html.contains("bds-qfill"))
+    assert(html.contains("bds-ckind"))
+    assert(html.contains("bds-clbls"))
+    assert(html.contains("bds-cspark"))
+    assert(html.contains("bds-cewma"))
+    assert(html.contains("bds-canom"))
+    assert(html.contains("ANOMALY"))
+    assert(html.contains("Built-in"))
+    assert(html.contains("NSQ=${INGEST_DEFAULT_NS_MAX_SERIES}"))
+    assert(html.contains("EWMA_A=${INGEST_EWMA_ALPHA}"))
+    assert(html.contains("/v1/anomalies"))
+    assert(html.contains("/metrics"))
+    assert(!html.contains("bsq-"))
+
+    // Strictly read-only browser view: no write verbs, auth headers, forms, or innerHTML.
+    assert(!html.contains("Authorization"))
+    assert(!html.contains("innerHTML"))
+    assert(!html.contains("<form"))
+    assert(!html.contains("<input"))
+    assert(!html.contains("POST"))
+    assert(!html.contains("DELETE"))
+
+    // Verify live SSE anomaly event includes canonical labels matching cId(ev.name, ev.labels||{}).
+    assert(html.contains("function cId(n,ls)"))
+    assert(html.contains("ev.type==='ingest_anomaly'"))
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    for i in 0..12u64 {
+        let v = 20.0 + (i % 2u64).to_f64() * 0.1
+        assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_lat_ms&type=gauge&value=${v}&ts=${i + 1u64}&l.env=prod&l.svc=api").status == 200u16)
+    }
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_lat_ms&type=gauge&value=900.0&ts=50&l.env=prod&l.svc=api").status == 200u16)
+    let evs = collect_events(mut st)
+    assert(evs.len() == 1u64)
+    assert(evs[0].contains("\"type\":\"ingest_anomaly\""))
+    assert(evs[0].contains("\"name\":\"acme_lat_ms\""))
+    assert(evs[0].contains("\"labels\":{\"env\":\"prod\",\"svc\":\"api\"}"))
+    assert(evs[0].contains("\"ewma_mean\":"))
+
+    // Also emit an unlabelled anomaly to verify empty-label lookup does not collide with labelled series.
+    for i in 0..12u64 {
+        let v = 5.0 + (i % 2u64).to_f64() * 0.1
+        assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_depth&type=gauge&value=${v}&ts=${i + 1u64}").status == 200u16)
+    }
+    assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_depth&type=gauge&value=250.0&ts=77").status == 200u16)
+    let evs_ul = collect_events(mut st)
+    assert(evs_ul.len() == 1u64)
+    assert(evs_ul[0].contains("\"labels\":{}"))
+
+    // Execute the rendered WebUI script's cId/cEn/cEv/openSse/cCards logic against the real SSE payloads.
+    let script_body = extract_webui_script(html)
+    assert(script_body.len() > 500u64)
+    let js = build_sse_badge_check_js(script_body, evs[0], evs_ul[0])
+    provide { std.sys.Host } {
+        let js_path = "/tmp/telltale-webui-sse-${std.sys.Process.pid()}.js"
+        let _ = std.sys.Fs.remove(js_path) catch { _ => () }
+        std.sys.Fs.write(js_path, std.bytes.of_str(js)) catch { _ => assert(false) }
+        let out = run_cmd_stdout_bounded("node", [js_path.clone()], 5000u64, 16384u64) catch {
+            _ => {
+                let _ = std.sys.Fs.remove(js_path) catch { _ => () }
+                assert(false)
+                ""
+            }
+        }
+        let _ = std.sys.Fs.remove(js_path) catch { _ => () }
+        assert(out.trim() == "OK")
+    }
+}
+
+fn extract_webui_script(html: str) -> str {
+    let p1 = html.split("<script>(function(){")
+    if p1.len() != 2u64 { return "" }
+    let p2 = p1[1].split("})();</script>")
+    if p2.len() != 2u64 { return "" }
+    p2[0].clone()
+}
+
+fn build_sse_badge_check_js(script_body: str, labelled_ev: str, unlabelled_ev: str) -> str {
+    let js = "function mkNode(tag,ns){return{tag:tag,ns:ns||'',className:'',textContent:'',children:[],attrs:{},style:{},type:'',onclick:null,get firstChild(){return this.children[0]||null},appendChild:function(c){this.children.push(c);return c},removeChild:function(c){var i=this.children.indexOf(c);if(i>=0)this.children.splice(i,1);return c},setAttribute:function(k,v){this.attrs[k]=String(v)}}}\n"
+    js.push("var els={};function getEl(id){if(!els[id])els[id]=mkNode(id.indexOf('cs-')===0?'svg':'div',id.indexOf('cs-')===0?'http://www.w3.org/2000/svg':'');return els[id]}\n")
+    js.push("var document={getElementById:getEl,createElement:function(t){return mkNode(t)},createElementNS:function(ns,t){return mkNode(t,ns)}};\n")
+    js.push("var lastEs=null;function FakeES(u){this.url=u;lastEs=this}\n")
+    js.push("var window={EventSource:FakeES},EventSource=FakeES;\n")
+    js.push("function fetch(){var p={then:function(){return p},catch:function(){return p}};return p}\n")
+    js.push("function setInterval(){return 0}\n")
+    js.push("function assertEq(a,b,m){if(a!==b)throw new Error(m+': expected '+JSON.stringify(b)+' got '+JSON.stringify(a))}\n")
+    js.push("function hasDesc(n,cls,txt){if((' '+n.className+' ').indexOf(' '+cls+' ')>=0&&(txt===undefined||n.textContent===txt))return true;for(var i=0;i<n.children.length;i++)if(hasDesc(n.children[i],cls,txt))return true;return false}\n")
+    js.push(script_body)
+    js.push("\n;(function(){\n")
+    js.push("if(!lastEs||lastEs.url!=='/v1/events'||typeof lastEs.onmessage!=='function')throw new Error('SSE handler missing');\n")
+    js.push("var target=cEn('acme_lat_ms',{svc:'api',env:'prod'},'custom','acme','gauge');\n")
+    js.push("var other=cEn('acme_lat_ms',{env:'staging',svc:'api'},'custom','acme','gauge');\n")
+    js.push("var bare=cEn('acme_lat_ms',{},'custom','acme','gauge');\n")
+    js.push("assertEq(Object.keys(CM).length,3,'initial CM count');\n")
+    js.push("var expId=cId('acme_lat_ms',{env:'prod',svc:'api'});\n")
+    js.push("assertEq(target.id,expId,'cEn/cId label order');\n")
+    js.push("lastEs.onmessage({data:${std.json.encode(labelled_ev)}});\n")
+    js.push("assertEq(Object.keys(CM).length,3,'no stray CM entry created');\n")
+    js.push("assertEq(CM[expId],target,'CM lookup matches target');\n")
+    js.push("if(!target.an)throw new Error('labelled target missing an');\n")
+    js.push("assertEq(CQ[expId],target.an,'CQ matches target.an');\n")
+    js.push("assertEq(target.an.val,900,'anomaly value');\n")
+    js.push("assertEq(target.an.ts,50,'anomaly ts');\n")
+    js.push("if(typeof target.an.ew!=='number'||!isFinite(target.an.ew))throw new Error('ewma_mean missing');\n")
+    js.push("assertEq(other.an,null,'other label set untouched');\n")
+    js.push("assertEq(bare.an,null,'unlabelled same-name untouched');\n")
+    js.push("var grid=getEl('bds-cgrid'),fired=0;\n")
+    js.push("for(var i=0;i<grid.children.length;i++){if((' '+grid.children[i].className+' ').indexOf(' bds-fire ')>=0){fired++;if(!hasDesc(grid.children[i],'bds-canom','ANOMALY'))throw new Error('missing ANOMALY badge')}}\n")
+    js.push("assertEq(fired,1,'exactly one firing card');\n")
+    js.push("lastEs.onmessage({data:JSON.stringify({type:'sample',name:'acme_lat_ms',labels:{env:'prod',svc:'api'},ts:51,value:910})});\n")
+    js.push("assertEq(target.pts[target.pts.length-1][1],910,'labelled sample routed to target');\n")
+    js.push("assertEq(other.pts.length,0,'other sample pts untouched');\n")
+    js.push("var ulTarget=cEn('acme_depth',{},'custom','acme','gauge');\n")
+    js.push("var ulOther=cEn('acme_depth',{env:'prod'},'custom','acme','gauge');\n")
+    js.push("lastEs.onmessage({data:${std.json.encode(unlabelled_ev)}});\n")
+    js.push("if(!ulTarget.an)throw new Error('unlabelled target missing an');\n")
+    js.push("assertEq(ulTarget.an.val,250,'unlabelled anomaly value');\n")
+    js.push("assertEq(ulOther.an,null,'labelled acme_depth untouched');\n")
+    js.push("console.log('OK');\n")
+    js.push("})();\n")
+    js
 }
 
 test "webui routes / and /ui and emits strict CSP, nosniff, and DENY headers" {

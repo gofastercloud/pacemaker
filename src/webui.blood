@@ -1,9 +1,9 @@
 /// Lightweight pure-Blood Telltale WebUI styled with the BorderSquirrel Design System.
-/// Single-page, zero-CDN HTML/CSS/SVG dashboard served from GET / and GET /ui (<20 KiB).
+/// Single-page, zero-CDN HTML/CSS/SVG dashboard served from GET / and GET /ui (<28 KiB).
 namespace pacemaker
 
-/// Strict byte budget for the rendered WebUI HTML document (20 KiB).
-pub const WEBUI_MAX_BYTES: u64 = 20480u64
+/// Strict byte budget for the rendered WebUI HTML document (28 KiB).
+pub const WEBUI_MAX_BYTES: u64 = 28672u64
 
 /// Canonical BorderSquirrel Design System hex palette (with OKLCH overrides in CSS).
 pub const BS_BG_OBSIDIAN: str = "#07080B"
@@ -27,38 +27,38 @@ pub fn is_webui_path(path: str) -> bool {
 }
 
 fn webui_css() -> str {
-    let s = ":root{--bg:${BS_BG_OBSIDIAN};--panel:${BS_BG_PANEL};--panel-hi:${BS_BG_PANEL_HI};--line:${BS_LINE_SUBTLE};--ink:${BS_INK_PRIMARY};--dim:${BS_INK_MUTED};--red:${BS_ACCENT_CRIMSON};--red-t:${BS_ACCENT_CRIMSON_TXT};--cyan:${BS_ACCENT_CHERENKOV};--ok:${BS_STATUS_OK};--warn:${BS_STATUS_WARN};color-scheme:dark}"
-    s.push("@supports (color:oklch(0 0 0)){:root{--bg:oklch(0.13 0.01 275);--panel:oklch(0.18 0.015 268);--panel-hi:oklch(0.22 0.018 265);--line:oklch(0.30 0.022 264);--ink:oklch(0.985 0.004 247);--dim:oklch(0.86 0.024 256);--red:oklch(0.586 0.253 17.6);--red-t:oklch(0.81 0.117 11.6);--cyan:oklch(0.797 0.145 211.5);--ok:oklch(0.773 0.153 163.2);--warn:oklch(0.879 0.169 91.6)}}")
-    s.push("*{box-sizing:border-box}html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}")
+    let s = ":root{--bds-bg:${BS_BG_OBSIDIAN};--bds-panel:${BS_BG_PANEL};--bds-panel-hi:${BS_BG_PANEL_HI};--bds-line:${BS_LINE_SUBTLE};--bds-ink:${BS_INK_PRIMARY};--bds-dim:${BS_INK_MUTED};--bds-red:${BS_ACCENT_CRIMSON};--bds-red-t:${BS_ACCENT_CRIMSON_TXT};--bds-cyan:${BS_ACCENT_CHERENKOV};--bds-ok:${BS_STATUS_OK};--bds-warn:${BS_STATUS_WARN};color-scheme:dark}"
+    s.push("@supports (color:oklch(0 0 0)){:root{--bds-bg:oklch(0.13 0.01 275);--bds-panel:oklch(0.18 0.015 268);--bds-panel-hi:oklch(0.22 0.018 265);--bds-line:oklch(0.30 0.022 264);--bds-ink:oklch(0.985 0.004 247);--bds-dim:oklch(0.86 0.024 256);--bds-red:oklch(0.586 0.253 17.6);--bds-red-t:oklch(0.81 0.117 11.6);--bds-cyan:oklch(0.797 0.145 211.5);--bds-ok:oklch(0.773 0.153 163.2);--bds-warn:oklch(0.879 0.169 91.6)}}")
+    s.push("*{box-sizing:border-box}html,body{margin:0;padding:0;background:var(--bds-bg);color:var(--bds-ink);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}")
     s.push(".mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}")
     s.push(".wrap{max-width:1280px;margin:0 auto;padding:18px 20px 28px}")
-    s.push(".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:16px}")
+    s.push(".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--bds-line);margin-bottom:16px}")
     s.push(".brand{display:flex;align-items:center;gap:12px}.mark{width:32px;height:32px;flex:none}")
-    s.push("h1{margin:0;font-size:18px;font-weight:700;letter-spacing:-0.015em;line-height:1.15}.sub{font-size:12px;color:var(--dim)}")
+    s.push("h1{margin:0;font-size:18px;font-weight:700;letter-spacing:-0.015em;line-height:1.15}.sub{font-size:12px;color:var(--bds-dim)}")
     s.push(".badges{display:flex;flex-wrap:wrap;align-items:center;gap:8px}")
-    s.push(".pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);font-size:12px;font-weight:600;color:var(--ink)}")
-    s.push(".pill.live{border-color:var(--cyan);color:var(--cyan)}.pill.learn{border-color:var(--warn);color:var(--warn)}.pill.ok{border-color:var(--ok);color:var(--ok)}.pill.alert{border-color:var(--red);color:var(--red-t)}")
+    s.push(".pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--bds-line);background:var(--bds-panel);font-size:12px;font-weight:600;color:var(--bds-ink)}")
+    s.push(".pill.live{border-color:var(--bds-cyan);color:var(--bds-cyan)}.pill.learn{border-color:var(--bds-warn);color:var(--bds-warn)}.pill.ok{border-color:var(--bds-ok);color:var(--bds-ok)}.pill.alert{border-color:var(--bds-red);color:var(--bds-red-t)}")
     s.push(".dot{width:8px;height:8px;border-radius:50%;background:currentColor}.pill.live .dot{animation:pulse 1.8s ease-in-out infinite}")
     s.push("@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}")
     s.push(".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px;margin-bottom:16px}")
-    s.push(".kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}")
-    s.push(".kpi .lbl{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin-bottom:4px}")
-    s.push(".kpi .val{font-size:22px;font-weight:700;letter-spacing:-0.02em;line-height:1.2}.kpi .meta{font-size:11px;color:var(--dim);margin-top:3px}")
-    s.push(".kpi.fire{border-color:var(--red);background:var(--panel-hi)}.kpi.fire .val{color:var(--red-t)}")
+    s.push(".kpi{background:var(--bds-panel);border:1px solid var(--bds-line);border-radius:10px;padding:12px 14px}")
+    s.push(".kpi .lbl{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--bds-dim);margin-bottom:4px}")
+    s.push(".kpi .val{font-size:22px;font-weight:700;letter-spacing:-0.02em;line-height:1.2}.kpi .meta{font-size:11px;color:var(--bds-dim);margin-top:3px}")
+    s.push(".kpi.fire{border-color:var(--bds-red);background:var(--bds-panel-hi)}.kpi.fire .val{color:var(--bds-red-t)}")
     s.push(".charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-bottom:16px}")
-    s.push(".card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}")
+    s.push(".card{background:var(--bds-panel);border:1px solid var(--bds-line);border-radius:10px;padding:12px 14px}")
     s.push(".ch-h{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px}")
-    s.push(".ch-t{font-size:13px;font-weight:600}.ch-v{font-size:16px;font-weight:700}.ch-m{font-size:11px;color:var(--dim);margin-top:4px;display:flex;justify-content:space-between}")
+    s.push(".ch-t{font-size:13px;font-weight:600}.ch-v{font-size:16px;font-weight:700}.ch-m{font-size:11px;color:var(--bds-dim);margin-top:4px;display:flex;justify-content:space-between}")
     s.push("svg.plot{display:block;width:100%;height:112px;overflow:visible}")
     s.push(".grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}")
-    s.push(".sec-t{margin:0 0 10px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);display:flex;justify-content:space-between;align-items:center}")
+    s.push(".sec-t{margin:0 0 10px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--bds-dim);display:flex;justify-content:space-between;align-items:center}")
     s.push(".list{display:flex;flex-direction:column;gap:6px}")
-    s.push(".row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;background:var(--panel-hi);border:1px solid var(--line);font-size:12px}")
-    s.push(".row.fire{border-color:var(--red)}.tag{padding:2px 7px;border-radius:6px;font-size:11px;font-weight:700;border:1px solid var(--line);color:var(--dim)}")
-    s.push(".tag.fire{border-color:var(--red);color:var(--red-t)}.tag.ok{border-color:var(--ok);color:var(--ok)}.tag.warn{border-color:var(--warn);color:var(--warn)}")
-    s.push(".empty{color:var(--dim);font-size:12px;padding:10px 2px}")
-    s.push("footer{margin-top:18px;padding-top:10px;border-top:1px solid var(--line);font-size:11px;color:var(--dim);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}")
-    s.push("a,button{color:var(--cyan)}a:focus-visible,button:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}")
+    s.push(".row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;background:var(--bds-panel-hi);border:1px solid var(--bds-line);font-size:12px}")
+    s.push(".row.fire{border-color:var(--bds-red)}.tag{padding:2px 7px;border-radius:6px;font-size:11px;font-weight:700;border:1px solid var(--bds-line);color:var(--bds-dim)}")
+    s.push(".tag.fire{border-color:var(--bds-red);color:var(--bds-red-t)}.tag.ok{border-color:var(--bds-ok);color:var(--bds-ok)}.tag.warn{border-color:var(--bds-warn);color:var(--bds-warn)}")
+    s.push(".empty{color:var(--bds-dim);font-size:12px;padding:10px 2px}")
+    s.push("footer{margin-top:18px;padding-top:10px;border-top:1px solid var(--bds-line);font-size:11px;color:var(--bds-dim);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}")
+    s.push("a,button{color:var(--bds-cyan)}a:focus-visible,button:focus-visible{outline:2px solid var(--bds-cyan);outline-offset:2px}")
     s.push("@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}")
     s
 }
@@ -91,6 +91,7 @@ fn webui_body() -> str {
     s.push(chart_card("mem", "RAM Free %", "host_mem_free_pct", BS_STATUS_OK))
     s.push(chart_card("swap", "Swap Used %", "host_swap_used_pct", BS_STATUS_WARN))
     s.push("</section>")
+    s.push(webui_custom_body())
     s.push("<section class=\"grid2\">")
     s.push("<div class=\"card\"><h2 class=\"sec-t\"><span>Active Alarms &amp; Rules</span><span id=\"al-cnt\" class=\"mono\">0</span></h2><div id=\"al-list\" class=\"list\"><div class=\"empty\">No alarms configured.</div></div></div>")
     s.push("<div class=\"card\"><h2 class=\"sec-t\"><span>Live Event Stream</span><span id=\"sr-cnt\" class=\"mono\">0 series</span></h2><div id=\"ev-list\" class=\"list\"><div class=\"empty\">Waiting for /v1/events SSE&hellip;</div></div></div>")
@@ -104,8 +105,7 @@ fn chart_card(id: str, title: str, metric: str, stroke: str) -> str {
 }
 
 fn webui_script() -> str {
-    let s = "(function(){"
-    s.push("var D=document,NS=D.getElementById('cs-cpu').namespaceURI,DOT=String.fromCharCode(183),MAXP=60,MAXE=8;")
+    let s = "var D=document,NS=D.getElementById('cs-cpu').namespaceURI,DOT=String.fromCharCode(183),MAXP=60,MAXE=8;"
     s.push("var C=[{id:'cpu',m:'host_cpu_busy_pct',col:'${BS_ACCENT_CHERENKOV}',pct:1},{id:'load',m:'host_load_1m',col:'${BS_ACCENT_CRIMSON_TXT}',pct:0},{id:'mem',m:'host_mem_free_pct',col:'${BS_STATUS_OK}',pct:1},{id:'swap',m:'host_swap_used_pct',col:'${BS_STATUS_WARN}',pct:1}];")
     s.push("var H={},EV=[],last5='-',last15='-',diskName='',armedTotal=0,firingTotal=0;")
     s.push("function el(id){return D.getElementById(id)}")
@@ -150,21 +150,21 @@ fn webui_script() -> str {
     s.push("syncQuery('host_load_5m',function(p){if(p.length)last5=fmt(p[p.length-1][1],0)});")
     s.push("syncQuery('host_load_15m',function(p){if(p.length)last15=fmt(p[p.length-1][1],0)});")
     s.push("if(diskName)syncQuery(diskName,function(p){if(p.length){txt('k-disk',fmt(p[p.length-1][1],1));txt('k-dsk-m',diskName)}});")
-    s.push("txt('ft-ts','Last sync: '+new Date().toLocaleTimeString())})}")
+    s.push("cSync(ms);txt('ft-ts','Last sync: '+new Date().toLocaleTimeString())})}")
     s.push("function syncAll(){syncHealth();syncMetrics();syncAlarms()}")
     s.push("function openSse(){if(!window.EventSource)return;var b=el('sse-badge'),es=new EventSource('/v1/events');")
     s.push("es.onopen=function(){b.className='pill live';txt('sse-txt','SSE Live')};")
     s.push("es.onerror=function(){b.className='pill alert';txt('sse-txt','Reconnecting')};")
     s.push("es.onmessage=function(e){if(!e.data)return;try{var ev=JSON.parse(e.data);")
-    s.push("if(ev.type==='sample'&&ev.name){pushPt(ev.name,ev.ts||0,Number(ev.value));for(var i=0;i<C.length;i++)if(C[i].m===ev.name)draw(C[i]);if(ev.name===diskName)txt('k-disk',fmt(Number(ev.value),1));txt('ft-ts','Live: '+new Date().toLocaleTimeString())}")
-    s.push("else if(ev.type){pushEv(ev.type,(ev.name||'event')+(ev.value!==undefined?' = '+ev.value:''));syncAlarms();syncHealth()}}catch(_){}}}")
-    s.push("syncAll();openSse();setInterval(syncAll,5000);})();")
+    s.push("if(ev.type==='sample'&&ev.name){pushPt(ev.name,ev.ts||0,Number(ev.value));for(var i=0;i<C.length;i++)if(C[i].m===ev.name)draw(C[i]);if(ev.name===diskName)txt('k-disk',fmt(Number(ev.value),1));cEv(ev);txt('ft-ts','Live: '+new Date().toLocaleTimeString())}")
+    s.push("else if(ev.type){cEv(ev);pushEv(ev.type,(ev.name||'event')+(ev.value!==undefined?' = '+ev.value:''));syncAlarms();syncHealth()}}catch(_){}}}")
+    s.push("syncAll();openSse();setInterval(syncAll,5000);")
     s
 }
 
-/// Renders the complete single-page HTML document (<20 KiB, zero external assets).
+/// Renders the complete single-page HTML document (<28 KiB, zero external assets).
 pub fn render_webui_html() -> str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"dark\"><title>Telltale &middot; BorderSquirrel</title><style>${webui_css()}</style></head><body>${webui_body()}<script>${webui_script()}</script></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"dark\"><title>Telltale &middot; BorderSquirrel</title><style>${webui_css()}${webui_custom_css()}</style></head><body>${webui_body()}<script>(function(){${webui_custom_script()}${webui_script()}})();</script></body></html>"
 }
 
 /// Formats an HTTP/1.1 200 response carrying the WebUI HTML and strict security headers.

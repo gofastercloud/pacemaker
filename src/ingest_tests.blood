@@ -41,24 +41,45 @@ test "ingest enforces bounded cardinality and still updates existing series" {
 
 test "ingest triggers online Welford/EWMA/MAD anomaly and emits SSE event" {
     let st = ApiState.new(MetricRegistry.with_defaults())
-    let l: Vec<MetricLabel> = [MetricLabel { key: "app", value: "worker" }]
     for i in 0..12u64 {
         let v = 10.0 + (i % 2u64).to_f64() * 0.2
-        let r = handle_request(mut st, "POST", "/v1/ingest", "name=job_latency_ms&type=gauge&value=${v}&ts=${i + 1u64}&l.app=worker")
+        let r = handle_request(mut st, "POST", "/v1/ingest", "name=job_latency_ms&type=gauge&value=${v}&ts=${i + 1u64}&l.zone=au&l.app=worker")
         assert(r.status == 200u16 && r.body.contains("\"anomaly\":false"))
     }
-    let spike = handle_request(mut st, "POST", "/v1/ingest", "name=job_latency_ms&type=gauge&value=500.0&ts=99&l.app=worker")
+    let spike = handle_request(mut st, "POST", "/v1/ingest", "name=job_latency_ms&type=gauge&value=500.0&ts=99&l.zone=au&l.app=worker")
     assert(spike.status == 200u16 && spike.body.contains("\"anomaly\":true"))
     assert(st.ingest.anomalies_total == 1u64)
 
     let evs = collect_events(mut st)
-    assert(evs.len() == 1u64 && evs[0].contains("\"type\":\"ingest_anomaly\"") && evs[0].contains("ewma_mean"))
+    assert(evs.len() == 1u64)
+    assert(evs[0].contains("\"type\":\"ingest_anomaly\""))
+    assert(evs[0].contains("\"name\":\"job_latency_ms\""))
+    assert(evs[0].contains("\"labels\":{\"app\":\"worker\",\"zone\":\"au\"}"))
+    assert(evs[0].contains("ewma_mean"))
+    assert(evs[0].contains("welford_z"))
+    assert(evs[0].contains("mad_z"))
     assert(collect_events(mut st).len() == 0u64)
 
+    // Verify buffered /v1/anomalies payload also carries the labels object.
+    let buf_resp = handle_request(mut st, "GET", "/v1/anomalies", "")
+    assert(buf_resp.status == 200u16 && buf_resp.body.contains("\"labels\":{"))
+
     // Verify pushed data landed directly in MetricRegistry ring buffer.
-    let q = handle_request(mut st, "GET", "/v1/query?name=job_latency_ms&l.app=worker&n=2", "")
+    let q = handle_request(mut st, "GET", "/v1/query?name=job_latency_ms&l.app=worker&l.zone=au&n=2", "")
     let pts = parse_points(q.body)
     assert(q.status == 200u16 && pts.len() == 2u64 && pts[1].0 == 99u64 && pts[1].1 == 500.0)
+}
+
+test "unlabelled ingest anomaly SSE event emits empty labels object" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    for i in 0..12u64 {
+        let v = 5.0 + (i % 2u64).to_f64() * 0.1
+        assert(handle_request(mut st, "POST", "/v1/ingest", "name=acme_depth&type=gauge&value=${v}&ts=${i + 1u64}").status == 200u16)
+    }
+    let spike = handle_request(mut st, "POST", "/v1/ingest", "name=acme_depth&type=gauge&value=250.0&ts=77")
+    assert(spike.status == 200u16 && spike.body.contains("\"anomaly\":true"))
+    let evs = collect_events(mut st)
+    assert(evs.len() == 1u64 && evs[0].contains("\"labels\":{}") && evs[0].contains("\"name\":\"acme_depth\""))
 }
 
 test "ingest router validation and Prometheus /metrics exposition" {

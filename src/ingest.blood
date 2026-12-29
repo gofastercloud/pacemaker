@@ -222,7 +222,7 @@ fn format_anomaly_event(a: IngestAnomaly) -> str {
         .Some(z) => "${z}",
         .None => "null",
     }
-    "{\"type\":\"ingest_anomaly\",\"name\":${std.json.encode(a.name)},\"ts\":${a.ts_ns},\"value\":${a.value},\"welford_z\":${wz},\"ewma_mean\":${a.ewma_mean},\"mad_z\":${mz}}"
+    "{\"type\":\"ingest_anomaly\",\"name\":${std.json.encode(a.name)},\"labels\":${labels_json(a.labels)},\"ts\":${a.ts_ns},\"value\":${a.value},\"welford_z\":${wz},\"ewma_mean\":${a.ewma_mean},\"mad_z\":${mz}}"
 }
 
 fn update_series_stats(mut eng: IngestEngine, slot: u64, value: f64, ts_ns: u64) -> Option<IngestAnomaly> {
