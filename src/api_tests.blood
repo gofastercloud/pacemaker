@@ -106,7 +106,7 @@ test "serve_conn answers over a socketpair and retains SSE streams" {
 test "uds listener is 0700 and same-uid clients are served" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-api-${pid}.sock"
+        let path = "/tmp/telltale-api-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch {
             _ => {
@@ -203,7 +203,7 @@ test "current_uid_checked fails closed and legacy current_uid never returns root
     }
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-invalid-uid-${pid}.sock"
+        let path = "/tmp/telltale-invalid-uid-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch {
             _ => { assert(false); return }
@@ -230,7 +230,7 @@ test "uds owner/mode guard rejects symlinks, non-sockets, wrong mode, wrong uid,
     assert((try { check_uds_stat(.Other, 49152u16 + 448u16, 502u32, 501u32, "/s")? }) is .Err(_))
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let base = "/tmp/pacemaker-uds-guard-${pid}"
+        let base = "/tmp/telltale-uds-guard-${pid}"
         let bad_file = "${base}.file"
         let sym = "${base}.sym"
         let bad_sock = "${base}.0755.sock"

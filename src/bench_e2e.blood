@@ -1,7 +1,7 @@
 /// Benchmark runners: honest in-process microbenchmarks and live 0700 UDS / host `/metrics` e2e runners.
 namespace pacemaker
 
-/// Silent event sink so live `PacemakerEngine.step` benchmarks do not emit lines to stdout.
+/// Silent event sink so live `TelltaleEngine.step` benchmarks do not emit lines to stdout.
 layer BenchNullSink: EventSink {
     fn emit_line(_line: str, _uds_path: Option<str>) fails { PacemakerError } {
         ()
@@ -35,7 +35,7 @@ pub fn is_ingest_http_200_ok(raw: str) -> bool {
 /// Returns true ONLY for a valid HTTP/1.1 200 OK Prometheus `/metrics` scrape response.
 pub fn is_http_200_metrics_ok(raw: str) -> bool {
     match parse_response(raw) {
-        .Some(resp) => resp.status == 200u16 && resp.body.contains("pacemaker_load_1m"),
+        .Some(resp) => resp.status == 200u16 && resp.body.contains("telltale_load_1m"),
         .None => false,
     }
 }
@@ -197,7 +197,7 @@ fn drain_tcp_response(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Net 
 /// Counts ONLY HTTP 200 accepted responses in timed throughput/percentile population.
 pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let pid = std.sys.Process.pid()
-    let sock_path = "/tmp/pacemaker-bench-${pid}-${std.sys.Clock.now()}.sock"
+    let sock_path = "/tmp/telltale-bench-${pid}-${std.sys.Clock.now()}.sock"
     let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
     let srv = ApiServer.start(.Some(sock_path.clone()), .None) catch {
         e => return make_bench_result("uds_post_ingest_${cfg.series}", "e2e", cfg.e2e_iters, [], 0u64, 0u64, "UDS start failed: ${e}")
@@ -254,12 +254,12 @@ pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys
     make_bench_result("uds_post_ingest_${cfg.series}", "e2e", cfg.e2e_iters, ok_samples.view_of(), ok_total_ns, 0u64, note)
 }
 
-/// Live `PacemakerEngine.step` host probe + loopback HTTP/1.1 `GET /metrics` scrape benchmark.
+/// Live `TelltaleEngine.step` host probe + loopback HTTP/1.1 `GET /metrics` scrape benchmark.
 /// Counts ONLY HTTP 200 ok scrapes in timed throughput/percentile population.
 pub fn run_host_step_scrape_e2e(cfg: BenchConfig) -> BenchSampleResult needs { ProbeBackend, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
     let pcfg = PacemakerConfig.defaults()
     pcfg.anomalies_only = true
-    let engine = PacemakerEngine.new(pcfg)
+    let engine = TelltaleEngine.new(pcfg)
     engine.metrics_init = true
     let srv = MetricsServer.bind("127.0.0.1:0") catch {
         e => return make_bench_result("host_step_metrics_scrape", "e2e", cfg.scrape_iters, [], 0u64, 0u64, "metrics bind failed: ${e}")
@@ -300,6 +300,6 @@ pub fn run_host_step_scrape_e2e(cfg: BenchConfig) -> BenchSampleResult needs { P
         }
     }
     srv.close()
-    let note = "live PacemakerEngine.step host probe + loopback /metrics scrape (last_bytes=${last_bytes}, dropped=${non_ok})"
+    let note = "live TelltaleEngine.step host probe + loopback /metrics scrape (last_bytes=${last_bytes}, dropped=${non_ok})"
     make_bench_result("host_step_metrics_scrape", "e2e", cfg.scrape_iters, ok_samples.view_of(), ok_total_ns, 0u64, note)
 }

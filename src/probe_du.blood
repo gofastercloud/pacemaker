@@ -35,19 +35,19 @@ pub fn collect_dir_from_cmd(
     let res = try { run_cmd_output_bounded(program, args, DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_MAX_BYTES)? }
     match res {
         .Err(e) => {
-            std.sys.Stdio.eprintln("pacemaker warning: skipping dir '${budget.path}': ${e}")
+            std.sys.Stdio.eprintln("telltale warning: skipping dir '${budget.path}': ${e}")
             .None
         }
         .Ok((status, raw)) => {
             match resolve_du_sk_mib(status, raw) {
                 .Some(used_mib) => {
                     if !(status is .Code { code: 0u8 }) {
-                        std.sys.Stdio.eprintln("pacemaker warning: du exited with ${status} for '${budget.path}'; using reported total (${used_mib} MiB)")
+                        std.sys.Stdio.eprintln("telltale warning: du exited with ${status} for '${budget.path}'; using reported total (${used_mib} MiB)")
                     }
                     .Some(DirStat { path: budget.path.clone(), used_mib: used_mib, max_mib: budget.max_mib })
                 }
                 .None => {
-                    std.sys.Stdio.eprintln("pacemaker warning: skipping dir '${budget.path}': du exited with ${status} without valid KiB total")
+                    std.sys.Stdio.eprintln("telltale warning: skipping dir '${budget.path}': du exited with ${status} without valid KiB total")
                     .None
                 }
             }

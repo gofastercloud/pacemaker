@@ -1,4 +1,4 @@
-/// pacemaker.mcp_tools: the 11 MCP tool definitions and their mapping onto local API requests.
+/// telltale.mcp_tools: the 11 MCP tool definitions and their mapping onto local API requests.
 /// The same plans back the CLI verbs, so both surfaces stay in lockstep.
 namespace pacemaker
 
@@ -39,27 +39,27 @@ fn tool_def(name: str, desc: str, schema_raw: str, read_only: bool) -> mcp.Tool 
     mcp.Tool.with_annotations(t, mcp.Tool.Annotations { read_only_hint: .Some(read_only) })
 }
 
-/// Default point limit for MCP `pacemaker_query_series` and CLI `query` calls.
+/// Default point limit for MCP `telltale_query_series` and CLI `query` calls.
 pub const DEFAULT_QUERY_POINTS: u64 = 20u64
 
-/// The MCP tool catalog served by `pacemaker mcp` (11 tools, compact schemas validated by `mcp.Schema`).
+/// The MCP tool catalog served by `telltale mcp` (11 tools, compact schemas validated by `mcp.Schema`).
 pub fn pacemaker_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     let out: Vec<mcp.Tool> = []
     let empty = r#"{"type":"object","properties":{}}"#
     let metric = r#""name":{"type":"string"}"#
     let labels = r#""labels":{"type":"array","items":{"type":"string"},"description":"k=v"}"#
     let dur = r#""duration":{"type":"string","description":"30m,2h,1d"}"#
-    out.push(tool_def("pacemaker_status", "Daemon counts and learning state.", empty, true)?)
-    out.push(tool_def("pacemaker_list_metrics", "List metric names, series counts, label keys.", empty, true)?)
-    out.push(tool_def("pacemaker_query_series", "Recent [ts_ns,value] points (default 20).", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"default\":${DEFAULT_QUERY_POINTS}}},\"required\":[\"name\"]}", true)?)
-    out.push(tool_def("pacemaker_ingest_metric", "Push gauge/counter sample.", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"value\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\",\"enum\":[\"gauge\",\"counter\"],\"default\":\"gauge\"},\"ts_ns\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"name\",\"value\"]}", false)?)
-    out.push(tool_def("pacemaker_list_anomalies", "Recent anomalies (oldest first).", empty, true)?)
-    out.push(tool_def("pacemaker_list_alarms", "List alarms and rules.", empty, true)?)
-    out.push(tool_def("pacemaker_create_alarm", "Create threshold, composite, or runway alarm.", "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"composite\",\"runway\"]},${metric},${labels},\"op\":{\"type\":\"string\",\"enum\":[\"gt\",\"lt\"]},\"threshold\":{\"type\":\"number\"},\"conditions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"metric,op,threshold[,horizon_s]\"},\"combine\":{\"type\":\"string\",\"enum\":[\"and\",\"or\"],\"default\":\"and\"},\"for_s\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"kind\",\"name\"]}", false)?)
-    out.push(tool_def("pacemaker_delete_alarm", "Delete alarm or rule by id.", "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"rule\"],\"default\":\"threshold\"}},\"required\":[\"id\"]}", false)?)
-    out.push(tool_def("pacemaker_snooze_alarm", "Mute rule by fingerprint or id.", "{\"type\":\"object\",\"properties\":{${dur},\"fingerprint\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"duration\"]}", false)?)
-    out.push(tool_def("pacemaker_learning_status", "Learning Mode state.", empty, true)?)
-    out.push(tool_def("pacemaker_start_learning", "Restart silent Learning Mode window.", "{\"type\":\"object\",\"properties\":{${dur}},\"required\":[\"duration\"]}", false)?)
+    out.push(tool_def("telltale_status", "Daemon counts and learning state.", empty, true)?)
+    out.push(tool_def("telltale_list_metrics", "List metric names, series counts, label keys.", empty, true)?)
+    out.push(tool_def("telltale_query_series", "Recent [ts_ns,value] points (default 20).", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"default\":${DEFAULT_QUERY_POINTS}}},\"required\":[\"name\"]}", true)?)
+    out.push(tool_def("telltale_ingest_metric", "Push gauge/counter sample.", "{\"type\":\"object\",\"properties\":{${metric},${labels},\"value\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\",\"enum\":[\"gauge\",\"counter\"],\"default\":\"gauge\"},\"ts_ns\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"name\",\"value\"]}", false)?)
+    out.push(tool_def("telltale_list_anomalies", "Recent anomalies (oldest first).", empty, true)?)
+    out.push(tool_def("telltale_list_alarms", "List alarms and rules.", empty, true)?)
+    out.push(tool_def("telltale_create_alarm", "Create threshold, composite, or runway alarm.", "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"composite\",\"runway\"]},${metric},${labels},\"op\":{\"type\":\"string\",\"enum\":[\"gt\",\"lt\"]},\"threshold\":{\"type\":\"number\"},\"conditions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"metric,op,threshold[,horizon_s]\"},\"combine\":{\"type\":\"string\",\"enum\":[\"and\",\"or\"],\"default\":\"and\"},\"for_s\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"kind\",\"name\"]}", false)?)
+    out.push(tool_def("telltale_delete_alarm", "Delete alarm or rule by id.", "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"kind\":{\"type\":\"string\",\"enum\":[\"threshold\",\"rule\"],\"default\":\"threshold\"}},\"required\":[\"id\"]}", false)?)
+    out.push(tool_def("telltale_snooze_alarm", "Mute rule by fingerprint or id.", "{\"type\":\"object\",\"properties\":{${dur},\"fingerprint\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"duration\"]}", false)?)
+    out.push(tool_def("telltale_learning_status", "Learning Mode state.", empty, true)?)
+    out.push(tool_def("telltale_start_learning", "Restart silent Learning Mode window.", "{\"type\":\"object\",\"properties\":{${dur}},\"required\":[\"duration\"]}", false)?)
     out
 }
 
@@ -165,34 +165,34 @@ fn snooze_request(a: ToolArgs) -> ClientRequest fails { ToolError } {
     fail bad_arg("snooze needs fingerprint or id")
 }
 
-/// Maps a tool name and its JSON arguments onto labelled local API requests (several for `pacemaker_list_alarms`).
+/// Maps a tool name and its JSON arguments onto labelled local API requests (several for `telltale_list_alarms`).
 pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { ToolError } {
     let a = std.json.decode_bytes<ToolArgs>(args_raw) catch {
         bad => fail bad_arg("invalid arguments: ${bad.format()}")
     }
-    if tool == "pacemaker_status" {
+    if tool == "telltale_status" {
         return single(client_status())
     }
-    if tool == "pacemaker_list_metrics" {
+    if tool == "telltale_list_metrics" {
         return single(client_metrics())
     }
-    if tool == "pacemaker_list_anomalies" {
+    if tool == "telltale_list_anomalies" {
         return single(client_anomalies())
     }
-    if tool == "pacemaker_learning_status" {
+    if tool == "telltale_learning_status" {
         return single(client_learning())
     }
-    if tool == "pacemaker_list_alarms" {
+    if tool == "telltale_list_alarms" {
         let out: Vec<(str, ClientRequest)> = []
         out.push(("alarms", client_alarms()))
         out.push(("rules", client_rules()))
         return out
     }
-    if tool == "pacemaker_query_series" {
+    if tool == "telltale_query_series" {
         let name = req_str(a.name.clone(), "name")?
         return single(need(client_query(name, label_list(a.labels.clone())?, a.n.clone() ?? DEFAULT_QUERY_POINTS), "query")?)
     }
-    if tool == "pacemaker_ingest_metric" {
+    if tool == "telltale_ingest_metric" {
         let name = req_str(a.name.clone(), "name")?
         let value = a.value.clone() ?? fail bad_arg("missing required argument 'value'")
         let kind = a.kind.clone() ?? "gauge"
@@ -201,20 +201,20 @@ pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { 
         }
         return single(need(client_ingest(name, label_list(a.labels.clone())?, value, kind == "counter", a.ts_ns.clone() ?? 0u64), "sample")?)
     }
-    if tool == "pacemaker_create_alarm" {
+    if tool == "telltale_create_alarm" {
         return single(alarm_request(a)?)
     }
-    if tool == "pacemaker_delete_alarm" {
+    if tool == "telltale_delete_alarm" {
         let id = req_u64(a.id.clone(), "id")?
         if (a.kind.clone() ?? "threshold") == "rule" {
             return single(client_delete_rule(id))
         }
         return single(client_delete_alarm(id))
     }
-    if tool == "pacemaker_snooze_alarm" {
+    if tool == "telltale_snooze_alarm" {
         return single(snooze_request(a)?)
     }
-    if tool == "pacemaker_start_learning" {
+    if tool == "telltale_start_learning" {
         let raw = req_str(a.duration.clone(), "duration")?
         let secs = parse_duration_secs(raw) catch { _ => fail bad_arg("invalid duration '${raw}' (use e.g. 2h or 24h)") }
         return single(need(client_start_learning(secs), "learning window")?)

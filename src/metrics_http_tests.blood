@@ -46,9 +46,9 @@ test "MetricsExporter resets stale labels for removed mounts, dirs, and procs" {
     )
     let r1 = exp.update(snap1)
     assert(r1.dropped == 0u64 && r1.stale_reset == 0u64)
-    assert(r1.body.contains("pacemaker_disk_free_pct{mount=\"/mnt/tmp\"} 25"))
-    assert(r1.body.contains("pacemaker_dir_used_mib{path=\"/tmp/scratch\"} 200"))
-    assert(r1.body.contains("pacemaker_proc_rss_kib{pid=\"20\",name=\"beta\"} 8192"))
+    assert(r1.body.contains("telltale_disk_free_pct{mount=\"/mnt/tmp\"} 25"))
+    assert(r1.body.contains("telltale_dir_used_mib{path=\"/tmp/scratch\"} 200"))
+    assert(r1.body.contains("telltale_proc_rss_kib{pid=\"20\",name=\"beta\"} 8192"))
 
     let snap2 = make_metrics_snap(
         2u64,
@@ -58,9 +58,9 @@ test "MetricsExporter resets stale labels for removed mounts, dirs, and procs" {
     )
     let r2 = exp.update(snap2)
     assert(r2.stale_reset == 3u64)
-    assert(r2.body.contains("pacemaker_disk_free_pct{mount=\"/mnt/tmp\"} 0"))
-    assert(r2.body.contains("pacemaker_dir_used_mib{path=\"/tmp/scratch\"} 0"))
-    assert(r2.body.contains("pacemaker_proc_rss_kib{pid=\"20\",name=\"beta\"} 0"))
+    assert(r2.body.contains("telltale_disk_free_pct{mount=\"/mnt/tmp\"} 0"))
+    assert(r2.body.contains("telltale_dir_used_mib{path=\"/tmp/scratch\"} 0"))
+    assert(r2.body.contains("telltale_proc_rss_kib{pid=\"20\",name=\"beta\"} 0"))
 
     // Next tick evicts previously-reset labels so cardinality stays bounded.
     let r3 = exp.update(snap2)
@@ -70,7 +70,7 @@ test "MetricsExporter resets stale labels for removed mounts, dirs, and procs" {
     assert(!r3.body.contains("beta"))
 }
 
-test "MetricsExporter counts dropped pacemaker_proc_rss_kib series under cardinality cap" {
+test "MetricsExporter counts dropped telltale_proc_rss_kib series under cardinality cap" {
     let exp = MetricsExporter.new(2u64)
     let procs: Vec<ProcStat> = [
         ProcStat { pid: 1u64, name: "p1", cpu_pct: 1.0, rss_kib: 100u64 },
@@ -82,10 +82,10 @@ test "MetricsExporter counts dropped pacemaker_proc_rss_kib series under cardina
     let r = exp.update(make_metrics_snap(1u64, [], [], procs))
     assert(r.dropped == 3u64)
     assert(exp.last_dropped == 3u64)
-    assert(r.body.contains("pacemaker_proc_rss_kib{pid=\"1\",name=\"p1\"} 100"))
-    assert(r.body.contains("pacemaker_proc_rss_kib{pid=\"2\",name=\"p2\"} 200"))
+    assert(r.body.contains("telltale_proc_rss_kib{pid=\"1\",name=\"p1\"} 100"))
+    assert(r.body.contains("telltale_proc_rss_kib{pid=\"2\",name=\"p2\"} 200"))
     assert(!r.body.contains("pid=\"3\""))
-    assert(r.body.contains("pacemaker_metrics_dropped_total 3"))
+    assert(r.body.contains("telltale_metrics_dropped_total 3"))
 }
 
 test "WriteLoopState handles partial writes, WouldBlock retries, and fails closed on errors" {
@@ -206,8 +206,8 @@ test "scrapes_total increments ONLY on successful 200 OK GET /metrics" {
         std.sys.Net.close_quiet(move c5)
         let txt5 = std.text.from_utf8_lossy(b5.view_of())
         assert(txt5.starts_with("HTTP/1.1 200 OK"))
-        assert(txt5.contains("pacemaker_load_1m 1.5"))
-        assert(txt5.contains("pacemaker_scrapes_total 1"))
+        assert(txt5.contains("telltale_load_1m 1.5"))
+        assert(txt5.contains("telltale_scrapes_total 1"))
         assert(srv.scrapes_total == 1u64)
 
         srv.close()
@@ -226,13 +226,13 @@ layer NoopEventSink: EventSink {
     }
 }
 
-test "PacemakerEngine.step fails before mutating state on invalid metrics addr and does not mark metrics_init" {
+test "TelltaleEngine.step fails before mutating state on invalid metrics addr and does not mark metrics_init" {
     provide { std.sys.Host, SilentProbe, NoopEventSink } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "not-an-ip-addr")
             let cfg = PacemakerConfig.defaults()
             cfg.anomalies_only = true
-            let engine = PacemakerEngine.new(cfg)
+            let engine = TelltaleEngine.new(cfg)
             let res = try { engine.step(100u64)? }
             assert(res is .Err(_))
             assert(!engine.metrics_init)
@@ -242,13 +242,13 @@ test "PacemakerEngine.step fails before mutating state on invalid metrics addr a
     }
 }
 
-test "PacemakerEngine.step initializes metrics server from env and serves /metrics" {
+test "TelltaleEngine.step initializes metrics server from env and serves /metrics" {
     provide { std.sys.Host, SilentProbe, NoopEventSink } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "127.0.0.1:0")
             let cfg = PacemakerConfig.defaults()
             cfg.anomalies_only = true
-            let engine = PacemakerEngine.new(cfg)
+            let engine = TelltaleEngine.new(cfg)
             assert(!engine.metrics_init)
             let _ = engine.step(100u64) catch { _ => { assert(false); return } }
             assert(engine.metrics_init)
@@ -268,7 +268,7 @@ test "PacemakerEngine.step initializes metrics server from env and serves /metri
             std.sys.Net.close_quiet(move c)
             let text = std.text.from_utf8_lossy(buf.view_of())
             assert(text.starts_with("HTTP/1.1 200 OK"))
-            assert(text.contains("pacemaker_load_1m 1.5"))
+            assert(text.contains("telltale_load_1m 1.5"))
             match engine.metrics_server {
                 .Some(ms2) => {
                     assert(ms2.scrapes_total == 1u64)
@@ -334,15 +334,15 @@ test "MetricsExporter emits HELP and TYPE once per family and groups multi-label
         ],
     )
     let r = exp.update(snap)
-    assert(count_line_prefix(r.body, "# HELP pacemaker_disk_free_pct ") == 1u64)
-    assert(count_line_prefix(r.body, "# TYPE pacemaker_disk_free_pct ") == 1u64)
-    assert(count_line_prefix(r.body, "# HELP pacemaker_disk_avail_kib ") == 1u64)
-    assert(count_line_prefix(r.body, "# TYPE pacemaker_disk_avail_kib ") == 1u64)
-    assert(count_line_prefix(r.body, "# HELP pacemaker_dir_used_mib ") == 1u64)
-    assert(count_line_prefix(r.body, "# TYPE pacemaker_dir_max_mib ") == 1u64)
-    assert(count_line_prefix(r.body, "# HELP pacemaker_proc_rss_kib ") == 1u64)
-    assert(count_line_prefix(r.body, "# TYPE pacemaker_proc_rss_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP telltale_disk_free_pct ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE telltale_disk_free_pct ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP telltale_disk_avail_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE telltale_disk_avail_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP telltale_dir_used_mib ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE telltale_dir_max_mib ") == 1u64)
+    assert(count_line_prefix(r.body, "# HELP telltale_proc_rss_kib ") == 1u64)
+    assert(count_line_prefix(r.body, "# TYPE telltale_proc_rss_kib ") == 1u64)
     let body = exp.render_for_scrape("", 2u64)
-    assert(count_line_prefix(body, "# HELP pacemaker_scrapes_total ") == 1u64)
-    assert(count_line_prefix(body, "# TYPE pacemaker_scrapes_total ") == 1u64)
+    assert(count_line_prefix(body, "# HELP telltale_scrapes_total ") == 1u64)
+    assert(count_line_prefix(body, "# TYPE telltale_scrapes_total ") == 1u64)
 }

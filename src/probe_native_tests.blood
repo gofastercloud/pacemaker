@@ -180,7 +180,7 @@ test "live native probes match bounded subprocess fallbacks within drift toleran
         assert(abs_diff_f64(nv_root.free_pct, fb_root.free_pct) <= 2.0)
 
         // Missing path fails closed to .None.
-        assert(native_statvfs("/nonexistent/pacemaker-missing-mount-999") is .None)
+        assert(native_statvfs("/nonexistent/telltale-missing-mount-999") is .None)
 
         // getloadavg returns finite non-negative triplet.
         let .Some((l1, l5, l15)) = native_getloadavg() else {

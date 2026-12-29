@@ -1,4 +1,4 @@
-/// Fixed-capacity O(1) circular history buffer for continuous `pacemaker` samples.
+/// Fixed-capacity O(1) circular history buffer for continuous `telltale` samples.
 namespace pacemaker
 
 /// Bounded ring buffer storing up to `capacity` `SystemSnapshot`s with zero unbounded growth.

@@ -1,4 +1,4 @@
-/// Shared bounded non-blocking HTTP/1.1 wire transport helpers for `pacemaker`.
+/// Shared bounded non-blocking HTTP/1.1 wire transport helpers for `telltale`.
 /// Zero external dependencies and zero cross-module references to private `api_http` helpers.
 namespace pacemaker
 

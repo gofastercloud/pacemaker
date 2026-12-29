@@ -168,33 +168,33 @@ fn rec_platform(mut reg: MetricRegistry, name: str, labels: [MetricLabel], ts_ns
 }
 
 fn record_gpu(mut reg: MetricRegistry, g: GpuStat, ts_ns: u64) -> u64 {
-    let n = rec_platform(mut reg, "pacemaker_gpu_info", [MetricLabel { key: "model", value: g.model.clone() }], ts_ns, 1.0)
-    n += rec_platform(mut reg, "pacemaker_gpu_device_utilization_pct", [], ts_ns, g.device_util_pct)
-    n += rec_platform(mut reg, "pacemaker_gpu_renderer_utilization_pct", [], ts_ns, g.renderer_util_pct)
-    n += rec_platform(mut reg, "pacemaker_gpu_tiler_utilization_pct", [], ts_ns, g.tiler_util_pct)
-    n += rec_platform(mut reg, "pacemaker_gpu_in_use_system_memory_bytes", [], ts_ns, g.in_use_sys_mem_bytes.to_f64())
-    n += rec_platform(mut reg, "pacemaker_gpu_alloc_system_memory_bytes", [], ts_ns, g.alloc_sys_mem_bytes.to_f64())
-    n += rec_platform(mut reg, "pacemaker_gpu_allocated_pb_bytes", [], ts_ns, g.allocated_pb_bytes.to_f64())
-    n += rec_platform(mut reg, "pacemaker_gpu_tiled_scene_bytes", [], ts_ns, g.tiled_scene_bytes.to_f64())
-    n += rec_platform(mut reg, "pacemaker_gpu_split_scene_count", [], ts_ns, g.split_scene_count.to_f64())
-    n += rec_platform(mut reg, "pacemaker_gpu_recovery_count", [], ts_ns, g.recovery_count.to_f64())
+    let n = rec_platform(mut reg, "telltale_gpu_info", [MetricLabel { key: "model", value: g.model.clone() }], ts_ns, 1.0)
+    n += rec_platform(mut reg, "telltale_gpu_device_utilization_pct", [], ts_ns, g.device_util_pct)
+    n += rec_platform(mut reg, "telltale_gpu_renderer_utilization_pct", [], ts_ns, g.renderer_util_pct)
+    n += rec_platform(mut reg, "telltale_gpu_tiler_utilization_pct", [], ts_ns, g.tiler_util_pct)
+    n += rec_platform(mut reg, "telltale_gpu_in_use_system_memory_bytes", [], ts_ns, g.in_use_sys_mem_bytes.to_f64())
+    n += rec_platform(mut reg, "telltale_gpu_alloc_system_memory_bytes", [], ts_ns, g.alloc_sys_mem_bytes.to_f64())
+    n += rec_platform(mut reg, "telltale_gpu_allocated_pb_bytes", [], ts_ns, g.allocated_pb_bytes.to_f64())
+    n += rec_platform(mut reg, "telltale_gpu_tiled_scene_bytes", [], ts_ns, g.tiled_scene_bytes.to_f64())
+    n += rec_platform(mut reg, "telltale_gpu_split_scene_count", [], ts_ns, g.split_scene_count.to_f64())
+    n += rec_platform(mut reg, "telltale_gpu_recovery_count", [], ts_ns, g.recovery_count.to_f64())
     n
 }
 
 fn record_cgroup(mut reg: MetricRegistry, c: CgroupStat, ts_ns: u64) -> u64 {
-    let n = rec_platform(mut reg, "pacemaker_cgroup_memory_current_bytes", [], ts_ns, c.memory_current_bytes.to_f64())
+    let n = rec_platform(mut reg, "telltale_cgroup_memory_current_bytes", [], ts_ns, c.memory_current_bytes.to_f64())
     if c.memory_max_bytes is .Some(mx) {
-        n += rec_platform(mut reg, "pacemaker_cgroup_memory_limit_bytes", [], ts_ns, mx.to_f64())
+        n += rec_platform(mut reg, "telltale_cgroup_memory_limit_bytes", [], ts_ns, mx.to_f64())
     }
-    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_usage_seconds_total", [], ts_ns, c.cpu_usage_usec.to_f64() / 1000000.0)
-    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_user_seconds_total", [], ts_ns, c.cpu_user_usec.to_f64() / 1000000.0)
-    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_system_seconds_total", [], ts_ns, c.cpu_system_usec.to_f64() / 1000000.0)
-    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_periods_total", [], ts_ns, c.cpu_nr_periods.to_f64())
-    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_throttled_total", [], ts_ns, c.cpu_nr_throttled.to_f64())
-    n += rec_platform(mut reg, "pacemaker_cgroup_cpu_throttled_seconds_total", [], ts_ns, c.cpu_throttled_usec.to_f64() / 1000000.0)
-    n += rec_platform(mut reg, "pacemaker_cgroup_pids_current", [], ts_ns, c.pids_current.to_f64())
+    n += rec_platform(mut reg, "telltale_cgroup_cpu_usage_seconds_total", [], ts_ns, c.cpu_usage_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "telltale_cgroup_cpu_user_seconds_total", [], ts_ns, c.cpu_user_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "telltale_cgroup_cpu_system_seconds_total", [], ts_ns, c.cpu_system_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "telltale_cgroup_cpu_periods_total", [], ts_ns, c.cpu_nr_periods.to_f64())
+    n += rec_platform(mut reg, "telltale_cgroup_cpu_throttled_total", [], ts_ns, c.cpu_nr_throttled.to_f64())
+    n += rec_platform(mut reg, "telltale_cgroup_cpu_throttled_seconds_total", [], ts_ns, c.cpu_throttled_usec.to_f64() / 1000000.0)
+    n += rec_platform(mut reg, "telltale_cgroup_pids_current", [], ts_ns, c.pids_current.to_f64())
     if c.pids_max is .Some(pm) {
-        n += rec_platform(mut reg, "pacemaker_cgroup_pids_limit", [], ts_ns, pm.to_f64())
+        n += rec_platform(mut reg, "telltale_cgroup_pids_limit", [], ts_ns, pm.to_f64())
     }
     n
 }
@@ -202,15 +202,15 @@ fn record_cgroup(mut reg: MetricRegistry, c: CgroupStat, ts_ns: u64) -> u64 {
 fn record_pressure(mut reg: MetricRegistry, p: HostPressure, ts_ns: u64) -> u64 {
     let n = 0u64
     if p.memory_free_pct is .Some(f) {
-        n += rec_platform(mut reg, "pacemaker_memory_free_pct", [], ts_ns, f)
+        n += rec_platform(mut reg, "telltale_memory_free_pct", [], ts_ns, f)
     }
-    n += rec_platform(mut reg, "pacemaker_thermal_warning_level", [], ts_ns, p.thermal_warning_level.to_f64())
-    n += rec_platform(mut reg, "pacemaker_cpu_speed_limit_pct", [], ts_ns, p.cpu_speed_limit_pct.to_f64())
+    n += rec_platform(mut reg, "telltale_thermal_warning_level", [], ts_ns, p.thermal_warning_level.to_f64())
+    n += rec_platform(mut reg, "telltale_cpu_speed_limit_pct", [], ts_ns, p.cpu_speed_limit_pct.to_f64())
     n
 }
 
 /// Records every available platform gauge into `reg` at `ts_ns`; absent sources record nothing.
-/// Returns the number of samples the registry accepted. Label sets are bounded: only `model` on `pacemaker_gpu_info`.
+/// Returns the number of samples the registry accepted. Label sets are bounded: only `model` on `telltale_gpu_info`.
 pub fn record_platform(mut reg: MetricRegistry, snap: PlatformSnapshot, ts_ns: u64) -> u64 {
     let n = 0u64
     if snap.gpu is .Some(g) {
@@ -227,29 +227,29 @@ pub fn record_platform(mut reg: MetricRegistry, snap: PlatformSnapshot, ts_ns: u
 
 /// Help text and Prometheus type for each platform family name; `None` for any other registry series.
 fn platform_meta(name: str) -> Option<(str, str)> {
-    if name == "pacemaker_gpu_info" { return .Some(("Apple GPU model (label-only info series).", "gauge")) }
-    if name == "pacemaker_gpu_device_utilization_pct" { return .Some(("GPU device utilization percentage.", "gauge")) }
-    if name == "pacemaker_gpu_renderer_utilization_pct" { return .Some(("GPU renderer utilization percentage.", "gauge")) }
-    if name == "pacemaker_gpu_tiler_utilization_pct" { return .Some(("GPU tiler utilization percentage.", "gauge")) }
-    if name == "pacemaker_gpu_in_use_system_memory_bytes" { return .Some(("GPU in-use system memory in bytes.", "gauge")) }
-    if name == "pacemaker_gpu_alloc_system_memory_bytes" { return .Some(("GPU allocated system memory in bytes.", "gauge")) }
-    if name == "pacemaker_gpu_allocated_pb_bytes" { return .Some(("GPU allocated parameter buffer size in bytes.", "gauge")) }
-    if name == "pacemaker_gpu_tiled_scene_bytes" { return .Some(("GPU tiled scene size in bytes.", "gauge")) }
-    if name == "pacemaker_gpu_split_scene_count" { return .Some(("GPU split scene count.", "gauge")) }
-    if name == "pacemaker_gpu_recovery_count" { return .Some(("GPU driver recovery count.", "gauge")) }
-    if name == "pacemaker_cgroup_memory_current_bytes" { return .Some(("cgroup v2 memory.current in bytes.", "gauge")) }
-    if name == "pacemaker_cgroup_memory_limit_bytes" { return .Some(("cgroup v2 memory.max in bytes (absent when unlimited).", "gauge")) }
-    if name == "pacemaker_cgroup_cpu_usage_seconds_total" { return .Some(("cgroup v2 total CPU time in seconds.", "counter")) }
-    if name == "pacemaker_cgroup_cpu_user_seconds_total" { return .Some(("cgroup v2 user CPU time in seconds.", "counter")) }
-    if name == "pacemaker_cgroup_cpu_system_seconds_total" { return .Some(("cgroup v2 system CPU time in seconds.", "counter")) }
-    if name == "pacemaker_cgroup_cpu_periods_total" { return .Some(("cgroup v2 CFS enforcement periods.", "counter")) }
-    if name == "pacemaker_cgroup_cpu_throttled_total" { return .Some(("cgroup v2 CFS periods throttled.", "counter")) }
-    if name == "pacemaker_cgroup_cpu_throttled_seconds_total" { return .Some(("cgroup v2 total throttled time in seconds.", "counter")) }
-    if name == "pacemaker_cgroup_pids_current" { return .Some(("cgroup v2 pids.current.", "gauge")) }
-    if name == "pacemaker_cgroup_pids_limit" { return .Some(("cgroup v2 pids.max (absent when unlimited).", "gauge")) }
-    if name == "pacemaker_memory_free_pct" { return .Some(("System-wide free memory percentage (memory_pressure).", "gauge")) }
-    if name == "pacemaker_thermal_warning_level" { return .Some(("Thermal warning level (0 = none recorded).", "gauge")) }
-    if name == "pacemaker_cpu_speed_limit_pct" { return .Some(("CPU speed limit percentage from pmset thermal state.", "gauge")) }
+    if name == "telltale_gpu_info" { return .Some(("Apple GPU model (label-only info series).", "gauge")) }
+    if name == "telltale_gpu_device_utilization_pct" { return .Some(("GPU device utilization percentage.", "gauge")) }
+    if name == "telltale_gpu_renderer_utilization_pct" { return .Some(("GPU renderer utilization percentage.", "gauge")) }
+    if name == "telltale_gpu_tiler_utilization_pct" { return .Some(("GPU tiler utilization percentage.", "gauge")) }
+    if name == "telltale_gpu_in_use_system_memory_bytes" { return .Some(("GPU in-use system memory in bytes.", "gauge")) }
+    if name == "telltale_gpu_alloc_system_memory_bytes" { return .Some(("GPU allocated system memory in bytes.", "gauge")) }
+    if name == "telltale_gpu_allocated_pb_bytes" { return .Some(("GPU allocated parameter buffer size in bytes.", "gauge")) }
+    if name == "telltale_gpu_tiled_scene_bytes" { return .Some(("GPU tiled scene size in bytes.", "gauge")) }
+    if name == "telltale_gpu_split_scene_count" { return .Some(("GPU split scene count.", "gauge")) }
+    if name == "telltale_gpu_recovery_count" { return .Some(("GPU driver recovery count.", "gauge")) }
+    if name == "telltale_cgroup_memory_current_bytes" { return .Some(("cgroup v2 memory.current in bytes.", "gauge")) }
+    if name == "telltale_cgroup_memory_limit_bytes" { return .Some(("cgroup v2 memory.max in bytes (absent when unlimited).", "gauge")) }
+    if name == "telltale_cgroup_cpu_usage_seconds_total" { return .Some(("cgroup v2 total CPU time in seconds.", "counter")) }
+    if name == "telltale_cgroup_cpu_user_seconds_total" { return .Some(("cgroup v2 user CPU time in seconds.", "counter")) }
+    if name == "telltale_cgroup_cpu_system_seconds_total" { return .Some(("cgroup v2 system CPU time in seconds.", "counter")) }
+    if name == "telltale_cgroup_cpu_periods_total" { return .Some(("cgroup v2 CFS enforcement periods.", "counter")) }
+    if name == "telltale_cgroup_cpu_throttled_total" { return .Some(("cgroup v2 CFS periods throttled.", "counter")) }
+    if name == "telltale_cgroup_cpu_throttled_seconds_total" { return .Some(("cgroup v2 total throttled time in seconds.", "counter")) }
+    if name == "telltale_cgroup_pids_current" { return .Some(("cgroup v2 pids.current.", "gauge")) }
+    if name == "telltale_cgroup_pids_limit" { return .Some(("cgroup v2 pids.max (absent when unlimited).", "gauge")) }
+    if name == "telltale_memory_free_pct" { return .Some(("System-wide free memory percentage (memory_pressure).", "gauge")) }
+    if name == "telltale_thermal_warning_level" { return .Some(("Thermal warning level (0 = none recorded).", "gauge")) }
+    if name == "telltale_cpu_speed_limit_pct" { return .Some(("CPU speed limit percentage from pmset thermal state.", "gauge")) }
     .None
 }
 

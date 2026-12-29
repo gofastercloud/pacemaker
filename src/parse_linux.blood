@@ -1,4 +1,4 @@
-/// Pure zero-subprocess Linux `/proc` telemetry parsers for `pacemaker`.
+/// Pure zero-subprocess Linux `/proc` telemetry parsers for `telltale`.
 namespace pacemaker
 
 /// Splits `s` on ASCII whitespace into non-empty tokens.

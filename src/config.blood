@@ -1,7 +1,7 @@
-/// Declarative `pacemaker.toml` configuration (`pkg/toml`) and hardened atomic persistence of runtime state.
+/// Declarative `telltale.toml` configuration (`pkg/toml`) and hardened atomic persistence of runtime state.
 namespace pacemaker
 
-/// Parsed `pacemaker.toml`: base daemon config plus declarative alarms/subscriptions and Prometheus bind.
+/// Parsed `telltale.toml`: base daemon config plus declarative alarms/subscriptions and Prometheus bind.
 @derive(Eq, Show)
 pub struct FileConfig {
     pub cfg: PacemakerConfig,
@@ -145,7 +145,7 @@ fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { PacemakerEr
     }
 }
 
-/// Parses `pacemaker.toml` text using 1P Blood `pkg/toml` on top of `PacemakerConfig.defaults()`.
+/// Parses `telltale.toml` text using 1P Blood `pkg/toml` on top of `PacemakerConfig.defaults()`.
 pub fn parse_file_config(text: str) -> FileConfig fails { PacemakerError } {
     let doc = toml.parse(text) catch { e => fail bad("toml line ${e.line}:${e.col}: ${e.msg}") }
     let .Table(entries) = doc else { fail bad("config root must be a TOML table") }
@@ -285,7 +285,7 @@ fn dec_conds(raw: str) -> Vec<AdvCond> fails { PacemakerError } {
 
 /// Serialises runtime-created alarms, subscriptions, and advanced rules to a line format.
 pub fn runtime_encode(st: ApiState, fc: FileConfig) -> str {
-    let out = "pacemaker-runtime-v1\n"
+    let out = "telltale-runtime-v1\n"
     for i in 0..st.alarms.len() {
         let a = st.alarms[i]
         if !has_alarm(fc.alarms, a) {
@@ -314,7 +314,7 @@ fn decode_rule(f: Vec<str>) -> AdvRule fails { PacemakerError } {
 /// Restores runtime alarms, subscriptions, and advanced rules from `text` into `st` (assigns fresh ids).
 pub fn runtime_decode_into(mut st: ApiState, text: str) fails { PacemakerError } {
     let lines = text.split("\n")
-    if lines.len() == 0u64 || lines[0] != "pacemaker-runtime-v1" { fail bad("unrecognised runtime state header") }
+    if lines.len() == 0u64 || lines[0] != "telltale-runtime-v1" { fail bad("unrecognised runtime state header") }
     let alarms: Vec<Alarm> = []
     let subs: Vec<Subscription> = []
     let rules: Vec<AdvRule> = []

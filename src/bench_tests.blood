@@ -1,4 +1,4 @@
-/// Deterministic unit tests for `pacemaker bench` (zero wall-clock sleeps).
+/// Deterministic unit tests for `telltale bench` (zero wall-clock sleeps).
 namespace pacemaker
 
 fn bench_argv(parts: [str]) -> Vec<str> {
@@ -53,7 +53,7 @@ test "HTTP 200 ok filters exclude errors and malformed replies from e2e populati
     assert(!is_ingest_http_200_ok("HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}"))
     assert(!is_ingest_http_200_ok("garbage"))
 
-    assert(is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\npacemaker_load_1m 1.5"))
+    assert(is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\ntelltale_load_1m 1.5"))
     assert(!is_http_200_metrics_ok("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n"))
     assert(!is_http_200_metrics_ok("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"))
 
@@ -84,7 +84,7 @@ test "HTTP 200 ok filters exclude errors and malformed replies from e2e populati
 }
 
 test "RSS parsers read Linux VmHWM with VmRSS fallback and macOS ps output" {
-    let linux_status = "Name:\tpacemaker\nVmPeak:\t   12345 kB\nVmHWM:\t    8192 kB\nVmRSS:\t    4096 kB\n"
+    let linux_status = "Name:\ttelltale\nVmPeak:\t   12345 kB\nVmHWM:\t    8192 kB\nVmRSS:\t    4096 kB\n"
     assert(parse_proc_vmhwm_kib(linux_status) == 8192u64)
     assert(parse_proc_vmhwm_kib("VmRSS:\t    4096 kB\n") == 4096u64)
     assert(parse_proc_vmhwm_kib("empty\n") == 0u64)

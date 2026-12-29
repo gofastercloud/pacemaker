@@ -1,7 +1,7 @@
-/// Reproducible `pacemaker bench` CLI parsing, stats helpers, honest formatters, and entrypoint.
+/// Reproducible `telltale bench` CLI parsing, stats helpers, honest formatters, and entrypoint.
 namespace pacemaker
 
-/// Configuration for `pacemaker bench`.
+/// Configuration for `telltale bench`.
 @derive(Eq, Show)
 pub struct BenchConfig {
     pub iters: u64,
@@ -37,9 +37,9 @@ pub struct BenchSampleResult {
     pub note: str,
 }
 
-/// CLI usage text for `pacemaker bench`.
+/// CLI usage text for `telltale bench`.
 pub fn bench_usage_text() -> str {
-    "Usage: pacemaker bench [OPTIONS]\n  --iters N          In-process iterations per microbenchmark (default 1024)\n  --series N         Distinct metric series for registry/ingest/UDS benches (default 256)\n  --e2e-iters N      Live 0700 UDS POST /v1/ingest round-trips (default 200)\n  --scrape-iters N   Live host PacemakerEngine.step + /metrics scrapes (default 5)\n  --micro-only       Run only in-process microbenchmarks\n  --e2e-only         Run only end-to-end UDS/HTTP and host scrape benchmarks\n  --json             Emit structured JSON output\n  --help, -h         Show this help text\n"
+    "Usage: telltale bench [OPTIONS]\n  --iters N          In-process iterations per microbenchmark (default 1024)\n  --series N         Distinct metric series for registry/ingest/UDS benches (default 256)\n  --e2e-iters N      Live 0700 UDS POST /v1/ingest round-trips (default 200)\n  --scrape-iters N   Live host TelltaleEngine.step + /metrics scrapes (default 5)\n  --micro-only       Run only in-process microbenchmarks\n  --e2e-only         Run only end-to-end UDS/HTTP and host scrape benchmarks\n  --json             Emit structured JSON output\n  --help, -h         Show this help text\n"
 }
 
 fn bench_pos_u64(flag: str, raw: str) -> u64 fails { ToolError } {
@@ -48,7 +48,7 @@ fn bench_pos_u64(flag: str, raw: str) -> u64 fails { ToolError } {
     v
 }
 
-/// Parses `pacemaker bench ...` arguments (`argv[0]` is `"bench"`).
+/// Parses `telltale bench ...` arguments (`argv[0]` is `"bench"`).
 pub fn parse_bench_args(argv: [str]) -> BenchConfig fails { ToolError } {
     let cfg = BenchConfig.defaults()
     let i = 1u64
@@ -203,7 +203,7 @@ fn append_section(mut out: str, title: str, results: [BenchSampleResult], cat: s
 /// Formats benchmark results as clear human-readable text separating in-process and e2e sections.
 pub fn format_bench_text(results: [BenchSampleResult], cfg: BenchConfig, peak_rss_kib: u64, rss_source: str) -> str {
     let os = if std.os.target() == .Linux { "linux" } else { "macos" }
-    let out = "pacemaker bench (os=${os}, iters=${cfg.iters}, series=${cfg.series}, e2e_iters=${cfg.e2e_iters}, scrape_iters=${cfg.scrape_iters})\n"
+    let out = "telltale bench (os=${os}, iters=${cfg.iters}, series=${cfg.series}, e2e_iters=${cfg.e2e_iters}, scrape_iters=${cfg.scrape_iters})\n"
     out.push("peak_rss_kib=${peak_rss_kib} (${rss_source})\n\n")
     append_section(mut out, "== In-Process Microbenchmarks (memory-only; NO UDS/HTTP/IPC/probe I/O) ==", results, "in-process")
     out.push("\n")
@@ -235,11 +235,11 @@ pub fn format_bench_json(results: [BenchSampleResult], cfg: BenchConfig, peak_rs
     "{\"os\":${std.json.encode(os)},\"iters\":${cfg.iters},\"series\":${cfg.series},\"e2e_iters\":${cfg.e2e_iters},\"scrape_iters\":${cfg.scrape_iters},\"peak_rss_kib\":${peak_rss_kib},\"rss_source\":${std.json.encode(rss_source)},\"incomplete_count\":${incomplete_n},\"caveat\":${std.json.encode(caveat)},\"results\":${items}}\n"
 }
 
-/// Entrypoint for `pacemaker bench`. Returns 0 on success, 1 on incomplete/failed e2e run, 2 on bad CLI args.
+/// Entrypoint for `telltale bench`. Returns 0 on success, 1 on incomplete/failed e2e run, 2 on bad CLI args.
 pub fn bench_main(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, ProbeBackend } {
     let cfg = parse_bench_args(argv) catch {
         e => {
-            std.sys.Stdio.eprintln("pacemaker bench: ${e.message}\n${bench_usage_text()}")
+            std.sys.Stdio.eprintln("telltale bench: ${e.message}\n${bench_usage_text()}")
             return 2u8
         }
     }

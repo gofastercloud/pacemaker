@@ -328,7 +328,7 @@ fn public_route(st: ApiState, method: str, path: str) -> Option<ApiResponse> {
     .None
 }
 
-/// Status, anomaly buffer, and Learning Mode routes (used by `pacemaker status|learn|mcp`).
+/// Status, anomaly buffer, and Learning Mode routes (used by `telltale status|learn|mcp`).
 fn ops_route(mut st: ApiState, method: str, path: str, ps: Vec<(str, str)>) -> Option<ApiResponse> {
     if method == "GET" && path == "/v1/status" { return .Some(reply(200u16, status_json(st))) }
     if method == "GET" && path == "/v1/anomalies" { return .Some(reply(200u16, anomalies_json(st))) }

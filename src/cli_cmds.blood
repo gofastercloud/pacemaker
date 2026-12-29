@@ -1,4 +1,4 @@
-/// pacemaker CLI verbs: `status | query | ingest | alarms | snooze | learn | mcp`.
+/// telltale CLI verbs: `status | query | ingest | alarms | snooze | learn | mcp`.
 /// Each verb is a thin wrapper that builds the same tool call the MCP server exposes, then prints the JSON reply.
 namespace pacemaker
 
@@ -23,7 +23,7 @@ pub struct VerbCall {
 }
 
 fn usage_error(msg: str) -> ToolError {
-    ToolError { message: "${msg}\nusage: pacemaker status | query NAME [N] [k=v..] | ingest NAME VALUE [--counter] [--ts NS] [k=v..] | alarms [rm ID [--rule]] | snooze DURATION (--fp FINGERPRINT | --id N) | learn [DURATION] | mcp  (all but mcp accept --uds PATH)" }
+    ToolError { message: "${msg}\nusage: telltale status | query NAME [N] [k=v..] | ingest NAME VALUE [--counter] [--ts NS] [k=v..] | alarms [rm ID [--rule]] | snooze DURATION (--fp FINGERPRINT | --id N) | learn [DURATION] | mcp  (all but mcp accept --uds PATH)" }
 }
 
 fn parse_verb_args(argv: [str]) -> VerbArgs fails { ToolError } {
@@ -85,13 +85,13 @@ fn pos_at(o: VerbArgs, i: u64, what: str) -> str fails { ToolError } {
 /// Maps a verb and its arguments onto a tool call (`mcp` is handled by the caller).
 pub fn verb_call(verb: str, o: VerbArgs) -> VerbCall fails { ToolError } {
     if verb == "status" {
-        return VerbCall { tool: "pacemaker_status", args: "{}" }
+        return VerbCall { tool: "telltale_status", args: "{}" }
     }
     if verb == "query" {
         let name = pos_at(o, 0u64, "metric NAME")?
         let n = if o.pos.len() > 1u64 { u64_arg(o.pos[1].clone(), "N")? } else { DEFAULT_QUERY_POINTS }
         let args = "{\"name\":${std.json.encode(name)},\"n\":${n},\"labels\":${str_array(o.labels)}}"
-        return VerbCall { tool: "pacemaker_query_series", args: args }
+        return VerbCall { tool: "telltale_query_series", args: args }
     }
     if verb == "ingest" {
         let name = pos_at(o, 0u64, "metric NAME")?
@@ -103,35 +103,35 @@ pub fn verb_call(verb: str, o: VerbArgs) -> VerbCall fails { ToolError } {
             .None => 0u64,
         }
         let args = "{\"name\":${std.json.encode(name)},\"value\":${value},\"kind\":\"${kind}\",\"ts_ns\":${ts},\"labels\":${str_array(o.labels)}}"
-        return VerbCall { tool: "pacemaker_ingest_metric", args: args }
+        return VerbCall { tool: "telltale_ingest_metric", args: args }
     }
     if verb == "alarms" {
         if o.pos.len() == 0u64 {
-            return VerbCall { tool: "pacemaker_list_alarms", args: "{}" }
+            return VerbCall { tool: "telltale_list_alarms", args: "{}" }
         }
         if o.pos[0] != "rm" {
             fail usage_error("alarms takes no argument or 'rm ID [--rule]'")
         }
         let id = u64_arg(pos_at(o, 1u64, "rule or alarm ID")?, "ID")?
         let kind = if opt_of(o, "--rule").is_some() { "rule" } else { "threshold" }
-        return VerbCall { tool: "pacemaker_delete_alarm", args: "{\"id\":${id},\"kind\":\"${kind}\"}" }
+        return VerbCall { tool: "telltale_delete_alarm", args: "{\"id\":${id},\"kind\":\"${kind}\"}" }
     }
     if verb == "snooze" {
         let dur = pos_at(o, 0u64, "DURATION")?
         if opt_of(o, "--fp") is .Some(fp) {
-            return VerbCall { tool: "pacemaker_snooze_alarm", args: "{\"duration\":${std.json.encode(dur)},\"fingerprint\":${std.json.encode(fp)}}" }
+            return VerbCall { tool: "telltale_snooze_alarm", args: "{\"duration\":${std.json.encode(dur)},\"fingerprint\":${std.json.encode(fp)}}" }
         }
         if opt_of(o, "--id") is .Some(raw) {
             let id = u64_arg(raw, "--id")?
-            return VerbCall { tool: "pacemaker_snooze_alarm", args: "{\"duration\":${std.json.encode(dur)},\"id\":${id}}" }
+            return VerbCall { tool: "telltale_snooze_alarm", args: "{\"duration\":${std.json.encode(dur)},\"id\":${id}}" }
         }
         fail usage_error("snooze needs --fp FINGERPRINT or --id N")
     }
     if verb == "learn" {
         if o.pos.len() == 0u64 {
-            return VerbCall { tool: "pacemaker_learning_status", args: "{}" }
+            return VerbCall { tool: "telltale_learning_status", args: "{}" }
         }
-        return VerbCall { tool: "pacemaker_start_learning", args: "{\"duration\":${std.json.encode(o.pos[0])}}" }
+        return VerbCall { tool: "telltale_start_learning", args: "{\"duration\":${std.json.encode(o.pos[0])}}" }
     }
     fail usage_error("unknown verb '${verb}'")
 }
@@ -145,14 +145,14 @@ pub fn cli_main(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.U
     let verb = argv[0].clone()
     let parsed = parse_verb_args(argv) catch {
         e => {
-            std.sys.Stdio.eprintln("pacemaker: ${e.message}")
+            std.sys.Stdio.eprintln("telltale: ${e.message}")
             return 2u8
         }
     }
     let uds = match resolve_uds(opt_of(parsed, "--uds")) {
         .Some(p) => p,
         .None => {
-            std.sys.Stdio.eprintln("pacemaker: set PACEMAKER_API_UDS or pass --uds PATH")
+            std.sys.Stdio.eprintln("telltale: set TELLTALE_API_UDS or pass --uds PATH")
             return 2u8
         }
     }
@@ -161,13 +161,13 @@ pub fn cli_main(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.U
     }
     let call = verb_call(verb, parsed) catch {
         e => {
-            std.sys.Stdio.eprintln("pacemaker: ${e.message}")
+            std.sys.Stdio.eprintln("telltale: ${e.message}")
             return 2u8
         }
     }
     let out = run_remote(uds, call.tool, call.args)
     if !out.ok {
-        std.sys.Stdio.eprintln("pacemaker: ${out.body}")
+        std.sys.Stdio.eprintln("telltale: ${out.body}")
         return 1u8
     }
     print_line(out.body)

@@ -1,10 +1,10 @@
-# pacemaker declarative configuration (parsed by Blood 0.0.25+ pkg/toml).
+# telltale declarative configuration (parsed by Blood 0.0.25+ pkg/toml).
 # Unknown keys are rejected with line:col errors; CLI flags override file values.
 #
 # Environment variables (NOT TOML keys):
-#   PACEMAKER_API_UDS       — preferred: "$HOME/.local/state/pacemaker/api.sock" (never /tmp)
-#   PACEMAKER_API_HTTP_PORT — optional loopback-only TCP port (127.0.0.1)
-#   PACEMAKER_METRICS_ADDR  — optional override for prometheus_bind
+#   TELLTALE_API_UDS       — preferred: "$HOME/.local/state/telltale/telltale.sock" (never /tmp)
+#   TELLTALE_API_HTTP_PORT — optional loopback-only TCP port (127.0.0.1)
+#   TELLTALE_METRICS_ADDR  — optional override for prometheus_bind
 
 # Sampling interval in milliseconds (minimum 100) and bounded history ring size (ticks).
 interval_ms = 1000
@@ -20,13 +20,13 @@ learn_mute_backstops = false
 
 # Absolute path to a non-symlink mode 0700 directory for atomic 0600 state files
 # (learning.state and runtime.state). TOML does not expand `~` or `$HOME`.
-# state_dir = "/Users/you/.local/state/pacemaker"
+# state_dir = "/Users/you/.local/state/telltale"
 
 # Native Prometheus /metrics and /healthz bind address (loopback recommended).
 prometheus_bind = "127.0.0.1:9408"
 
 # Optional Unix domain socket for anomaly event JSON lines (must be UID-matched).
-# notify_uds = "/Users/you/.local/state/pacemaker/notify.sock"
+# notify_uds = "/Users/you/.local/state/telltale/notify.sock"
 
 # Optional watched directories ("PATH:MAX_MIB") and process name prefixes.
 # watch_dirs = ["/Users/you/worktrees:2048"]
@@ -40,7 +40,7 @@ prometheus_bind = "127.0.0.1:9408"
 # opencode_days = 7
 
 # Declarative threshold alarms (installed on startup without duplicates; max 64).
-# For predictive runway and composite rules, use `pacemaker mcp` or POST /v1/alarms/rules
+# For predictive runway and composite rules, use `telltale mcp` or POST /v1/alarms/rules
 # (persisted automatically to runtime.state inside state_dir).
 [[alarm]]
 name = "host_mem_free_pct"

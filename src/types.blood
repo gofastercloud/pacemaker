@@ -1,4 +1,4 @@
-/// Core data types, configuration, snapshots, and anomaly events for `pacemaker`.
+/// Core data types, configuration, snapshots, and anomaly events for `telltale`.
 namespace pacemaker
 
 /// Metric channel tracked by the statistical anomaly detector.
@@ -61,7 +61,7 @@ pub enum OutputFormat {
     Ndjson,
 }
 
-/// Configurable runtime options for `pacemaker`.
+/// Configurable runtime options for `telltale`.
 @derive(Eq, Show, std.Json)
 pub struct PacemakerConfig {
     pub interval_ms: u64,
@@ -83,7 +83,7 @@ pub struct PacemakerConfig {
     pub state_dir: Option<str>,
 }
 
-/// Default `pacemaker` configuration (1 Hz sampling, 3600s history ring, statistical detection).
+/// Default `telltale` configuration (1 Hz sampling, 3600s history ring, statistical detection).
 pub fn PacemakerConfig.defaults() -> PacemakerConfig {
     PacemakerConfig {
         interval_ms: 1000u64,
@@ -186,7 +186,7 @@ pub struct AnomalyEvent {
     pub summary: str,
 }
 
-/// Typed error returned by `pacemaker` probes, parsers, or CLI options.
+/// Typed error returned by `telltale` probes, parsers, or CLI options.
 @derive(Eq, Show)
 pub enum PacemakerError {
     InvalidConfig { reason: str },

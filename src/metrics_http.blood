@@ -3,7 +3,7 @@
 namespace pacemaker
 
 /// Environment variable configuring the optional metrics bind address (e.g. `127.0.0.1:9408`).
-pub const METRICS_ENV_ADDR: str = "PACEMAKER_METRICS_ADDR"
+pub const METRICS_ENV_ADDR: str = "TELLTALE_METRICS_ADDR"
 /// Default bounded-cardinality caps.
 pub const METRICS_DEFAULT_MAX_PROCS: u64 = 64u64
 pub const METRICS_DEFAULT_MAX_MOUNTS: u64 = 64u64
@@ -89,37 +89,37 @@ fn append_gauge(mut buf: str, name: str, help: str, val: str) {
 }
 
 fn render_scalar_metrics(mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {
-    append_gauge(mut buf, "pacemaker_cpu_cores", "Logical CPU core count.", "${snap.cpu_cores}")
-    append_gauge(mut buf, "pacemaker_load_1m", "1-minute system load average.", "${snap.load_1m}")
-    append_gauge(mut buf, "pacemaker_load_5m", "5-minute system load average.", "${snap.load_5m}")
-    append_gauge(mut buf, "pacemaker_load_15m", "15-minute system load average.", "${snap.load_15m}")
-    append_gauge(mut buf, "pacemaker_load_per_core", "1-minute load average per logical CPU core.", "${compute_load_per_core(snap.load_1m, snap.cpu_cores)}")
-    append_gauge(mut buf, "pacemaker_cpu_busy_pct", "CPU busy percentage.", "${snap.cpu_busy_pct}")
-    append_gauge(mut buf, "pacemaker_mem_total_mib", "Total memory in MiB.", "${snap.mem_total_mib}")
-    append_gauge(mut buf, "pacemaker_mem_avail_mib", "Available memory in MiB.", "${snap.mem_avail_mib}")
-    append_gauge(mut buf, "pacemaker_mem_free_pct", "Free memory percentage.", "${snap.mem_free_pct}")
-    append_gauge(mut buf, "pacemaker_swap_used_pct", "Swap used percentage.", "${snap.swap_used_pct}")
-    append_gauge(mut buf, "pacemaker_psi_mem_some_avg10", "Linux PSI memory some avg10.", "${snap.psi_mem_some_avg10}")
+    append_gauge(mut buf, "telltale_cpu_cores", "Logical CPU core count.", "${snap.cpu_cores}")
+    append_gauge(mut buf, "telltale_load_1m", "1-minute system load average.", "${snap.load_1m}")
+    append_gauge(mut buf, "telltale_load_5m", "5-minute system load average.", "${snap.load_5m}")
+    append_gauge(mut buf, "telltale_load_15m", "15-minute system load average.", "${snap.load_15m}")
+    append_gauge(mut buf, "telltale_load_per_core", "1-minute load average per logical CPU core.", "${compute_load_per_core(snap.load_1m, snap.cpu_cores)}")
+    append_gauge(mut buf, "telltale_cpu_busy_pct", "CPU busy percentage.", "${snap.cpu_busy_pct}")
+    append_gauge(mut buf, "telltale_mem_total_mib", "Total memory in MiB.", "${snap.mem_total_mib}")
+    append_gauge(mut buf, "telltale_mem_avail_mib", "Available memory in MiB.", "${snap.mem_avail_mib}")
+    append_gauge(mut buf, "telltale_mem_free_pct", "Free memory percentage.", "${snap.mem_free_pct}")
+    append_gauge(mut buf, "telltale_swap_used_pct", "Swap used percentage.", "${snap.swap_used_pct}")
+    append_gauge(mut buf, "telltale_psi_mem_some_avg10", "Linux PSI memory some avg10.", "${snap.psi_mem_some_avg10}")
     out.series_count += 11u64
     if snap.proc_capacity is .Some(cap) {
         if cap.count is .Some(c) {
-            append_gauge(mut buf, "pacemaker_proc_count", "Active processes/threads in limit scope.", "${c}")
+            append_gauge(mut buf, "telltale_proc_count", "Active processes/threads in limit scope.", "${c}")
             out.series_count += 1u64
         }
         if cap.limit is .Some(lim) {
-            append_gauge(mut buf, "pacemaker_proc_limit", "Maximum processes/threads in limit scope.", "${lim}")
+            append_gauge(mut buf, "telltale_proc_limit", "Maximum processes/threads in limit scope.", "${lim}")
             out.series_count += 1u64
         }
         if compute_proc_pressure_pct(cap) is .Some(pct) {
-            append_gauge(mut buf, "pacemaker_proc_pressure_pct", "Process/thread capacity utilization percentage.", "${pct}")
+            append_gauge(mut buf, "telltale_proc_pressure_pct", "Process/thread capacity utilization percentage.", "${pct}")
             out.series_count += 1u64
         }
     }
 }
 
 fn render_mount_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {
-    let free_buf = "# HELP pacemaker_disk_free_pct Filesystem free percentage by mount.\n# TYPE pacemaker_disk_free_pct gauge\n"
-    let avail_buf = "# HELP pacemaker_disk_avail_kib Filesystem available KiB by mount.\n# TYPE pacemaker_disk_avail_kib gauge\n"
+    let free_buf = "# HELP telltale_disk_free_pct Filesystem free percentage by mount.\n# TYPE telltale_disk_free_pct gauge\n"
+    let avail_buf = "# HELP telltale_disk_avail_kib Filesystem available KiB by mount.\n# TYPE telltale_disk_avail_kib gauge\n"
     let active: Vec<str> = []
     for i in 0..snap.mounts.len() {
         let m = snap.mounts[i]
@@ -129,16 +129,16 @@ fn render_mount_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnap
         }
         active.push(m.mount_point.clone())
         let esc = prom_escape(m.mount_point)
-        free_buf.push("pacemaker_disk_free_pct{mount=\"${esc}\"} ${m.free_pct}\n")
-        avail_buf.push("pacemaker_disk_avail_kib{mount=\"${esc}\"} ${m.avail_kib}\n")
+        free_buf.push("telltale_disk_free_pct{mount=\"${esc}\"} ${m.free_pct}\n")
+        avail_buf.push("telltale_disk_avail_kib{mount=\"${esc}\"} ${m.avail_kib}\n")
         out.series_count += 2u64
     }
     for i in 0..exp.prev_mounts.len() {
         let old = exp.prev_mounts[i]
         if !contains_str(active, old) {
             let esc = prom_escape(old)
-            free_buf.push("pacemaker_disk_free_pct{mount=\"${esc}\"} 0\n")
-            avail_buf.push("pacemaker_disk_avail_kib{mount=\"${esc}\"} 0\n")
+            free_buf.push("telltale_disk_free_pct{mount=\"${esc}\"} 0\n")
+            avail_buf.push("telltale_disk_avail_kib{mount=\"${esc}\"} 0\n")
             out.stale_reset += 1u64
         }
     }
@@ -148,8 +148,8 @@ fn render_mount_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnap
 }
 
 fn render_dir_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {
-    let used_buf = "# HELP pacemaker_dir_used_mib Watched directory usage in MiB.\n# TYPE pacemaker_dir_used_mib gauge\n"
-    let max_buf = "# HELP pacemaker_dir_max_mib Watched directory budget in MiB.\n# TYPE pacemaker_dir_max_mib gauge\n"
+    let used_buf = "# HELP telltale_dir_used_mib Watched directory usage in MiB.\n# TYPE telltale_dir_used_mib gauge\n"
+    let max_buf = "# HELP telltale_dir_max_mib Watched directory budget in MiB.\n# TYPE telltale_dir_max_mib gauge\n"
     let active: Vec<str> = []
     for i in 0..snap.dirs.len() {
         let d = snap.dirs[i]
@@ -159,16 +159,16 @@ fn render_dir_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapsh
         }
         active.push(d.path.clone())
         let esc = prom_escape(d.path)
-        used_buf.push("pacemaker_dir_used_mib{path=\"${esc}\"} ${d.used_mib}\n")
-        max_buf.push("pacemaker_dir_max_mib{path=\"${esc}\"} ${d.max_mib}\n")
+        used_buf.push("telltale_dir_used_mib{path=\"${esc}\"} ${d.used_mib}\n")
+        max_buf.push("telltale_dir_max_mib{path=\"${esc}\"} ${d.max_mib}\n")
         out.series_count += 2u64
     }
     for i in 0..exp.prev_dirs.len() {
         let old = exp.prev_dirs[i]
         if !contains_str(active, old) {
             let esc = prom_escape(old)
-            used_buf.push("pacemaker_dir_used_mib{path=\"${esc}\"} 0\n")
-            max_buf.push("pacemaker_dir_max_mib{path=\"${esc}\"} 0\n")
+            used_buf.push("telltale_dir_used_mib{path=\"${esc}\"} 0\n")
+            max_buf.push("telltale_dir_max_mib{path=\"${esc}\"} 0\n")
             out.stale_reset += 1u64
         }
     }
@@ -178,7 +178,7 @@ fn render_dir_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapsh
 }
 
 fn render_proc_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnapshot, mut out: RenderResult) {
-    buf.push("# HELP pacemaker_proc_rss_kib Matched process RSS in KiB.\n# TYPE pacemaker_proc_rss_kib gauge\n")
+    buf.push("# HELP telltale_proc_rss_kib Matched process RSS in KiB.\n# TYPE telltale_proc_rss_kib gauge\n")
     let active: Vec<ProcLabelKey> = []
     for i in 0..snap.procs.len() {
         let p = snap.procs[i]
@@ -187,13 +187,13 @@ fn render_proc_metrics(mut exp: MetricsExporter, mut buf: str, snap: SystemSnaps
             continue
         }
         active.push(ProcLabelKey { pid: p.pid, name: p.name.clone() })
-        buf.push("pacemaker_proc_rss_kib{pid=\"${p.pid}\",name=\"${prom_escape(p.name)}\"} ${p.rss_kib}\n")
+        buf.push("telltale_proc_rss_kib{pid=\"${p.pid}\",name=\"${prom_escape(p.name)}\"} ${p.rss_kib}\n")
         out.series_count += 1u64
     }
     for i in 0..exp.prev_procs.len() {
         let old = exp.prev_procs[i]
         if !contains_proc_key(active, old.pid, old.name) {
-            buf.push("pacemaker_proc_rss_kib{pid=\"${old.pid}\",name=\"${prom_escape(old.name)}\"} 0\n")
+            buf.push("telltale_proc_rss_kib{pid=\"${old.pid}\",name=\"${prom_escape(old.name)}\"} 0\n")
             out.stale_reset += 1u64
         }
     }
@@ -208,8 +208,8 @@ pub fn MetricsExporter.update(mut exp: MetricsExporter, snap: SystemSnapshot) ->
     render_mount_metrics(mut exp, mut buf, snap, mut out)
     render_dir_metrics(mut exp, mut buf, snap, mut out)
     render_proc_metrics(mut exp, mut buf, snap, mut out)
-    append_gauge(mut buf, "pacemaker_metrics_dropped_total", "Series dropped by cardinality caps in last update.", "${out.dropped}")
-    append_gauge(mut buf, "pacemaker_metrics_stale_reset_total", "Removed label series reset to 0 in last update.", "${out.stale_reset}")
+    append_gauge(mut buf, "telltale_metrics_dropped_total", "Series dropped by cardinality caps in last update.", "${out.dropped}")
+    append_gauge(mut buf, "telltale_metrics_stale_reset_total", "Removed label series reset to 0 in last update.", "${out.stale_reset}")
     out.body = buf.clone()
     exp.last_body = buf
     exp.last_dropped = out.dropped
@@ -221,7 +221,7 @@ pub fn MetricsExporter.update(mut exp: MetricsExporter, snap: SystemSnapshot) ->
 /// Renders the exporter body, the `scrapes_total` counter, then the platform series (`platform`, possibly empty).
 /// Each family is self-contained, so the trailing platform block does not affect exposition validity.
 pub fn MetricsExporter.render_for_scrape(exp: MetricsExporter, platform: str, scrapes_total: u64) -> str {
-    "${exp.last_body}# HELP pacemaker_scrapes_total Successful GET /metrics scrapes served.\n# TYPE pacemaker_scrapes_total counter\npacemaker_scrapes_total ${scrapes_total}\n${platform}"
+    "${exp.last_body}# HELP telltale_scrapes_total Successful GET /metrics scrapes served.\n# TYPE telltale_scrapes_total counter\ntelltale_scrapes_total ${scrapes_total}\n${platform}"
 }
 
 /// Formatted HTTP response metadata.
@@ -312,7 +312,7 @@ fn close_metrics_fd(move fd: std.os.Fd) needs { std.sys.Net } {
 /// Binds a non-blocking TCP listener at `addr` (e.g. `127.0.0.1:9408` or `127.0.0.1:0`).
 pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fails { PacemakerError } {
     let sock_addr = std.sys.SocketAddr.parse(addr) catch {
-        _ => fail .InvalidConfig { reason: "invalid PACEMAKER_METRICS_ADDR '${addr}'" }
+        _ => fail .InvalidConfig { reason: "invalid TELLTALE_METRICS_ADDR '${addr}'" }
     }
     let fd = std.sys.Net.listen(sock_addr, std.sys.ListenOptions {}) catch {
         e => fail .SinkFailed { reason: "metrics bind '${addr}': ${e}" }
@@ -332,7 +332,7 @@ pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fail
     }
 }
 
-/// Reads `PACEMAKER_METRICS_ADDR`; returns `.None` when unset/empty, or binds a `MetricsServer`.
+/// Reads `TELLTALE_METRICS_ADDR`; returns `.None` when unset/empty, or binds a `MetricsServer`.
 pub fn MetricsServer.from_env() -> Option<MetricsServer> needs { std.sys.Env, std.sys.Net } fails { PacemakerError } {
     match std.sys.Env.var_non_empty(METRICS_ENV_ADDR) {
         .None => .None,

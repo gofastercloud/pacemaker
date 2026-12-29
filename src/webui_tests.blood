@@ -1,4 +1,4 @@
-/// Deterministic unit and transport tests for Pacemaker WebUI and GET /healthz (no sleeps).
+/// Deterministic unit and transport tests for Telltale WebUI and GET /healthz (no sleeps).
 namespace pacemaker
 
 fn make_ui_state() -> ApiState {
@@ -69,7 +69,7 @@ test "webui HTML is under 20KB, zero-CDN, and matches BorderSquirrel palette" {
     assert(html.contains(BS_ACCENT_CHERENKOV))
     assert(html.contains("oklch("))
     assert(html.contains("prefers-reduced-motion"))
-    assert(html.contains("aria-label=\"BorderSquirrel Pacemaker\""))
+    assert(html.contains("aria-label=\"BorderSquirrel Telltale\""))
     assert(html.contains("CPU Busy"))
     assert(html.contains("Load Avg"))
     assert(html.contains("RAM Free"))
@@ -134,7 +134,7 @@ fn tcp_roundtrip(port: u16, req: str, mut st: ApiState, mut srv: ApiServer, uid:
 test "healthz and webui are served over both UDS and loopback HTTP" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-webui-${pid}.sock"
+        let path = "/tmp/telltale-webui-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .Some(0u16)) catch {
             _ => {

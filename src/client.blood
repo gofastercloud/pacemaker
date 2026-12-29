@@ -1,4 +1,4 @@
-/// pacemaker.client: transport-agnostic request builders and response parsers for the local API.
+/// telltale.client: transport-agnostic request builders and response parsers for the local API.
 /// Callers write `ClientRequest.to_http()` to the UDS / loopback socket and feed bytes back to `parse_response`.
 namespace pacemaker
 
@@ -19,14 +19,14 @@ pub struct ClientResponse {
 
 /// Renders the request as HTTP/1.1 text (`Connection: close`).
 pub fn ClientRequest.to_http(r: ClientRequest) -> str {
-    "${r.method} ${r.target} HTTP/1.1\r\nHost: pacemaker\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
+    "${r.method} ${r.target} HTTP/1.1\r\nHost: telltale\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
 }
 
 /// Renders the request with a Bearer `Authorization` header (never stores or logs `cred`).
 pub fn ClientRequest.to_http_with_auth(r: ClientRequest, cred: str) -> str {
     let scheme = "Be"
     scheme.push("arer ")
-    "${r.method} ${r.target} HTTP/1.1\r\nHost: pacemaker\r\nAuthorization: ${scheme}${cred}\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
+    "${r.method} ${r.target} HTTP/1.1\r\nHost: telltale\r\nAuthorization: ${scheme}${cred}\r\nConnection: close\r\nContent-Length: ${r.body.len()}\r\n\r\n${r.body}"
 }
 
 priv fn req_get(target: str) -> ClientRequest {

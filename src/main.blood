@@ -1,4 +1,4 @@
-/// Entrypoint for the standalone `pacemaker` CLI and continuous daemon.
+/// Entrypoint for the standalone `telltale` CLI and continuous daemon.
 namespace pacemaker
 
 pub fn main() -> u8 {
@@ -15,14 +15,14 @@ pub fn main() -> u8 {
         if find_config_path(raw_args.view_of()) is .Some(path) {
             fcfg = load_file_config(path) catch {
                 e => {
-                    std.sys.Stdio.eprintln("pacemaker config error: ${e}")
+                    std.sys.Stdio.eprintln("telltale config error: ${e}")
                     return 2u8
                 }
             }
         }
         parse_cli_args_with(raw_args.view_of(), fcfg.cfg.clone()) catch {
             e => {
-                std.sys.Stdio.eprintln("pacemaker error: ${e}")
+                std.sys.Stdio.eprintln("telltale error: ${e}")
                 return 2u8
             }
         }
@@ -36,16 +36,16 @@ pub fn main() -> u8 {
         }
         .Version => {
             provide { std.sys.Host } {
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("pacemaker 0.1.0\n").view_of())? }
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("telltale 0.1.0\n").view_of())? }
             }
             return 0u8
         }
         .Once => {
             provide { std.sys.Host, SystemProbe, SystemEventSink } {
-                let engine = PacemakerEngine.new(parsed.cfg)
+                let engine = TelltaleEngine.new(parsed.cfg)
                 let _ = engine.step(std.sys.Clock.now()) catch {
                     e => {
-                        std.sys.Stdio.eprintln("pacemaker error: ${e}")
+                        std.sys.Stdio.eprintln("telltale error: ${e}")
                         return 1u8
                     }
                 }
@@ -54,18 +54,18 @@ pub fn main() -> u8 {
         }
         .Watch => {
             provide { std.sys.Host, SystemProbe, SystemEventSink } {
-                let engine = PacemakerEngine.new(parsed.cfg)
+                let engine = TelltaleEngine.new(parsed.cfg)
                 engine.metrics_bind = fcfg.metrics_bind.clone()
                 let api = api_setup() catch {
                     e => {
-                        std.sys.Stdio.eprintln("pacemaker api error: ${e}")
+                        std.sys.Stdio.eprintln("telltale api error: ${e}")
                         return 1u8
                     }
                 }
                 let state = ApiState.new(MetricRegistry.with_defaults())
                 let rr = try { restore_runtime(mut state, fcfg, parsed.cfg.state_dir.clone())? }
                 if rr is .Err(e) {
-                    std.sys.Stdio.eprintln("pacemaker runtime state error: ${e}")
+                    std.sys.Stdio.eprintln("telltale runtime state error: ${e}")
                 }
                 state.learn = engine.learning_status(std.sys.Clock.now())
                 let gate = DaemonLoopGate.new(state)
@@ -86,7 +86,7 @@ pub fn main() -> u8 {
                         gate.mark_dirty()
                         saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                     } else if res is .Err(e) {
-                        std.sys.Stdio.eprintln("pacemaker step error: ${e}")
+                        std.sys.Stdio.eprintln("telltale step error: ${e}")
                     }
                     if api.uds >= 0 || api.http >= 0 {
                         // Serve the local API between ticks in short slices; skip SSE collection when idle.
@@ -108,14 +108,14 @@ pub fn main() -> u8 {
     }
 }
 
-/// Reads optional API endpoints from `PACEMAKER_API_UDS` (path) and `PACEMAKER_API_HTTP_PORT` (loopback only).
+/// Reads optional API endpoints from `TELLTALE_API_UDS` (path) and `TELLTALE_API_HTTP_PORT` (loopback only).
 fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { PacemakerError } {
-    let uds = std.sys.Env.var_non_empty("PACEMAKER_API_UDS")
+    let uds = std.sys.Env.var_non_empty("TELLTALE_API_UDS")
     let port: Option<u16> = .None
-    if std.sys.Env.var_non_empty("PACEMAKER_API_HTTP_PORT") is .Some(raw) {
-        let v = std.num.parse_u64(raw) catch { _ => fail .InvalidConfig { reason: "invalid PACEMAKER_API_HTTP_PORT '${raw}'" } }
+    if std.sys.Env.var_non_empty("TELLTALE_API_HTTP_PORT") is .Some(raw) {
+        let v = std.num.parse_u64(raw) catch { _ => fail .InvalidConfig { reason: "invalid TELLTALE_API_HTTP_PORT '${raw}'" } }
         if v == 0u64 || v > 65535u64 {
-            fail .InvalidConfig { reason: "PACEMAKER_API_HTTP_PORT out of range" }
+            fail .InvalidConfig { reason: "TELLTALE_API_HTTP_PORT out of range" }
         }
         port = .Some(v.to_u16())
     }
@@ -130,7 +130,7 @@ fn record_anomalies(mut st: ApiState, evs: Vec<AnomalyEvent>) {
 }
 
 /// Applies a pending `POST /v1/learning` by restarting Learning Mode at `now_ns` (takes effect on the next tick).
-fn apply_learn_request(mut engine: PacemakerEngine, mut st: ApiState, now_ns: u64) {
+fn apply_learn_request(mut engine: TelltaleEngine, mut st: ApiState, now_ns: u64) {
     if st.learn_req_secs == 0u64 {
         return
     }
@@ -330,7 +330,7 @@ fn persist_runtime(st: ApiState, fc: FileConfig, dir: Option<str>, prev: str) ->
             return cur
         }
         if r is .Err(e) {
-            std.sys.Stdio.eprintln("pacemaker runtime state save failed: ${e}")
+            std.sys.Stdio.eprintln("telltale runtime state save failed: ${e}")
         }
         return prev.clone()
     }

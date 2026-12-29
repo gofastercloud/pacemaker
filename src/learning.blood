@@ -207,14 +207,14 @@ priv fn decode_baseline(v: str) -> Baseline fails { PacemakerError } {
 
 /// Serialises the state to a line-oriented text format.
 pub fn LearningState.encode(st: LearningState) -> str {
-    let head = "pacemaker-learning-v1\nstarted_ns=${st.started_ns}\nsamples=${st.samples}\nready=${st.ready}\nduration_ns=${st.duration_ns}\n"
+    let head = "telltale-learning-v1\nstarted_ns=${st.started_ns}\nsamples=${st.samples}\nready=${st.ready}\nduration_ns=${st.duration_ns}\n"
     "${head}${encode_baseline("load", st.load)}${encode_baseline("mem", st.mem)}${encode_baseline("cpu", st.cpu)}"
 }
 
 /// Restores persisted progress into `st`. A changed `--learn` duration keeps samples but re-evaluates maturity.
 pub fn LearningState.decode_into(mut st: LearningState, text: str) fails { PacemakerError } {
     let lines = text.split("\n")
-    if lines.len() == 0u64 || lines[0] != "pacemaker-learning-v1" {
+    if lines.len() == 0u64 || lines[0] != "telltale-learning-v1" {
         fail .InvalidConfig { reason: "unrecognised learning state header" }
     }
     for i in 1u64..lines.len() {

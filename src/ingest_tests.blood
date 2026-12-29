@@ -79,15 +79,15 @@ test "ingest router validation and Prometheus /metrics exposition" {
     assert(prom.body.contains("app_reqs{env=\"dev\"} 12"))
     assert(prom.body.contains("# TYPE app_temp gauge"))
     assert(prom.body.contains("app_temp 36.5"))
-    assert(prom.body.contains("pacemaker_ingest_accepted_total 3"))
-    assert(prom.body.contains("pacemaker_ingest_rejected_total 1"))
-    assert(prom.body.contains("pacemaker_ingest_series 2"))
+    assert(prom.body.contains("telltale_ingest_accepted_total 3"))
+    assert(prom.body.contains("telltale_ingest_rejected_total 1"))
+    assert(prom.body.contains("telltale_ingest_series 2"))
 }
 
 test "POST /v1/ingest works non-blocking over 0700 UDS" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-ingest-${pid}.sock"
+        let path = "/tmp/telltale-ingest-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch {
             _ => {
@@ -164,7 +164,7 @@ test "ingest defaults ts_ns == 0 to default_ts_ns and std.sys.Clock.now()" {
 test "pump_daemon_api defaults omitted and zero POST /v1/ingest timestamps over UDS" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-ingest-ts-${pid}.sock"
+        let path = "/tmp/telltale-ingest-ts-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch {
             _ => {

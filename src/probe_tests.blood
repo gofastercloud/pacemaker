@@ -3,10 +3,10 @@ namespace pacemaker
 
 test "run_cmd_stdout propagates spawn and non-zero exit errors instead of swallowing them" {
     provide { std.sys.Host } {
-        let ok = try { run_cmd_stdout("echo", ["pacemaker-ok"])? }
-        assert(ok is .Ok(out) && out.trim() == "pacemaker-ok")
+        let ok = try { run_cmd_stdout("echo", ["telltale-ok"])? }
+        assert(ok is .Ok(out) && out.trim() == "telltale-ok")
 
-        let missing = try { run_cmd_stdout("/nonexistent/pacemaker-missing-bin-999", [])? }
+        let missing = try { run_cmd_stdout("/nonexistent/telltale-missing-bin-999", [])? }
         assert(missing is .Err(.ProbeFailed { .. }))
 
         let nonzero = try { run_cmd_stdout("false", [])? }
@@ -17,11 +17,11 @@ test "run_cmd_stdout propagates spawn and non-zero exit errors instead of swallo
 test "collect_mounts and collect_dirs use -- separator so leading-dash paths are not parsed as flags" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let dash_dir = "-pacemaker-dash-${pid}"
+        let dash_dir = "-telltale-dash-${pid}"
         let _ = std.sys.Fs.remove(dash_dir) catch { _ => () }
         std.sys.Fs.create_dir(dash_dir) catch { _ => assert(false) }
 
-        // Without `--`, `df -k -pacemaker-dash-...` fails with illegal option; with `--`, it succeeds.
+        // Without `--`, `df -k -telltale-dash-...` fails with illegal option; with `--`, it succeeds.
         let dash_mount = try { collect_mounts([dash_dir.clone()])? }
         let dash_du = try { collect_dirs([DirBudget { path: dash_dir.clone(), max_mib: 100u64 }])? }
 
@@ -35,9 +35,9 @@ test "collect_mounts and collect_dirs use -- separator so leading-dash paths are
 test "notify_uds_line sends over native Unix socket with same-UID peer check and rejects symlinks/regular files" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let sock_path = "/tmp/pacemaker-test-${pid}.sock"
-        let link_path = "/tmp/pacemaker-test-${pid}.link"
-        let file_path = "/tmp/pacemaker-test-${pid}.file"
+        let sock_path = "/tmp/telltale-test-${pid}.sock"
+        let link_path = "/tmp/telltale-test-${pid}.link"
+        let file_path = "/tmp/telltale-test-${pid}.file"
 
         let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
         let _ = std.sys.Fs.remove(link_path) catch { _ => () }
@@ -155,7 +155,7 @@ test "run_cmd_stdout_bounded enforces finite timeout and bounded output cap" {
 test "read_text_bounded caps file reads and reports missing files" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-bounded-${pid}.txt"
+        let path = "/tmp/telltale-bounded-${pid}.txt"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         std.sys.Fs.write(path, std.bytes.of_str("0123456789abcdef")) catch { _ => assert(false) }
 
@@ -225,14 +225,14 @@ test "render_platform_prom emits HELP and TYPE once per family across multiple l
     let _ = record_platform(mut reg, PlatformSnapshot { gpu: .Some(g2), cgroup: .None, pressure: .None }, 9u64)
     let (body, count) = render_platform_prom(reg, 9u64)
     assert(count == 11u64)
-    assert(body.contains("pacemaker_gpu_info{model=\"M5-A\"} 1.0\n"))
-    assert(body.contains("pacemaker_gpu_info{model=\"M5-B\"} 1.0\n"))
+    assert(body.contains("telltale_gpu_info{model=\"M5-A\"} 1.0\n"))
+    assert(body.contains("telltale_gpu_info{model=\"M5-B\"} 1.0\n"))
     let helps = 0u64
     let types = 0u64
     let lines = body.lines()
     for i in 0..lines.len() {
-        if lines[i].starts_with("# HELP pacemaker_gpu_info ") { helps += 1u64 }
-        if lines[i].starts_with("# TYPE pacemaker_gpu_info ") { types += 1u64 }
+        if lines[i].starts_with("# HELP telltale_gpu_info ") { helps += 1u64 }
+        if lines[i].starts_with("# TYPE telltale_gpu_info ") { types += 1u64 }
     }
     assert(helps == 1u64 && types == 1u64)
 }
@@ -254,28 +254,28 @@ test "run_cmd_output_bounded preserves non-zero exit status and stdout" {
         let res = try { run_cmd_output_bounded("sh", ["-c", "printf '4096\t/x\n'; exit 1"], 2000u64, 1024u64)? }
         assert(res is .Ok((.Code { code: 1u8 }, out)) && out == "4096\t/x\n")
 
-        let missing = try { run_cmd_output_bounded("/nonexistent/pacemaker-missing-bin-998", [], 2000u64, 1024u64)? }
+        let missing = try { run_cmd_output_bounded("/nonexistent/telltale-missing-bin-998", [], 2000u64, 1024u64)? }
         assert(missing is .Err(.ProbeFailed { .. }))
     }
 }
 
 test "collect_dir_from_cmd degrades gracefully on transient du exit 1 and skips failed dir budgets" {
     provide { std.sys.Host } {
-        let b = DirBudget { path: "/tmp/pacemaker-du-test", max_mib: 64u64 }
+        let b = DirBudget { path: "/tmp/telltale-du-test", max_mib: 64u64 }
 
-        let ok = collect_dir_from_cmd(b.clone(), "sh", ["-c", "printf '4096\t/tmp/pacemaker-du-test\n'; exit 0"])
+        let ok = collect_dir_from_cmd(b.clone(), "sh", ["-c", "printf '4096\t/tmp/telltale-du-test\n'; exit 0"])
         assert(ok is .Some(s) && s.path == b.path && s.used_mib == 4u64 && s.max_mib == 64u64)
 
-        let partial = collect_dir_from_cmd(b.clone(), "sh", ["-c", "printf '8192\t/tmp/pacemaker-du-test\n'; exit 1"])
+        let partial = collect_dir_from_cmd(b.clone(), "sh", ["-c", "printf '8192\t/tmp/telltale-du-test\n'; exit 1"])
         assert(partial is .Some(s) && s.path == b.path && s.used_mib == 8u64 && s.max_mib == 64u64)
 
         let empty_exit1 = collect_dir_from_cmd(b.clone(), "sh", ["-c", "exit 1"])
         assert(empty_exit1 is .None)
 
-        let bad_exit2 = collect_dir_from_cmd(b.clone(), "sh", ["-c", "printf '8192\t/tmp/pacemaker-du-test\n'; exit 2"])
+        let bad_exit2 = collect_dir_from_cmd(b.clone(), "sh", ["-c", "printf '8192\t/tmp/telltale-du-test\n'; exit 2"])
         assert(bad_exit2 is .None)
 
-        let spawn_err = collect_dir_from_cmd(b.clone(), "/nonexistent/pacemaker-missing-du-997", [])
+        let spawn_err = collect_dir_from_cmd(b.clone(), "/nonexistent/telltale-missing-du-997", [])
         assert(spawn_err is .None)
     }
 }

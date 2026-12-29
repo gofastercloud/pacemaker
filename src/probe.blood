@@ -345,7 +345,7 @@ pub layer SystemEventSink: EventSink needs { std.sys.Stdio, std.sys.Unix, std.sy
     fn emit_line(line: str, notify_uds: Option<str>) fails { PacemakerError } {
         let payload = "${line}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(payload).view_of()) catch {
-            _ => fail .SinkFailed { reason: "failed writing pacemaker output to stdout" }
+            _ => fail .SinkFailed { reason: "failed writing telltale output to stdout" }
         }
         if notify_uds is .Some(raw_sock) {
             let sock = raw_sock.trim()

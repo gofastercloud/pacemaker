@@ -71,7 +71,7 @@ test "auth header parser hashes immediately and rejects malformed or duplicate h
 test "reserved built-in prefixes rejected with 403 and unnamespaced with 400" {
     let eng = IngestEngine.with_defaults()
     let reg = MetricRegistry.with_defaults()
-    let reserved = ["host_cpu", "pacemaker_load", "gpu_util", "cgroup_mem", "harness_tok", "proc_rss", "sys_tmp"]
+    let reserved = ["host_cpu", "telltale_load", "gpu_util", "cgroup_mem", "harness_tok", "proc_rss", "sys_tmp"]
     for i in 0..reserved.len() {
         let r = eng.ingest(mut reg, IngestSample { name: reserved[i].clone(), labels: [], kind: .Gauge, value: 1.0, ts_ns: 1u64 })
         assert(!r.accepted && r.status == 403u16)
@@ -86,8 +86,8 @@ test "reserved built-in prefixes rejected with 403 and unnamespaced with 400" {
     assert(!eng.ingest(mut reg, IngestSample { name: "1a_x", labels: [], kind: .Gauge, value: 1.0, ts_ns: 1u64 }).accepted)
     assert(eng.auth.denied.invalid_namespace == 5u64)
     assert(AUTH_DENY_INVALID_NAMESPACE == "invalid_namespace")
-    assert(eng.render_prometheus().contains("pacemaker_ingest_auth_denied_total{reason=\"invalid_namespace\"} 5"))
-    assert(eng.render_prometheus().contains("pacemaker_ingest_auth_denied_total{reason=\"reserved_prefix\"} 7"))
+    assert(eng.render_prometheus().contains("telltale_ingest_auth_denied_total{reason=\"invalid_namespace\"} 5"))
+    assert(eng.render_prometheus().contains("telltale_ingest_auth_denied_total{reason=\"reserved_prefix\"} 7"))
 }
 
 test "unnamespaced 400 increments invalid_namespace counter via handle_request_authed" {
@@ -98,7 +98,7 @@ test "unnamespaced 400 increments invalid_namespace counter via handle_request_a
     assert(st.ingest.auth.denied.invalid_namespace == 1u64)
     assert(st.ingest.auth.denied.total() == 1u64)
     let prom = handle_request_authed(mut st, "GET", "/metrics", "", p)
-    assert(prom.status == 200u16 && prom.body.contains("pacemaker_ingest_auth_denied_total{reason=\"invalid_namespace\"} 1"))
+    assert(prom.status == 200u16 && prom.body.contains("telltale_ingest_auth_denied_total{reason=\"invalid_namespace\"} 1"))
 }
 
 test "default per-namespace quota caps custom series at 64 even with zero grants" {
@@ -139,7 +139,7 @@ test "parse_file_config parses [[ingest.namespaces]] and rejects unsafe or inval
 }
 
 test "configure_daemon_auth wires Engine, ApiState, and MetricsServer with strict namespace enforcement" {
-    let eng = PacemakerEngine.new(PacemakerConfig.defaults())
+    let eng = TelltaleEngine.new(PacemakerConfig.defaults())
     let st = ApiState.new(MetricRegistry.with_defaults())
     let cred = mk_cred("wire")
     let fc = FileConfig { cfg: PacemakerConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [mk_grant("alpha", 2u64, true, true, [501u64], cred)] }
@@ -222,14 +222,14 @@ test "MetricsServer route_metrics_request_authed enforces Bearer auth and namesp
     assert(r_ns.status == 403u16 && auth.denied.wrong_namespace == 1u64)
     // Valid credential gets 200 OK including denied counter lines.
     let r_ok = route_metrics_request_authed("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n", exp, 0u64, "", mut auth)
-    assert(r_ok.status == 200u16 && r_ok.body.contains("pacemaker_ingest_auth_denied_total{reason=\"missing_auth\"} 1"))
-    assert(r_ok.body.contains("pacemaker_load_1m 1"))
-    // Filtering to ?namespace=host emits host_* and omits pacemaker_*.
+    assert(r_ok.status == 200u16 && r_ok.body.contains("telltale_ingest_auth_denied_total{reason=\"missing_auth\"} 1"))
+    assert(r_ok.body.contains("telltale_load_1m 1"))
+    // Filtering to ?namespace=host emits host_* and omits telltale_*.
     let r_host = route_metrics_request_authed("GET /metrics?namespace=host HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: ${mk_auth_scheme()}${cred}\r\n\r\n", exp, 0u64, "", mut auth)
-    assert(r_host.status == 200u16 && !r_host.body.contains("pacemaker_load_1m"))
+    assert(r_host.status == 200u16 && !r_host.body.contains("telltale_load_1m"))
     // Zero-grant route_metrics_request allows loopback read cleanly.
     let r_open = route_metrics_request("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", exp, 0u64, "")
-    assert(r_open.status == 200u16 && r_open.body.contains("pacemaker_load_1m 1"))
+    assert(r_open.status == 200u16 && r_open.body.contains("telltale_load_1m 1"))
 }
 
 test "loopback HTTP auth and SSE /v1/events namespace filtering work over socketpairs" {

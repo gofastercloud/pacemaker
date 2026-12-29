@@ -1,10 +1,10 @@
 // Standalone zero-dependency package pinned to Blood 0.0.25+.
 Package {
-    name: "pacemaker"
+    name: "bordersquirrel_telltale"
     version: "0.1.0"
     toolchain: "0.0.25"
     entry: "pacemaker.main"
-    // `pacemaker mcp` serves MCP over the process stdin/stdout, so the stdio transport needs .Stdio.
+    // `telltale mcp` serves MCP over the process stdin/stdout, so the stdio transport needs .Stdio.
     // bandage-ignore-next-line new-access -- MCP stdio transport reads requests from and writes replies to stdout
     deps: [Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "toml", source: .Blood }]
     // bandage-ignore-next-line new-access -- owner-approved read-only OS stat/sysctl FFI probes (#17)

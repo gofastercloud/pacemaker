@@ -1,4 +1,4 @@
-/// pacemaker.mcp_client: one-shot HTTP/1.1 calls over the local UDS API, shared by `pacemaker mcp` and CLI verbs.
+/// telltale.mcp_client: one-shot HTTP/1.1 calls over the local UDS API, shared by `telltale mcp` and CLI verbs.
 namespace pacemaker
 
 /// Upper bound on one daemon response (bounds memory; a 3600-point query is far smaller).
@@ -13,12 +13,12 @@ pub struct DaemonError {
     pub message: str,
 }
 
-/// Resolves the API socket: an explicit `--uds PATH` wins, else `PACEMAKER_API_UDS`.
+/// Resolves the API socket: an explicit `--uds PATH` wins, else `TELLTALE_API_UDS`.
 pub fn resolve_uds(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
     if explicit is .Some(p) {
         return .Some(p.clone())
     }
-    std.sys.Env.var_non_empty("PACEMAKER_API_UDS")
+    std.sys.Env.var_non_empty("TELLTALE_API_UDS")
 }
 
 /// Writes `wire` to `fd` and drains the reply until EOF; `.None` on any I/O failure or oversize reply.
@@ -39,10 +39,10 @@ fn exchange(fd: std.os.Fd, wire: str) -> Option<str> needs { std.sys.Fs } {
 
 /// Sends `req` to the daemon listening on UDS `uds` and returns its parsed response (status may be 4xx/5xx).
 pub fn daemon_call(uds: str, req: ClientRequest) -> ClientResponse needs { std.sys.Unix, std.sys.Fs } fails { DaemonError } {
-    let fd = std.sys.Unix.connect(uds) catch { _ => fail DaemonError { message: "cannot connect to pacemaker API at ${uds} (is `pacemaker --watch` running?)" } }
+    let fd = std.sys.Unix.connect(uds) catch { _ => fail DaemonError { message: "cannot connect to telltale API at ${uds} (is `telltale --watch` running?)" } }
     let raw = exchange(fd, req.to_http())
     let _ = std.sys.Fs.close(move fd) catch { _ => () }
-    let .Some(text) = raw else { fail DaemonError { message: "pacemaker API I/O failed at ${uds}" } }
-    let .Some(resp) = parse_response(text) else { fail DaemonError { message: "malformed reply from pacemaker API" } }
+    let .Some(text) = raw else { fail DaemonError { message: "telltale API I/O failed at ${uds}" } }
+    let .Some(resp) = parse_response(text) else { fail DaemonError { message: "malformed reply from telltale API" } }
     resp
 }

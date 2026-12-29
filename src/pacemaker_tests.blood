@@ -1,4 +1,4 @@
-/// Deterministic unit tests for `pacemaker` (zero wall-clock sleeps, fixture-backed).
+/// Deterministic unit tests for `telltale` (zero wall-clock sleeps, fixture-backed).
 namespace pacemaker
 
 fn sample_snap(ts_ns: u64, load1: f64, mem_free: f64, dir_mib: u64) -> SystemSnapshot {
@@ -163,30 +163,30 @@ test "api_setup returns disabled server when env vars are unset" {
     }
 }
 
-test "api_setup validates PACEMAKER_API_HTTP_PORT and fails on invalid or out-of-range values" {
+test "api_setup validates TELLTALE_API_HTTP_PORT and fails on invalid or out-of-range values" {
     provide { std.sys.Host } {
         provide { std.sys.Env.Test } {
-            std.sys.Env.TestControl.set("PACEMAKER_API_HTTP_PORT", "not-a-port")
+            std.sys.Env.TestControl.set("TELLTALE_API_HTTP_PORT", "not-a-port")
             let bad_parse = try { api_setup()? }
             assert(bad_parse is .Err(.InvalidConfig { .. }))
 
-            std.sys.Env.TestControl.set("PACEMAKER_API_HTTP_PORT", "0")
+            std.sys.Env.TestControl.set("TELLTALE_API_HTTP_PORT", "0")
             let bad_zero = try { api_setup()? }
             assert(bad_zero is .Err(.InvalidConfig { .. }))
 
-            std.sys.Env.TestControl.set("PACEMAKER_API_HTTP_PORT", "70000")
+            std.sys.Env.TestControl.set("TELLTALE_API_HTTP_PORT", "70000")
             let bad_high = try { api_setup()? }
             assert(bad_high is .Err(.InvalidConfig { .. }))
         }
     }
 }
 
-test "api_setup starts UDS listener when PACEMAKER_API_UDS is set" {
-    let sock_path = "/tmp/pacemaker-api-setup-test.sock"
+test "api_setup starts UDS listener when TELLTALE_API_UDS is set" {
+    let sock_path = "/tmp/telltale-api-setup-test.sock"
     provide { std.sys.Host } {
         let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
         provide { std.sys.Env.Test } {
-            std.sys.Env.TestControl.set("PACEMAKER_API_UDS", sock_path)
+            std.sys.Env.TestControl.set("TELLTALE_API_UDS", sock_path)
             let srv = api_setup()?
             assert(srv.uds >= 0 && srv.http == -1)
             assert(srv.uds_path == sock_path)
@@ -228,17 +228,17 @@ test "record_platform_and_unify_prom writes GPU/cgroup into ApiState.registry an
     let plat = PlatformSnapshot { gpu: .Some(gpu), cgroup: .Some(cg), pressure: .None }
     let recorded = record_platform_and_unify_prom(mut st, exp, plat, 1000u64)
     assert(recorded == 20u64)
-    assert(st.registry.recent("pacemaker_gpu_device_utilization_pct", [], 1u64)[0].value == 42.0)
-    assert(st.registry.recent("pacemaker_cgroup_memory_current_bytes", [], 1u64)[0].value == 4096.0)
+    assert(st.registry.recent("telltale_gpu_device_utilization_pct", [], 1u64)[0].value == 42.0)
+    assert(st.registry.recent("telltale_cgroup_memory_current_bytes", [], 1u64)[0].value == 4096.0)
     assert(handle_request(mut st, "POST", "/v1/ingest", "name=app_hits&type=counter&value=3&ts=1000").status == 200u16)
 
     let prom = handle_request(mut st, "GET", "/metrics", "")
     assert(prom.status == 200u16)
-    assert(prom.body.contains("pacemaker_load_1m 1.5"))
-    assert(prom.body.contains("pacemaker_gpu_device_utilization_pct 42"))
-    assert(prom.body.contains("pacemaker_cgroup_memory_current_bytes 4096"))
+    assert(prom.body.contains("telltale_load_1m 1.5"))
+    assert(prom.body.contains("telltale_gpu_device_utilization_pct 42"))
+    assert(prom.body.contains("telltale_cgroup_memory_current_bytes 4096"))
     assert(prom.body.contains("app_hits 3"))
-    assert(prom.body.contains("pacemaker_ingest_accepted_total 1"))
+    assert(prom.body.contains("telltale_ingest_accepted_total 1"))
 }
 
 test "should_flush_events and pump_daemon_api skip collect_events on idle ticks while keeping accept responsive" {
@@ -260,7 +260,7 @@ test "should_flush_events and pump_daemon_api skip collect_events on idle ticks 
 
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-idle-gate-${pid}.sock"
+        let path = "/tmp/telltale-idle-gate-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch {
             _ => {
@@ -324,7 +324,7 @@ test "should_flush_events and pump_daemon_api skip collect_events on idle ticks 
 test "pump_daemon_api runs a single accept_some batch on a dirty flush tick" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let path = "/tmp/pacemaker-single-accept-${pid}.sock"
+        let path = "/tmp/telltale-single-accept-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch {
             _ => {

@@ -102,7 +102,7 @@ priv fn AnomalyDetector.evaluate_raw(
     let load_mean = det.load_series.mean
     if det.load_series.observe(load_per_core, cfg.warmup_samples, cfg.z_threshold, cfg.cooldown_samples, true) is .Some(z) {
         events.push(AnomalyEvent {
-            event_type: "pacemaker.anomaly",
+            event_type: "telltale.anomaly",
             ts_ns: snap.ts_ns,
             metric: .CpuLoadPerCore,
             kind: .StatisticalZScore,
@@ -118,7 +118,7 @@ priv fn AnomalyDetector.evaluate_raw(
     let mem_mean = det.mem_series.mean
     if det.mem_series.observe(snap.mem_free_pct, cfg.warmup_samples, cfg.z_threshold, cfg.cooldown_samples, false) is .Some(z) {
         events.push(AnomalyEvent {
-            event_type: "pacemaker.anomaly",
+            event_type: "telltale.anomaly",
             ts_ns: snap.ts_ns,
             metric: .MemFreePct,
             kind: .StatisticalZScore,
@@ -134,7 +134,7 @@ priv fn AnomalyDetector.evaluate_raw(
     let cpu_mean = det.cpu_series.mean
     if det.cpu_series.observe(snap.cpu_busy_pct, cfg.warmup_samples, cfg.z_threshold, cfg.cooldown_samples, true) is .Some(z) {
         events.push(AnomalyEvent {
-            event_type: "pacemaker.anomaly",
+            event_type: "telltale.anomaly",
             ts_ns: snap.ts_ns,
             metric: .CpuBusyPct,
             kind: .StatisticalZScore,
@@ -158,7 +158,7 @@ priv fn AnomalyDetector.evaluate_raw(
             if slope >= cfg.drift_slope_mib_per_min {
                 det.dir_cooldowns.insert(d.path.clone(), cfg.cooldown_samples)
                 events.push(AnomalyEvent {
-                    event_type: "pacemaker.anomaly",
+                    event_type: "telltale.anomaly",
                     ts_ns: snap.ts_ns,
                     metric: .DirUsageMiB,
                     kind: .DriftSlope,
@@ -174,7 +174,7 @@ priv fn AnomalyDetector.evaluate_raw(
         // Emergency dir budget backstop
         if d.max_mib > 0u64 && d.used_mib >= d.max_mib {
             events.push(AnomalyEvent {
-                event_type: "pacemaker.anomaly",
+                event_type: "telltale.anomaly",
                 ts_ns: snap.ts_ns,
                 metric: .DirUsageMiB,
                 kind: .EmergencyBackstop,
@@ -191,7 +191,7 @@ priv fn AnomalyDetector.evaluate_raw(
     // 3. Emergency hard backstops (circuit breakers)
     if snap.mem_free_pct <= cfg.backstops.min_mem_free_pct {
         events.push(AnomalyEvent {
-            event_type: "pacemaker.anomaly",
+            event_type: "telltale.anomaly",
             ts_ns: snap.ts_ns,
             metric: .MemFreePct,
             kind: .EmergencyBackstop,
@@ -205,7 +205,7 @@ priv fn AnomalyDetector.evaluate_raw(
     }
     if load_per_core >= cfg.backstops.max_load_per_core {
         events.push(AnomalyEvent {
-            event_type: "pacemaker.anomaly",
+            event_type: "telltale.anomaly",
             ts_ns: snap.ts_ns,
             metric: .CpuLoadPerCore,
             kind: .EmergencyBackstop,
@@ -219,7 +219,7 @@ priv fn AnomalyDetector.evaluate_raw(
     }
     if snap.swap_used_pct >= cfg.backstops.max_swap_used_pct {
         events.push(AnomalyEvent {
-            event_type: "pacemaker.anomaly",
+            event_type: "telltale.anomaly",
             ts_ns: snap.ts_ns,
             metric: .SwapUsedPct,
             kind: .EmergencyBackstop,
@@ -235,7 +235,7 @@ priv fn AnomalyDetector.evaluate_raw(
         let m = snap.mounts[i]
         if m.free_pct <= cfg.backstops.min_disk_free_pct {
             events.push(AnomalyEvent {
-                event_type: "pacemaker.anomaly",
+                event_type: "telltale.anomaly",
                 ts_ns: snap.ts_ns,
                 metric: .DiskFreePct,
                 kind: .EmergencyBackstop,

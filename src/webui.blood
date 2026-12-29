@@ -1,4 +1,4 @@
-/// Lightweight pure-Blood Pacemaker WebUI styled with the BorderSquirrel Design System.
+/// Lightweight pure-Blood Telltale WebUI styled with the BorderSquirrel Design System.
 /// Single-page, zero-CDN HTML/CSS/SVG dashboard served from GET / and GET /ui (<20 KiB).
 namespace pacemaker
 
@@ -66,12 +66,12 @@ fn webui_css() -> str {
 fn webui_body() -> str {
     let s = "<div class=\"wrap\">"
     s.push("<header class=\"top\"><div class=\"brand\">")
-    s.push("<svg class=\"mark\" viewBox=\"0 0 32 32\" role=\"img\" aria-label=\"BorderSquirrel Pacemaker\">")
+    s.push("<svg class=\"mark\" viewBox=\"0 0 32 32\" role=\"img\" aria-label=\"BorderSquirrel Telltale\">")
     s.push("<rect x=\"1\" y=\"1\" width=\"30\" height=\"30\" rx=\"7\" fill=\"${BS_BG_PANEL}\" stroke=\"${BS_LINE_SUBTLE}\"/>")
     s.push("<path d=\"M10 24C6 21 5 14 9 9C11 6.5 14 7 14 10C11.5 11.5 11 15 13 18\" fill=\"none\" stroke=\"${BS_ACCENT_CHERENKOV}\" stroke-width=\"2.6\" stroke-linecap=\"round\"/>")
     s.push("<path d=\"M15 24L16 14L20 9L21 13L25 14L23 19L22 24Z\" fill=\"${BS_INK_PRIMARY}\"/>")
     s.push("<circle cx=\"21.5\" cy=\"15\" r=\"1.6\" fill=\"${BS_ACCENT_CRIMSON}\"/>")
-    s.push("</svg><div><h1>Pacemaker</h1><div class=\"sub\">BorderSquirrel Host Telemetry &amp; Anomaly Monitor</div></div></div>")
+    s.push("</svg><div><h1>Telltale</h1><div class=\"sub\">BorderSquirrel Host Telemetry &amp; Anomaly Monitor</div></div></div>")
     s.push("<div class=\"badges\">")
     s.push("<span id=\"learn-badge\" class=\"pill\"><span class=\"dot\"></span><span id=\"learn-txt\">Learning: --</span></span>")
     s.push("<span id=\"sse-badge\" class=\"pill\"><span class=\"dot\"></span><span id=\"sse-txt\">Connecting</span></span>")
@@ -95,7 +95,7 @@ fn webui_body() -> str {
     s.push("<div class=\"card\"><h2 class=\"sec-t\"><span>Active Alarms &amp; Rules</span><span id=\"al-cnt\" class=\"mono\">0</span></h2><div id=\"al-list\" class=\"list\"><div class=\"empty\">No alarms configured.</div></div></div>")
     s.push("<div class=\"card\"><h2 class=\"sec-t\"><span>Live Event Stream</span><span id=\"sr-cnt\" class=\"mono\">0 series</span></h2><div id=\"ev-list\" class=\"list\"><div class=\"empty\">Waiting for /v1/events SSE&hellip;</div></div></div>")
     s.push("</section>")
-    s.push("<footer><span>Pacemaker &middot; Pure Blood &middot; Zero CDN</span><span id=\"ft-ts\" class=\"mono\">Last sync: --</span></footer></div>")
+    s.push("<footer><span>Telltale &middot; Pure Blood &middot; Zero CDN</span><span id=\"ft-ts\" class=\"mono\">Last sync: --</span></footer></div>")
     s
 }
 
@@ -164,7 +164,7 @@ fn webui_script() -> str {
 
 /// Renders the complete single-page HTML document (<20 KiB, zero external assets).
 pub fn render_webui_html() -> str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"dark\"><title>Pacemaker &middot; BorderSquirrel</title><style>${webui_css()}</style></head><body>${webui_body()}<script>${webui_script()}</script></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"dark\"><title>Telltale &middot; BorderSquirrel</title><style>${webui_css()}</style></head><body>${webui_body()}<script>${webui_script()}</script></body></html>"
 }
 
 /// Formats an HTTP/1.1 200 response carrying the WebUI HTML and strict security headers.

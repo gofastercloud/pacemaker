@@ -1,7 +1,7 @@
-/// Stateful `PacemakerEngine`, formatters, CLI flag parsing, and continuous daemon runner.
+/// Stateful `TelltaleEngine`, formatters, CLI flag parsing, and continuous daemon runner.
 namespace pacemaker
 
-/// Outcome of a single `PacemakerEngine.step` tick.
+/// Outcome of a single `TelltaleEngine.step` tick.
 @derive(Eq, Show)
 pub struct StepResult {
     pub snapshot: SystemSnapshot,
@@ -11,7 +11,7 @@ pub struct StepResult {
 
 /// Continuous monitoring engine holding bounded history ring, detectors, and optional Prometheus exporter.
 @derive(Eq, Show)
-pub struct PacemakerEngine {
+pub struct TelltaleEngine {
     pub cfg: PacemakerConfig,
     pub ring: HistoryRing,
     pub detector: AnomalyDetector,
@@ -26,9 +26,9 @@ pub struct PacemakerEngine {
     pub metrics_auth: MetricsAuthState,
 }
 
-/// Creates a new `PacemakerEngine` for `cfg`.
-pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
-    PacemakerEngine {
+/// Creates a new `TelltaleEngine` for `cfg`.
+pub fn TelltaleEngine.new(cfg: PacemakerConfig) -> TelltaleEngine {
+    TelltaleEngine {
         cfg: cfg.clone(),
         ring: HistoryRing.new(cfg.history_capacity),
         detector: AnomalyDetector.new(),
@@ -45,7 +45,7 @@ pub fn PacemakerEngine.new(cfg: PacemakerConfig) -> PacemakerEngine {
 }
 
 /// Restores persisted learning baselines (once) and seeds the detector from them.
-pub fn PacemakerEngine.init_learning(mut engine: PacemakerEngine) needs { std.sys.Fs } fails { PacemakerError } {
+pub fn TelltaleEngine.init_learning(mut engine: TelltaleEngine) needs { std.sys.Fs } fails { PacemakerError } {
     if engine.learning_loaded {
         return
     }
@@ -59,11 +59,11 @@ pub fn PacemakerEngine.init_learning(mut engine: PacemakerEngine) needs { std.sy
 }
 
 /// Current Learning Mode status (`learning_ready`, `samples`, `remaining_s`).
-pub fn PacemakerEngine.learning_status(engine: PacemakerEngine, now_ns: u64) -> LearningStatus {
+pub fn TelltaleEngine.learning_status(engine: TelltaleEngine, now_ns: u64) -> LearningStatus {
     engine.learning.status(now_ns)
 }
 
-priv fn PacemakerEngine.persist_learning(mut engine: PacemakerEngine, matured: bool) needs { std.sys.Fs } {
+priv fn TelltaleEngine.persist_learning(mut engine: TelltaleEngine, matured: bool) needs { std.sys.Fs } {
     if engine.cfg.state_dir is .Some(dir) {
         if matured || engine.learning.samples >= engine.learning_persisted + LEARN_PERSIST_EVERY {
             let r = try { engine.learning.save(dir)? }
@@ -76,8 +76,8 @@ priv fn PacemakerEngine.persist_learning(mut engine: PacemakerEngine, matured: b
 
 /// Lazily initializes the Prometheus `MetricsServer` from env vars.
 /// Marks `engine.metrics_init = true` ONLY after `MetricsServer.from_env()?` succeeds.
-pub fn PacemakerEngine.init_metrics(
-    mut engine: PacemakerEngine,
+pub fn TelltaleEngine.init_metrics(
+    mut engine: TelltaleEngine,
 ) needs { std.sys.Env, std.sys.Net } fails { PacemakerError } {
     if engine.metrics_init {
         return
@@ -103,13 +103,13 @@ pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
         let m = s.mounts[0]
         "disk(${m.mount_point})=${m.free_pct}% free"
     }
-    "pacemaker[${s.os_name}] load=${s.load_1m}/${s.load_5m}/${s.load_15m} (${s.cpu_cores}c) mem=${s.mem_avail_mib}/${s.mem_total_mib}MiB (${s.mem_free_pct}% free) swap=${s.swap_used_pct}% ${disk_str}"
+    "telltale[${s.os_name}] load=${s.load_1m}/${s.load_5m}/${s.load_15m} (${s.cpu_cores}c) mem=${s.mem_avail_mib}/${s.mem_total_mib}MiB (${s.mem_free_pct}% free) swap=${s.swap_used_pct}% ${disk_str}"
 }
 
 /// Executes one collection, history-buffer update, statistical anomaly evaluation, metrics poll, and sink emission.
 /// Uses a transient registry for `MetricsServer.poll_once_into`; daemon callers should prefer `step_with_registry`.
-pub fn PacemakerEngine.step(
-    mut engine: PacemakerEngine,
+pub fn TelltaleEngine.step(
+    mut engine: TelltaleEngine,
     now_ns: u64,
 ) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
     let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
@@ -117,8 +117,8 @@ pub fn PacemakerEngine.step(
 }
 
 /// Like `step`, but polls `MetricsServer` via `poll_once_into` so GPU/cgroup/pressure series land in `reg`.
-pub fn PacemakerEngine.step_with_registry(
-    mut engine: PacemakerEngine,
+pub fn TelltaleEngine.step_with_registry(
+    mut engine: TelltaleEngine,
     now_ns: u64,
     mut reg: MetricRegistry,
 ) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { PacemakerError } {
@@ -176,7 +176,7 @@ pub fn PacemakerEngine.step_with_registry(
     StepResult { snapshot: snap, anomalies: anomalies, harness: harness_ev }
 }
 
-/// Parsed CLI mode for `pacemaker`.
+/// Parsed CLI mode for `telltale`.
 @derive(Eq, Show)
 pub enum CliMode {
     Once,
@@ -284,12 +284,12 @@ priv fn apply_value_flag(flag: str, val: str, mut cfg: PacemakerConfig) fails { 
     }
 }
 
-/// Parses `pacemaker` CLI arguments into `CliArgs`.
+/// Parses `telltale` CLI arguments into `CliArgs`.
 pub fn parse_cli_args(args: [str]) -> CliArgs fails { PacemakerError } {
     parse_cli_args_with(args, PacemakerConfig.defaults())?
 }
 
-/// Parses CLI arguments over `base` (e.g. a loaded `pacemaker.toml`); flags override the file.
+/// Parses CLI arguments over `base` (e.g. a loaded `telltale.toml`); flags override the file.
 pub fn parse_cli_args_with(args: [str], base: PacemakerConfig) -> CliArgs fails { PacemakerError } {
     let mode = CliMode.Once
     let cfg = base.clone()
@@ -320,5 +320,5 @@ pub fn parse_cli_args_with(args: [str], base: PacemakerConfig) -> CliArgs fails 
 
 /// Returns concise CLI usage text.
 pub fn usage_text() -> str {
-    "pacemaker 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  pacemaker --once [--json]\n  pacemaker --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n                    [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH] [--config pacemaker.toml]\n  pacemaker --version | --help\n"
+    "telltale 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  telltale --once [--json]\n  telltale --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n                    [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH] [--config telltale.toml]\n  telltale --version | --help\n"
 }

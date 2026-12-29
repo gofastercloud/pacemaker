@@ -117,11 +117,11 @@ test "record_platform stores each gauge in MetricRegistry with its value and tim
     let reg = MetricRegistry.with_defaults()
     let snap = PlatformSnapshot { gpu: parse_ioreg_gpu(IOREG_FIXTURE), cgroup: .None, pressure: .None }
     assert(record_platform(mut reg, snap, 5u64) == 10u64)
-    let pts = reg.recent("pacemaker_gpu_tiler_utilization_pct", [], 1u64)
+    let pts = reg.recent("telltale_gpu_tiler_utilization_pct", [], 1u64)
     assert(pts.len() == 1u64)
     assert(pts[0].value == 25.0)
     assert(pts[0].ts_ns == 5u64)
-    let info = reg.recent("pacemaker_gpu_info", [MetricLabel { key: "model", value: "Apple M5" }], 1u64)
+    let info = reg.recent("telltale_gpu_info", [MetricLabel { key: "model", value: "Apple M5" }], 1u64)
     assert(info.len() == 1u64)
     assert(info[0].value == 1.0)
 }
@@ -143,34 +143,34 @@ test "render_platform_prom drops series absent from the latest pass instead of r
     let with_limit = PlatformSnapshot { gpu: .None, cgroup: .Some(parse_cgroup_v2("1\n", "2048\n", "", "1\n", "max\n")), pressure: .None }
     let _ = record_platform(mut reg, with_limit, 1u64)
     let (first, n1) = render_platform_prom(reg, 1u64)
-    assert(first.contains("pacemaker_cgroup_memory_limit_bytes 2048.0\n"))
+    assert(first.contains("telltale_cgroup_memory_limit_bytes 2048.0\n"))
     assert(n1 == 9u64)
     let no_limit = PlatformSnapshot { gpu: .None, cgroup: .Some(parse_cgroup_v2("1\n", "max\n", "", "1\n", "max\n")), pressure: .None }
     let _ = record_platform(mut reg, no_limit, 2u64)
     let (second, n2) = render_platform_prom(reg, 2u64)
-    assert(!second.contains("pacemaker_cgroup_memory_limit_bytes"))
-    assert(second.contains("pacemaker_cgroup_memory_current_bytes 1.0\n"))
+    assert(!second.contains("telltale_cgroup_memory_limit_bytes"))
+    assert(second.contains("telltale_cgroup_memory_current_bytes 1.0\n"))
     assert(n2 == 8u64)
 }
 
-test "render_platform_prom emits pacemaker_gpu_*, cgroup and pressure families with correct types" {
+test "render_platform_prom emits telltale_gpu_*, cgroup and pressure families with correct types" {
     let snap = PlatformSnapshot {
         gpu: parse_ioreg_gpu(IOREG_FIXTURE),
         cgroup: .Some(parse_cgroup_v2("1048576\n", "max\n", "usage_usec 2500000\n", "3\n", "max\n")),
         pressure: .Some(build_host_pressure(MEMPRESSURE_FIXTURE, "CPU_Speed_Limit = 100\n")),
     }
     let (body, n) = record_and_render(snap, 7u64)
-    assert(body.contains("pacemaker_gpu_info{model=\"Apple M5\"} 1.0\n"))
-    assert(body.contains("# TYPE pacemaker_gpu_device_utilization_pct gauge\n"))
-    assert(body.contains("pacemaker_gpu_in_use_system_memory_bytes 1184169984.0\n"))
-    assert(body.contains("pacemaker_cgroup_memory_current_bytes 1048576.0\n"))
-    assert(body.contains("# TYPE pacemaker_cgroup_cpu_usage_seconds_total counter\n"))
-    assert(body.contains("pacemaker_cgroup_cpu_usage_seconds_total 2.5\n"))
-    assert(body.contains("pacemaker_cgroup_pids_current 3.0\n"))
-    assert(!body.contains("pacemaker_cgroup_memory_limit_bytes"))
-    assert(!body.contains("pacemaker_cgroup_pids_limit"))
-    assert(body.contains("pacemaker_thermal_warning_level 0.0\n"))
-    assert(body.contains("pacemaker_cpu_speed_limit_pct 100.0\n"))
+    assert(body.contains("telltale_gpu_info{model=\"Apple M5\"} 1.0\n"))
+    assert(body.contains("# TYPE telltale_gpu_device_utilization_pct gauge\n"))
+    assert(body.contains("telltale_gpu_in_use_system_memory_bytes 1184169984.0\n"))
+    assert(body.contains("telltale_cgroup_memory_current_bytes 1048576.0\n"))
+    assert(body.contains("# TYPE telltale_cgroup_cpu_usage_seconds_total counter\n"))
+    assert(body.contains("telltale_cgroup_cpu_usage_seconds_total 2.5\n"))
+    assert(body.contains("telltale_cgroup_pids_current 3.0\n"))
+    assert(!body.contains("telltale_cgroup_memory_limit_bytes"))
+    assert(!body.contains("telltale_cgroup_pids_limit"))
+    assert(body.contains("telltale_thermal_warning_level 0.0\n"))
+    assert(body.contains("telltale_cpu_speed_limit_pct 100.0\n"))
     // gpu: 1 info + 9 gauges = 10; cgroup: 8 (no limit series); pressure: free + thermal + speed = 3
     assert(n == 10u64 + 8u64 + 3u64)
 }
@@ -189,7 +189,7 @@ test "render_platform_prom escapes GPU model labels" {
         recovery_count: 0u64,
     }
     let (body, _) = record_and_render(PlatformSnapshot { gpu: .Some(g), cgroup: .None, pressure: .None }, 1u64)
-    assert(body.contains("pacemaker_gpu_info{model=\"A\\\"B\\\\C\"} 1.0\n"))
+    assert(body.contains("telltale_gpu_info{model=\"A\\\"B\\\\C\"} 1.0\n"))
 }
 
 test "render_for_scrape appends the supplied platform body and drops it when empty" {
@@ -197,11 +197,11 @@ test "render_for_scrape appends the supplied platform body and drops it when emp
     let (body, n) = record_and_render(PlatformSnapshot { gpu: parse_ioreg_gpu(IOREG_FIXTURE), cgroup: .None, pressure: .None }, 2u64)
     assert(n == 10u64)
     let scrape = exp.render_for_scrape(body, 3u64)
-    assert(scrape.contains("pacemaker_gpu_tiler_utilization_pct 25"))
-    assert(scrape.contains("pacemaker_scrapes_total 3\n"))
+    assert(scrape.contains("telltale_gpu_tiler_utilization_pct 25"))
+    assert(scrape.contains("telltale_scrapes_total 3\n"))
 
     let (empty, _) = record_and_render(PlatformSnapshot { gpu: .None, cgroup: .None, pressure: .None }, 2u64)
-    assert(!exp.render_for_scrape(empty, 4u64).contains("pacemaker_gpu_"))
+    assert(!exp.render_for_scrape(empty, 4u64).contains("telltale_gpu_"))
 }
 
 test "a served /metrics scrape carries the collected platform probe series" {
@@ -222,16 +222,16 @@ test "a served /metrics scrape carries the collected platform probe series" {
         std.sys.Net.close_quiet(move c)
         let text = std.text.from_utf8_lossy(buf.view_of())
         assert(text.starts_with("HTTP/1.1 200 OK"))
-        assert(text.contains("pacemaker_scrapes_total 1\n"))
+        assert(text.contains("telltale_scrapes_total 1\n"))
         if std.os.target() == .Linux {
             let mem_cur = read_text_bounded("/sys/fs/cgroup/memory.current", DEFAULT_PROBE_MAX_BYTES) catch { _ => "" }
             if !mem_cur.trim().is_empty() {
-                assert(text.contains("pacemaker_cgroup_memory_current_bytes "))
+                assert(text.contains("telltale_cgroup_memory_current_bytes "))
             }
         } else {
             // macOS always reports host pressure (thermal state is present even when no warning is recorded).
-            assert(text.contains("pacemaker_thermal_warning_level "))
-            assert(text.contains("pacemaker_cpu_speed_limit_pct "))
+            assert(text.contains("telltale_thermal_warning_level "))
+            assert(text.contains("telltale_cpu_speed_limit_pct "))
         }
         srv.close()
     }
@@ -252,8 +252,8 @@ test "poll_once_into records platform gauges into the caller's MetricRegistry" {
         let reg = MetricRegistry.with_defaults()
         assert(srv.poll_once_into(exp, mut reg) == 1u64)
         if std.os.target() != .Linux {
-            assert(reg.slot_of("pacemaker_thermal_warning_level", []) is .Some(_))
-            assert(reg.slot_of("pacemaker_cpu_speed_limit_pct", []) is .Some(_))
+            assert(reg.slot_of("telltale_thermal_warning_level", []) is .Some(_))
+            assert(reg.slot_of("telltale_cpu_speed_limit_pct", []) is .Some(_))
         }
         std.sys.Net.close_quiet(move c)
         srv.close()
@@ -327,10 +327,10 @@ test "record_snapshot and MetricsExporter propagate proc_capacity and omit unava
 
     let exp = MetricsExporter.new(4u64)
     let r_full = exp.update(snap_full)
-    assert(r_full.body.contains("pacemaker_load_per_core 1.5\n"))
-    assert(r_full.body.contains("pacemaker_proc_count 500\n"))
-    assert(r_full.body.contains("pacemaker_proc_limit 2000\n"))
-    assert(r_full.body.contains("pacemaker_proc_pressure_pct 25.0\n"))
+    assert(r_full.body.contains("telltale_load_per_core 1.5\n"))
+    assert(r_full.body.contains("telltale_proc_count 500\n"))
+    assert(r_full.body.contains("telltale_proc_limit 2000\n"))
+    assert(r_full.body.contains("telltale_proc_pressure_pct 25.0\n"))
 
     let st2 = ApiState.new(MetricRegistry.with_defaults())
     let snap_no_count = SystemSnapshot { proc_capacity: .Some(ProcCapacity { scope: .PerUidProcs, count: .None, limit: .Some(5333u64) }), ..snap_full }
@@ -341,10 +341,10 @@ test "record_snapshot and MetricsExporter propagate proc_capacity and omit unava
     assert(st2.registry.slot_of("host_proc_pressure_pct", []) is .None)
 
     let r_no_count = exp.update(snap_no_count)
-    assert(r_no_count.body.contains("pacemaker_load_per_core 1.5\n"))
-    assert(r_no_count.body.contains("pacemaker_proc_limit 5333\n"))
-    assert(!r_no_count.body.contains("pacemaker_proc_count"))
-    assert(!r_no_count.body.contains("pacemaker_proc_pressure_pct"))
+    assert(r_no_count.body.contains("telltale_load_per_core 1.5\n"))
+    assert(r_no_count.body.contains("telltale_proc_limit 5333\n"))
+    assert(!r_no_count.body.contains("telltale_proc_count"))
+    assert(!r_no_count.body.contains("telltale_proc_pressure_pct"))
 }
 
 test "SystemProbe proc_capacity enforces scope parity on live host" {

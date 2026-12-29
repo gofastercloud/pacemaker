@@ -1,11 +1,11 @@
-/// Deterministic `pacemaker.toml` and runtime-persistence tests (no sleeps).
+/// Deterministic `telltale.toml` and runtime-persistence tests (no sleeps).
 namespace pacemaker
 
 fn sample_toml() -> str {
     "# demo\ninterval_ms = 2000\nretention = 500 # samples\nlearn = \"2h\"\nstate_dir = \"/tmp/x\"\nprometheus_bind = \"127.0.0.1:9109\"\nwatch_dirs = [\"/var/log:512\"]\nwatch_procs = [\"nginx\", \"postgres\"]\nharness = [\"agy\", \"claude\"]\nclaude_dir = \"/tmp/c\"\nz_threshold = 4.5\n\n[[alarm]]\nname = \"host_load_1m\"\nop = \"gt\"\nthreshold = 8.5\nlabels = [\"host=a\"]\n\n[[subscription]]\nname = \"host_cpu_busy_pct\"\n"
 }
 
-test "parses full pacemaker.toml" {
+test "parses full telltale.toml" {
     let fc = parse_file_config(sample_toml())?
     assert(fc.cfg.interval_ms == 2000u64 && fc.cfg.history_capacity == 500u64)
     assert(fc.cfg.learn_secs == 7200u64 && fc.cfg.z_threshold == 4.5)
@@ -69,7 +69,7 @@ test "declarative apply is idempotent; runtime entries round-trip and exclude de
     assert(runtime_encode(st2, fc) == text)
     assert((try { runtime_decode_into(mut st2, "junk")? }) is .Err(_))
     let st4 = ApiState.new(MetricRegistry.with_defaults())
-    let h = "pacemaker-runtime-v1\n"
+    let h = "telltale-runtime-v1\n"
     let bads = ["${h}S\thost_load_1m\t\nS\n", "${h}S\thost_load_1m\t\nA\thost_load_1m\tgt\n", "${h}S\thost_load_1m\t\nX\ty\tz\n", "${h}S\thost_load_1m\t\nS\tbad name!\t\n", "${h}S\thost_load_1m\t\nA\thost_load_1m\tzz\t1\t\n"]
     for i in 0..bads.len() {
         assert((try { runtime_decode_into(mut st4, bads[i])? }) is .Err(_))
@@ -86,9 +86,9 @@ test "declarative apply is idempotent; runtime entries round-trip and exclude de
 test "runtime state persists 0600 atomically in verified non-symlink 0700 dir across restart" {
     provide { std.sys.Host } {
         let pid = std.sys.Process.pid()
-        let dir = "/tmp/pacemaker-rt-${pid}"
-        let bad_dir = "/tmp/pacemaker-rt-bad-${pid}"
-        let sym_dir = "/tmp/pacemaker-rt-sym-${pid}"
+        let dir = "/tmp/telltale-rt-${pid}"
+        let bad_dir = "/tmp/telltale-rt-bad-${pid}"
+        let sym_dir = "/tmp/telltale-rt-sym-${pid}"
         let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
         let _ = std.sys.Fs.remove_tree(bad_dir) catch { _ => () }
         let _ = std.sys.Fs.remove(sym_dir) catch { _ => () }
@@ -113,7 +113,7 @@ test "runtime state persists 0600 atomically in verified non-symlink 0700 dir ac
         assert(runtime_encode(st2, fc) == enc)
         // Corrupt R record rejected without mutating state.
         let st_bad = ApiState.new(MetricRegistry.with_defaults())
-        assert((try { runtime_decode_into(mut st_bad, "pacemaker-runtime-v1\nR\tbad\tand\t5\thost_load_1m|runway|10|0|\n")? }) is .Err(_))
+        assert((try { runtime_decode_into(mut st_bad, "telltale-runtime-v1\nR\tbad\tand\t5\thost_load_1m|runway|10|0|\n")? }) is .Err(_))
         assert(st_bad.adv.rules.is_empty())
         // Symlink dir and non-0700 dir rejected on save and load.
         std.sys.Fs.symlink(dir, sym_dir) catch { _ => { assert(false); return } }
@@ -123,20 +123,20 @@ test "runtime state persists 0600 atomically in verified non-symlink 0700 dir ac
         assert((try { runtime_save(bad_dir, enc)? }) is .Err(_))
         assert((try { runtime_load(mut st2, bad_dir)? }) is .Err(_))
         // Mode 0000 dir must fail closed (no exemption for mode 0).
-        let zero_dir = "/tmp/pacemaker-rt-zero-${pid}"
+        let zero_dir = "/tmp/telltale-rt-zero-${pid}"
         let _ = std.sys.Fs.remove(zero_dir) catch { _ => () }
         std.sys.Fs.create_dir_mode(zero_dir, 0u32) catch { _ => { assert(false); return } }
         assert((try { runtime_save(zero_dir, enc)? }) is .Err(_))
         assert((try { runtime_load(mut st2, zero_dir)? }) is .Err(_))
         let _ = std.sys.Fs.remove(zero_dir) catch { _ => () }
         // Symlink state file rejected on load.
-        let sym_file_dir = "/tmp/pacemaker-rt-sf-${pid}"
+        let sym_file_dir = "/tmp/telltale-rt-sf-${pid}"
         let _ = std.sys.Fs.remove_tree(sym_file_dir) catch { _ => () }
         std.sys.Fs.create_dir_mode(sym_file_dir, 448u32) catch { _ => { assert(false); return } }
         std.sys.Fs.symlink(runtime_state_path(dir), runtime_state_path(sym_file_dir)) catch { _ => { assert(false); return } }
         assert((try { runtime_load(mut st2, sym_file_dir)? }) is .Err(_))
         let st3 = ApiState.new(MetricRegistry.with_defaults())
-        runtime_load(mut st3, "/tmp/pacemaker-rt-missing-${pid}")?
+        runtime_load(mut st3, "/tmp/telltale-rt-missing-${pid}")?
         assert(st3.alarms.is_empty())
         let _ = std.sys.Fs.remove(sym_dir) catch { _ => () }
         let _ = std.sys.Fs.remove_tree(bad_dir) catch { _ => () }

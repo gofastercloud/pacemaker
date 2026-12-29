@@ -401,10 +401,10 @@ pub fn IngestEngine.render_prometheus(eng: IngestEngine) -> str {
         out.push(format_series_key(st.name, st.labels.view_of()))
         out.push(" ${st.last_value}\n")
     }
-    out.push("# HELP pacemaker_ingest_accepted_total Total accepted external metric samples.\n# TYPE pacemaker_ingest_accepted_total counter\npacemaker_ingest_accepted_total ${eng.accepted_total}\n")
-    out.push("# HELP pacemaker_ingest_rejected_total Total rejected external metric samples.\n# TYPE pacemaker_ingest_rejected_total counter\npacemaker_ingest_rejected_total ${eng.rejected_total}\n")
-    out.push("# HELP pacemaker_ingest_anomalies_total Total anomalies detected on external metrics.\n# TYPE pacemaker_ingest_anomalies_total counter\npacemaker_ingest_anomalies_total ${eng.anomalies_total}\n")
-    out.push("# HELP pacemaker_ingest_series Number of active external metric series.\n# TYPE pacemaker_ingest_series gauge\npacemaker_ingest_series ${eng.states.len()}\n")
+    out.push("# HELP telltale_ingest_accepted_total Total accepted external metric samples.\n# TYPE telltale_ingest_accepted_total counter\ntelltale_ingest_accepted_total ${eng.accepted_total}\n")
+    out.push("# HELP telltale_ingest_rejected_total Total rejected external metric samples.\n# TYPE telltale_ingest_rejected_total counter\ntelltale_ingest_rejected_total ${eng.rejected_total}\n")
+    out.push("# HELP telltale_ingest_anomalies_total Total anomalies detected on external metrics.\n# TYPE telltale_ingest_anomalies_total counter\ntelltale_ingest_anomalies_total ${eng.anomalies_total}\n")
+    out.push("# HELP telltale_ingest_series Number of active external metric series.\n# TYPE telltale_ingest_series gauge\ntelltale_ingest_series ${eng.states.len()}\n")
     out.push(eng.auth.denied.render_prometheus())
     out
 }

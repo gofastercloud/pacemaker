@@ -115,7 +115,7 @@ test "baseline circular ring wraps in O(1) and preserves chronological encode ro
 
 test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes across restart" {
     provide { std.sys.Host } {
-        let dir = "/tmp/pacemaker-learn-${std.sys.Process.pid()}"
+        let dir = "/tmp/telltale-learn-${std.sys.Process.pid()}"
         let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
         let st = LearningState.new(100u64, 3u64, false)
         for t in 1u64..8u64 {
@@ -139,7 +139,7 @@ test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes
         st3.load(dir)?
         assert(st3.ready)
         let st4 = LearningState.new(100u64, 3u64, false)
-        st4.load("/tmp/pacemaker-learn-missing-${std.sys.Process.pid()}")?
+        st4.load("/tmp/telltale-learn-missing-${std.sys.Process.pid()}")?
         assert(st4.samples == 0u64)
         let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
     }
@@ -161,13 +161,13 @@ layer LearnSink: EventSink {
 test "engine step: silent during learning, auto-activates when mature, persists state" {
     provide { std.sys.Host, LearnProbe, LearnSink } {
         provide { std.sys.Env.Empty } {
-            let dir = "/tmp/pacemaker-learn-eng-${std.sys.Process.pid()}"
+            let dir = "/tmp/telltale-learn-eng-${std.sys.Process.pid()}"
             let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
             let cfg = lcfg()
             cfg.anomalies_only = true
             cfg.learn_secs = 40u64
             cfg.state_dir = .Some(dir.clone())
-            let engine = PacemakerEngine.new(cfg)
+            let engine = TelltaleEngine.new(cfg)
             for t in 1u64..31u64 {
                 let r = engine.step(t * SEC)?
                 assert(r.anomalies.is_empty())
@@ -181,7 +181,7 @@ test "engine step: silent during learning, auto-activates when mature, persists 
             }
             let hot = engine.step(50u64 * SEC)?
             assert(hot.anomalies.len() >= 1u64 && hot.anomalies[0].kind == .StatisticalZScore)
-            let fresh = PacemakerEngine.new(cfg)
+            let fresh = TelltaleEngine.new(cfg)
             fresh.init_learning()?
             assert(fresh.learning.ready && fresh.learning.samples >= 30u64)
             let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }

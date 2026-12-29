@@ -6,7 +6,7 @@ pub const INGEST_DEFAULT_NS_MAX_SERIES: u64 = 64u64
 /// Maximum number of declarative `[[ingest.namespaces]]` grants.
 pub const INGEST_MAX_NAMESPACES: u64 = 64u64
 
-/// Denial reason labels exported by `pacemaker_ingest_auth_denied_total{reason=...}`.
+/// Denial reason labels exported by `telltale_ingest_auth_denied_total{reason=...}`.
 pub const AUTH_DENY_MISSING: str = "missing_auth"
 pub const AUTH_DENY_INVALID: str = "invalid_auth"
 pub const AUTH_DENY_WRONG_NAMESPACE: str = "wrong_namespace"
@@ -15,7 +15,7 @@ pub const AUTH_DENY_RESERVED_PREFIX: str = "reserved_prefix"
 pub const AUTH_DENY_INVALID_NAMESPACE: str = "invalid_namespace"
 
 fn builtin_prefixes() -> Vec<str> {
-    ["host_", "pacemaker_", "gpu_", "cgroup_", "harness_", "proc_", "sys_"]
+    ["host_", "telltale_", "gpu_", "cgroup_", "harness_", "proc_", "sys_"]
 }
 
 /// True when `name` uses a reserved built-in telemetry prefix.
@@ -29,7 +29,7 @@ pub fn is_reserved_builtin_prefix(name: str) -> bool {
 
 /// True when `ns` matches a reserved built-in namespace (without trailing underscore).
 pub fn is_builtin_ns_name(ns: str) -> bool {
-    ns == "host" || ns == "pacemaker" || ns == "gpu" || ns == "cgroup"
+    ns == "host" || ns == "telltale" || ns == "gpu" || ns == "cgroup"
         || ns == "harness" || ns == "proc" || ns == "sys"
 }
 
@@ -78,7 +78,7 @@ pub fn metric_namespace(name: str) -> str {
     extract_custom_namespace(name) ?? ""
 }
 
-/// Per-reason counters for `pacemaker_ingest_auth_denied_total{reason=...}`.
+/// Per-reason counters for `telltale_ingest_auth_denied_total{reason=...}`.
 @derive(Eq, Show)
 pub struct AuthDeniedCounters {
     pub missing_auth: u64,
@@ -109,9 +109,9 @@ pub fn AuthDeniedCounters.total(c: AuthDeniedCounters) -> u64 {
     c.missing_auth + c.invalid_auth + c.wrong_namespace + c.wrong_scope + c.reserved_prefix + c.invalid_namespace
 }
 
-/// Renders `pacemaker_ingest_auth_denied_total{reason=...}` in Prometheus format 0.0.4.
+/// Renders `telltale_ingest_auth_denied_total{reason=...}` in Prometheus format 0.0.4.
 pub fn AuthDeniedCounters.render_prometheus(c: AuthDeniedCounters) -> str {
-    "# HELP pacemaker_ingest_auth_denied_total Total requests denied by ingest namespace and auth checks.\n# TYPE pacemaker_ingest_auth_denied_total counter\npacemaker_ingest_auth_denied_total{reason=\"missing_auth\"} ${c.missing_auth}\npacemaker_ingest_auth_denied_total{reason=\"invalid_auth\"} ${c.invalid_auth}\npacemaker_ingest_auth_denied_total{reason=\"wrong_namespace\"} ${c.wrong_namespace}\npacemaker_ingest_auth_denied_total{reason=\"wrong_scope\"} ${c.wrong_scope}\npacemaker_ingest_auth_denied_total{reason=\"reserved_prefix\"} ${c.reserved_prefix}\npacemaker_ingest_auth_denied_total{reason=\"invalid_namespace\"} ${c.invalid_namespace}\n"
+    "# HELP telltale_ingest_auth_denied_total Total requests denied by ingest namespace and auth checks.\n# TYPE telltale_ingest_auth_denied_total counter\ntelltale_ingest_auth_denied_total{reason=\"missing_auth\"} ${c.missing_auth}\ntelltale_ingest_auth_denied_total{reason=\"invalid_auth\"} ${c.invalid_auth}\ntelltale_ingest_auth_denied_total{reason=\"wrong_namespace\"} ${c.wrong_namespace}\ntelltale_ingest_auth_denied_total{reason=\"wrong_scope\"} ${c.wrong_scope}\ntelltale_ingest_auth_denied_total{reason=\"reserved_prefix\"} ${c.reserved_prefix}\ntelltale_ingest_auth_denied_total{reason=\"invalid_namespace\"} ${c.invalid_namespace}\n"
 }
 
 /// Declarative per-namespace access grant (SHA-256 hex digests ONLY, never plaintext).
@@ -404,7 +404,7 @@ pub fn parse_ingest_table(val: toml.Value) -> Vec<NamespaceGrant> fails { Pacema
 }
 
 /// Configures daemon namespace isolation and AuthN/AuthZ on `engine` and `st` from parsed `fc`.
-pub fn configure_daemon_auth(mut engine: PacemakerEngine, mut st: ApiState, fc: FileConfig, owner_uid: Option<u32>) {
+pub fn configure_daemon_auth(mut engine: TelltaleEngine, mut st: ApiState, fc: FileConfig, owner_uid: Option<u32>) {
     st.ingest.auth.configure(fc.ingest_namespaces.clone(), owner_uid)
     engine.metrics_auth.configure(fc.ingest_namespaces.clone(), owner_uid)
     if engine.metrics_server is .Some(ms) {
