@@ -36,7 +36,7 @@ pub fn main() -> u8 {
         }
         .Version => {
             provide { std.sys.Host } {
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("telltale 0.1.0\n").view_of())? }
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("telltale 0.1.2\n").view_of())? }
             }
             return 0u8
         }

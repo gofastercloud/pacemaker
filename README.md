@@ -1,14 +1,10 @@
-<p align="center">
-  <img src="docs/assets/pacemaker-logo.png" alt="Official BorderSquirrel Telltale mascot logo: a black-and-white squirrel wearing amber-lit headphones and holding a glowing emerald acorn" width="128" height="128" />
-</p>
-
 # Telltale
 
 Standalone **Blood-native** system monitor, namespaced metric registry, and statistical anomaly detector for macOS and Linux — built for speed, tiny memory footprint, and day-1 AI agent readiness.
 
 > **Not ClusterLabs:** Telltale (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is an independent open-source telemetry daemon and anomaly detector. It is **not** affiliated with ClusterLabs high-availability cluster resource manager software.
 
-`telltale` (`v0.3.0` release docs; note `--version` in `src/main.blood` currently reports `0.1.0` pending tag bump) has **zero external third-party dependencies**. It compiles directly with Blood `0.0.25+` to a **~1.85 MB** native binary using only first-party Blood packages (`mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc` — BLAKE3-pinned in [`package.lock`](package.lock)).
+`telltale` (`v0.1.2`) has **zero external third-party dependencies**. It compiles directly with Blood `0.0.25+` to a **~1.85 MB** native binary using only first-party Blood packages (`mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc` — BLAKE3-pinned in [`package.lock`](package.lock)).
 
 ## Tell Your Agent to Install Telltale in Your App
 
