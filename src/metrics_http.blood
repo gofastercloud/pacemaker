@@ -301,6 +301,8 @@ pub struct MetricsServer {
     pub platform: str,
     /// Namespace/auth state for loopback `GET /metrics`.
     pub auth: MetricsAuthState,
+    /// TTL cache for platform probes (cgroup, Apple GPU, thermal).
+    pub probe_cache: PlatformProbeCache,
 }
 
 fn close_metrics_fd(move fd: std.os.Fd) needs { std.sys.Net } {
@@ -318,7 +320,13 @@ pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fail
     std.sys.Net.set_nonblocking(fd, true) catch {
         e => { close_metrics_fd(move fd); fail .SinkFailed { reason: "metrics nonblocking: ${e}" } }
     }
-    let port = std.sys.Net.local_port(fd) catch { _ => sock_addr.port() }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => { close_metrics_fd(move fd); fail .SinkFailed { reason: "metrics local_port '${addr}': ${e}" } }
+    }
+    if port == 0u16 {
+        close_metrics_fd(move fd)
+        fail .SinkFailed { reason: "metrics local_port '${addr}' returned port 0" }
+    }
     MetricsServer {
         listener_fd: std.os.into_raw(move fd),
         bind_addr: addr.clone(),
@@ -327,6 +335,7 @@ pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fail
         errors_total: 0u64,
         platform: "",
         auth: MetricsAuthState.new(),
+        probe_cache: PlatformProbeCache.with_defaults(),
     }
 }
 
@@ -390,7 +399,7 @@ pub fn MetricsServer.poll_once_into(mut srv: MetricsServer, exp: MetricsExporter
         }
         if served == 0u64 {
             let ts = std.sys.Clock.now()
-            let _ = record_platform(mut reg, collect_platform_probes(), ts)
+            let _ = record_platform(mut reg, srv.probe_cache.get_or_refresh(ts), ts)
             let (plat_body, _plat_n) = render_platform_prom(reg, ts)
             srv.platform = plat_body
         }

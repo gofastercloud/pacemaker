@@ -245,7 +245,7 @@ pub layer SystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, std.sys
 
     fn collect(cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         let mounts = collect_mounts(cfg.watch_mounts.view_of())?
-        let dirs = collect_dirs(cfg.dir_budgets.view_of())?
+        let dirs = collect_dirs(cfg.dir_budgets.view_of())
         let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
         if std.os.target() == .Linux {
             return collect_linux_snapshot(now_ns, move mounts, move dirs, move procs, prev_cpu)
@@ -260,17 +260,19 @@ pub layer NativeSystemProbe: ProbeBackend needs { std.sys.Fs, std.sys.Process, s
     let facts: StaticHostFacts = probe_static_host_facts_native()
     let my_uid: Option<u32> = probe_current_uid_opt()
     let prev_cpu: std.sync.Mutex<CpuTicks> = std.sync.Mutex.new(CpuTicks { busy: 0u64, total: 0u64 })
+    let host_port: std.sync.Mutex<MachHostPort> = std.sync.Mutex.new(MachHostPort.new())
 
     fn collect(cfg: TelltaleConfig, now_ns: u64) -> SystemSnapshot fails { TelltaleError } {
         let mounts = collect_mounts_native(cfg.watch_mounts.view_of())?
-        let dirs = collect_dirs(cfg.dir_budgets.view_of())?
+        let dirs = collect_dirs(cfg.dir_budgets.view_of())
         let (procs, uid_proc_count) = collect_procs(cfg.proc_prefixes.view_of(), my_uid)?
         if std.os.target() == .Linux {
             return collect_linux_snapshot(now_ns, move mounts, move dirs, move procs, prev_cpu)
         }
         let loads_opt = native_getloadavg()
         let limit_opt = native_macos_maxprocperuid()
-        let mem_opt = native_macos_mem(facts.mem_bytes)
+        let cached_host = host_port.with { mut hp => hp.get_or_init() }
+        let mem_opt = native_macos_mem_with_host(cached_host, facts.mem_bytes)
         collect_macos_snapshot_with(
             now_ns,
             facts,
@@ -296,12 +298,7 @@ pub fn notify_uds_line_with_uid(sock: str, payload: str, expected_uid: u32) need
             fail .SinkFailed { reason: "failed inspecting notify_uds path '${sock}': ${e}" }
         }
     }
-    if st.kind == .Symlink {
-        fail .SinkFailed { reason: "refusing symlink at notify_uds path '${sock}'" }
-    }
-    if st.kind != .Other {
-        fail .SinkFailed { reason: "notify_uds path '${sock}' is not a socket" }
-    }
+    check_uds_mode(st.kind, st.mode, sock)?
 
     let fd = std.sys.Unix.connect(sock) catch {
         // Best-effort wake-up ping: listener may have exited or not be ready yet.
@@ -324,19 +321,7 @@ pub fn notify_uds_line_with_uid(sock: str, payload: str, expected_uid: u32) need
 /// Sends a best-effort wake-up line over a local UDS socket after verifying it is not a symlink
 /// and that the connected peer shares the current effective UID.
 pub fn notify_uds_line(sock: str, payload: str) needs { std.sys.Unix, std.sys.Fs } fails { TelltaleError } {
-    let (pair_a, pair_b) = std.sys.Unix.pair() catch {
-        e => fail .SinkFailed { reason: "failed verifying current uid for notify_uds '${sock}': ${e}" }
-    }
-    let self_peer = std.sys.Unix.peer(pair_a) catch {
-        e => {
-            let _ = std.sys.Fs.close(move pair_a) catch { _ => () }
-            let _ = std.sys.Fs.close(move pair_b) catch { _ => () }
-            fail .SinkFailed { reason: "failed reading current uid for notify_uds '${sock}': ${e}" }
-        }
-    }
-    let my_uid = self_peer.uid()
-    let _ = std.sys.Fs.close(move pair_a) catch { _ => () }
-    let _ = std.sys.Fs.close(move pair_b) catch { _ => () }
+    let my_uid = current_uid_checked()?
     notify_uds_line_with_uid(sock, payload, my_uid)?
 }
 

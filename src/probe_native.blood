@@ -22,6 +22,8 @@ extern service NativeOsCalls {
     fn getloadavg(@ptr mut loadavg: [f64], nelem: i32) -> i32 = "getloadavg";
 }
 
+/// Darwin `MACH_PORT_NULL` sentinel indicating no cached host port send right.
+pub const MACH_PORT_NULL: u32 = 0u32
 /// Generous zeroed buffer size covering macOS (64 B) and Linux 64-bit (112 B) `struct statvfs`.
 const STATVFS_BUF_LEN: u64 = 256u64
 /// Darwin `HOST_VM_INFO64` flavour constant.
@@ -315,10 +317,41 @@ pub fn native_macos_maxprocperuid() -> Option<u64> needs { NativeOsCalls } {
     .Some(lim)
 }
 
-/// Queries macOS memory and swap summary via `host_statistics64` and `sysctlbyname("vm.swapusage")`.
-/// Fails closed to `.None` if `hw.pagesize`, `vm.swapusage`, `decode_swap_usage`, or `host_statistics64` fails.
-pub fn native_macos_mem(total_mem_bytes: u64) -> Option<MemSummary> needs { NativeOsCalls } {
-    if std.os.target() != .MacOs || total_mem_bytes == 0u64 {
+/// Reusable cache for the Darwin `mach_host_self()` send right so repeated probes do not leak rights.
+@derive(Eq, Show, Copy)
+pub struct MachHostPort {
+    pub port: u32,
+}
+
+/// Creates an uninitialised `MachHostPort` cache holding `MACH_PORT_NULL`.
+pub fn MachHostPort.new() -> MachHostPort {
+    MachHostPort { port: MACH_PORT_NULL }
+}
+
+/// Acquires the macOS host port send right once via `mach_host_self()` (returns `MACH_PORT_NULL` off macOS).
+pub fn native_macos_host_self() -> u32 needs { NativeOsCalls } {
+    if std.os.target() != .MacOs {
+        return MACH_PORT_NULL
+    }
+    NativeOsCalls.mach_host_self()
+}
+
+/// Returns the cached host port send right, acquiring it once on macOS when still `MACH_PORT_NULL`.
+pub fn MachHostPort.get_or_init(mut cache: MachHostPort) -> u32 needs { NativeOsCalls } {
+    if std.os.target() != .MacOs {
+        return MACH_PORT_NULL
+    }
+    if cache.port == MACH_PORT_NULL {
+        cache.port = NativeOsCalls.mach_host_self()
+    }
+    cache.port
+}
+
+/// Queries macOS memory and swap summary using a caller-cached `host_port` send right.
+/// Fails closed to `.None` if `host_port == MACH_PORT_NULL`, `hw.pagesize`, `vm.swapusage`,
+/// `decode_swap_usage`, or `host_statistics64` fails.
+pub fn native_macos_mem_with_host(host_port: u32, total_mem_bytes: u64) -> Option<MemSummary> needs { NativeOsCalls } {
+    if std.os.target() != .MacOs || total_mem_bytes == 0u64 || host_port == MACH_PORT_NULL {
         return .None
     }
     let .Some(page_size) = native_sysctl_u64("hw.pagesize") else {
@@ -336,12 +369,21 @@ pub fn native_macos_mem(total_mem_bytes: u64) -> Option<MemSummary> needs { Nati
     }
     let vm_buf = Vec.filled<u8>(VM_STAT64_BUF_LEN, 0u8)
     let cnt = [HOST_VM_INFO64_COUNT]
-    let host = NativeOsCalls.mach_host_self()
-    let kr = NativeOsCalls.host_statistics64(host, HOST_VM_INFO64, mut vm_buf, mut cnt)
+    let kr = NativeOsCalls.host_statistics64(host_port, HOST_VM_INFO64, mut vm_buf, mut cnt)
     defer keep(vm_buf)
     defer keep(cnt)
     if kr != 0i32 || cnt[0] < VM_STAT64_MIN_WORDS {
         return .None
     }
     combine_native_macos_mem(vm_buf.view_of(), page_size, total_mem_bytes, .Some(swap_buf))
+}
+
+/// Queries macOS memory and swap summary via `host_statistics64` and `sysctlbyname("vm.swapusage")`.
+/// Repeated callers should cache the send right with `MachHostPort` and call `native_macos_mem_with_host`
+/// to avoid acquiring a new Mach send right on every call.
+pub fn native_macos_mem(total_mem_bytes: u64) -> Option<MemSummary> needs { NativeOsCalls } {
+    if std.os.target() != .MacOs || total_mem_bytes == 0u64 {
+        return .None
+    }
+    native_macos_mem_with_host(native_macos_host_self(), total_mem_bytes)
 }

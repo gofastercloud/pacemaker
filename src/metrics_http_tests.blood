@@ -155,6 +155,7 @@ test "scrapes_total increments ONLY on successful 200 OK GET /metrics" {
                 return
             }
         }
+        assert(srv.port > 0u16)
         let addr = std.sys.SocketAddr.localhost(srv.port)
 
         // /healthz -> 200 OK, scrapes_total unchanged
@@ -345,4 +346,56 @@ test "MetricsExporter emits HELP and TYPE once per family and groups multi-label
     let body = exp.render_for_scrape("", 2u64)
     assert(count_line_prefix(body, "# HELP telltale_scrapes_total ") == 1u64)
     assert(count_line_prefix(body, "# TYPE telltale_scrapes_total ") == 1u64)
+}
+
+test "MetricsServer.poll_once_into routes platform probes through PlatformProbeCache" {
+    provide { std.sys.Host } {
+        let exp = MetricsExporter.new(4u64)
+        let _ = exp.update(make_metrics_snap(1u64, [], [], []))
+        let srv = MetricsServer.bind("127.0.0.1:0") catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(srv.port > 0u16)
+        assert(srv.probe_cache.cached is .None)
+
+        let sentinel_ts = std.sys.Clock.now()
+        srv.probe_cache = PlatformProbeCache {
+            cached: .Some(PlatformSnapshot {
+                gpu: .Some(GpuStat {
+                    model: "cached-sentinel-gpu",
+                    device_util_pct: 7.0,
+                    renderer_util_pct: 0.0,
+                    tiler_util_pct: 0.0,
+                    in_use_sys_mem_bytes: 0u64,
+                    alloc_sys_mem_bytes: 0u64,
+                    allocated_pb_bytes: 0u64,
+                    tiled_scene_bytes: 0u64,
+                    split_scene_count: 0u64,
+                    recovery_count: 0u64,
+                }),
+                cgroup: .None,
+                pressure: .None,
+            }),
+            last_ts_ns: sentinel_ts,
+            ttl_ns: 3_600_000_000_000u64,
+        }
+
+        let addr = std.sys.SocketAddr.localhost(srv.port)
+        let c = std.sys.Net.connect(addr, .None) catch { _ => { srv.close(); assert(false); return } }
+        let _ = send_all_fd(c, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+        let reg = MetricRegistry.with_defaults()
+        assert(srv.poll_once_into(exp, mut reg) == 1u64)
+        assert(srv.probe_cache.last_ts_ns == sentinel_ts)
+
+        let buf = std.bytes.Bytes.with_capacity(8192u64)
+        let _ = std.sys.Net.recv_upto(c, mut buf, 8192u64) catch { _ => 0u64 }
+        std.sys.Net.close_quiet(move c)
+        let txt = std.text.from_utf8_lossy(buf.view_of())
+        assert(txt.starts_with("HTTP/1.1 200 OK"))
+        assert(txt.contains("telltale_gpu_info{model=\"cached-sentinel-gpu\"} 1.0\n"))
+        srv.close()
+    }
 }

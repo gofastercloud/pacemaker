@@ -207,6 +207,12 @@ test "live native probes match bounded subprocess fallbacks within drift toleran
                 assert(false)
                 return
             }
+            let hp = MachHostPort.new()
+            let p1 = hp.get_or_init()
+            let p2 = hp.get_or_init()
+            assert(p1 != MACH_PORT_NULL && p1 == p2)
+            assert(native_macos_mem_with_host(MACH_PORT_NULL, nv_facts.mem_bytes) is .None)
+            assert(native_macos_mem_with_host(p1, nv_facts.mem_bytes) is .Some(_))
             let vm_raw = run_cmd_stdout("vm_stat", [])?
             let sw_raw = run_cmd_stdout("sysctl", ["-n", "vm.swapusage"])?
             let fb_mem = parse_macos_vm_stat(vm_raw, nv_facts.mem_bytes, sw_raw)

@@ -23,12 +23,12 @@ test "collect_mounts and collect_dirs use -- separator so leading-dash paths are
 
         // Without `--`, `df -k -telltale-dash-...` fails with illegal option; with `--`, it succeeds.
         let dash_mount = try { collect_mounts([dash_dir.clone()])? }
-        let dash_du = try { collect_dirs([DirBudget { path: dash_dir.clone(), max_mib: 100u64 }])? }
+        let dash_du = collect_dirs([DirBudget { path: dash_dir.clone(), max_mib: 100u64 }])
 
         let _ = std.sys.Fs.remove(dash_dir) catch { _ => () }
 
         assert(dash_mount is .Ok(ms) && ms.len() == 1u64 && ms[0].mount_point == dash_dir && ms[0].total_kib > 0u64)
-        assert(dash_du is .Ok(ds) && ds.len() == 1u64 && ds[0].path == dash_dir)
+        assert(dash_du.len() == 1u64 && dash_du[0].path == dash_dir)
     }
 }
 
@@ -57,8 +57,22 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let link_res = try { notify_uds_line(link_path, "{\"ping\":3}\n")? }
         assert(link_res is .Err(.SinkFailed { .. }))
 
-        // Real UDS listener owned by current UID receives payload natively
-        let listener = std.sys.Unix.listen(sock_path, 4) catch {
+        // Socket with non-0700 mode is rejected by check_uds_mode enforcement
+        let loose_path = "/tmp/telltale-test-${pid}-loose.sock"
+        let _ = std.sys.Fs.remove(loose_path) catch { _ => () }
+        let loose_listener = std.sys.Unix.listen_with_mode(loose_path, 4, 493u32) catch {
+            _ => {
+                assert(false)
+                std.os.from_raw(-1)
+            }
+        }
+        let loose_res = try { notify_uds_line(loose_path, "{\"ping\":0}\n")? }
+        assert(loose_res is .Err(.SinkFailed { .. }))
+        let _ = std.sys.Fs.close(move loose_listener) catch { _ => () }
+        let _ = std.sys.Fs.remove(loose_path) catch { _ => () }
+
+        // Real mode-0700 UDS listener owned by current UID receives payload natively
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 448u32) catch {
             _ => {
                 assert(false)
                 std.os.from_raw(-1)

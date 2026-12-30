@@ -58,7 +58,7 @@ pub fn collect_dir_from_cmd(
 /// Collects disk-usage stats for existing watched directories via bounded `du -sk --`.
 /// Transient `du` exit(1) results with valid stdout KiB totals are accepted; any other per-directory
 /// failure logs a warning and skips only that directory so CPU/mem/swap/GPU/proc metrics are preserved.
-pub fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TelltaleError } {
+pub fn collect_dirs(budgets: [DirBudget]) -> Vec<DirStat> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let out = Vec.new<DirStat>()
     for i in 0..budgets.len() {
         let b = budgets[i]
