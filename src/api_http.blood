@@ -146,12 +146,16 @@ fn resolve_conn_principal(
     path: str,
     is_http: bool,
     peer_uid: Option<u32>,
+    allow_default_read: bool,
 ) -> (Option<AuthPrincipal>, u16, str) {
     if is_http {
         if is_public_http_path(method, path) {
             return (.Some(AuthPrincipal.loopback_default_read()), 200u16, "")
         }
-        let is_read = method == "GET" && (path == "/metrics" || path == "/v1/capsule" || is_webui_read_path(path))
+        // Disable unauthenticated default-read fallback whenever remote/proxied hosts are allowlisted.
+        let is_read = allow_default_read
+            && method == "GET"
+            && (path == "/metrics" || path == "/v1/capsule" || is_webui_read_path(path))
         return st.ingest.auth.authenticate_http(head_bytes, is_read)
     }
     if peer_uid is .Some(uid) {
@@ -208,6 +212,7 @@ fn serve_conn_with_guard(
     is_http: bool,
     expected_port: Option<u16>,
     peer_uid: Option<u32>,
+    allowed_hosts: [str],
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
     if is_http && expected_port is .None {
@@ -225,12 +230,12 @@ fn serve_conn_with_guard(
             }
             let path = target.split("?")[0].clone()
             if is_http {
-                if check_loopback_csrf(head_bytes, method, path, expected_port) is .Some(reason) {
+                if check_loopback_csrf_with_hosts(head_bytes, method, path, expected_port, allowed_hosts) is .Some(reason) {
                     send_resp_and_close(move fd, auth_err_resp(403u16, reason))
                     return false
                 }
             }
-            let (p_opt, a_status, a_err) = resolve_conn_principal(mut st, head_bytes, method, path, is_http, peer_uid)
+            let (p_opt, a_status, a_err) = resolve_conn_principal(mut st, head_bytes, method, path, is_http, peer_uid, allowed_hosts.is_empty())
             let .Some(principal) = p_opt else {
                 send_resp_and_close(move fd, auth_err_resp(a_status, a_err))
                 return false
@@ -257,6 +262,17 @@ fn serve_conn_with_guard(
     mutated
 }
 
+/// Reads one HTTP request from `fd` enforcing loopback plus optional exact-match `allowed_hosts` CSRF and Bearer auth checks.
+pub fn serve_http_conn_with_hosts(
+    mut st: ApiState,
+    mut srv: ApiServer,
+    move fd: std.os.Fd,
+    expected_port: Option<u16>,
+    allowed_hosts: [str],
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let _ = serve_conn_with_guard(mut st, mut srv, move fd, true, expected_port, .None, allowed_hosts)
+}
+
 /// Reads one loopback HTTP request from `fd` enforcing Host/Origin/Sec-Fetch-Site CSRF and Bearer auth checks.
 pub fn serve_http_conn(
     mut st: ApiState,
@@ -264,23 +280,26 @@ pub fn serve_http_conn(
     move fd: std.os.Fd,
     expected_port: Option<u16>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    let _ = serve_conn_with_guard(mut st, mut srv, move fd, true, expected_port, .None)
+    let empty: Vec<str> = []
+    serve_http_conn_with_hosts(mut st, mut srv, move fd, expected_port, empty.view_of())
 }
 
 /// Reads one request from `fd` (UDS transport), routes it, replies, closes (SSE `GET /v1/events` is retained in `srv.sse`).
 pub fn serve_conn(mut st: ApiState, mut srv: ApiServer, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    let _ = serve_conn_with_guard(mut st, mut srv, move fd, false, .None, .None)
+    let empty: Vec<str> = []
+    let _ = serve_conn_with_guard(mut st, mut srv, move fd, false, .None, .None, empty.view_of())
 }
 
-/// Accepts up to 8 pending connections on raw listener `raw` (same-UID checked on UDS; CSRF-guarded on HTTP).
+/// Accepts up to 8 pending connections on raw listener `raw` (same-UID checked on UDS; CSRF-guarded on HTTP with optional `allowed_hosts`).
 /// Returns `true` when at least one accepted connection completed a mutating response.
-pub fn accept_some(
+pub fn accept_some_with_hosts(
     mut st: ApiState,
     mut srv: ApiServer,
     raw: i32,
     check_uid: Option<u32>,
     is_http: bool,
     expected_port: Option<u16>,
+    allowed_hosts: [str],
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let listener = std.os.from_raw(raw)
     let mutated = false
@@ -309,12 +328,26 @@ pub fn accept_some(
             }
             peer_uid_opt = .Some(peer.uid())
         }
-        if serve_conn_with_guard(mut st, mut srv, c, is_http, expected_port, peer_uid_opt) {
+        if serve_conn_with_guard(mut st, mut srv, c, is_http, expected_port, peer_uid_opt, allowed_hosts) {
             mutated = true
         }
     }
     let _ = std.os.into_raw(move listener)
     mutated
+}
+
+/// Accepts up to 8 pending connections on raw listener `raw` (same-UID checked on UDS; CSRF-guarded on HTTP).
+/// Returns `true` when at least one accepted connection completed a mutating response.
+pub fn accept_some(
+    mut st: ApiState,
+    mut srv: ApiServer,
+    raw: i32,
+    check_uid: Option<u32>,
+    is_http: bool,
+    expected_port: Option<u16>,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let empty: Vec<str> = []
+    accept_some_with_hosts(mut st, mut srv, raw, check_uid, is_http, expected_port, empty.view_of())
 }
 
 /// One non-blocking service cycle that accepts pending clients (same-UID only on UDS; CSRF-guarded on HTTP) then pushes SSE events.

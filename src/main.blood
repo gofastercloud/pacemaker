@@ -56,7 +56,7 @@ pub fn main() -> u8 {
             provide { std.sys.Host, NativeOsCalls, NativeSystemProbe, SystemEventSink } {
                 let engine = TelltaleEngine.new(parsed.cfg)
                 engine.metrics_bind = fcfg.metrics_bind.clone()
-                let api = api_setup() catch {
+                let (api, allowed_hosts) = api_setup_with_hosts(!fcfg.ingest_namespaces.is_empty()) catch {
                     e => {
                         std.sys.Stdio.eprintln("telltale api error: ${e}")
                         return 1u8
@@ -94,7 +94,7 @@ pub fn main() -> u8 {
                         // Serve the local API between ticks in short slices; skip SSE collection when idle.
                         let waited = 0u64
                         while waited < parsed.cfg.interval_ms {
-                            if pump_daemon_api(mut api, mut state, mut gate, my_uid, std.sys.Clock.now()) {
+                            if pump_daemon_api_with_hosts(mut api, mut state, mut gate, my_uid, std.sys.Clock.now(), allowed_hosts.view_of()) {
                                 saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                             }
                             std.sys.Clock.sleep(slice)
@@ -110,8 +110,17 @@ pub fn main() -> u8 {
     }
 }
 
-/// Reads optional API endpoints from `TELLTALE_API_UDS` (path) and `TELLTALE_API_HTTP_PORT` (loopback only).
-fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
+/// Reads and validates optional `TELLTALE_API_ALLOWED_HOSTS` (comma-separated exact-match `host:port`).
+fn api_allowed_hosts() -> Vec<str> needs { std.sys.Env } fails { TelltaleError } {
+    match std.sys.Env.var_non_empty(API_ENV_ALLOWED_HOSTS) {
+        .Some(raw) => parse_allowed_hosts(raw)?,
+        .None => [],
+    }
+}
+
+/// Reads optional API endpoints and exact-match `TELLTALE_API_ALLOWED_HOSTS` allowlist, failing closed
+/// on malformed entries or when remote hosts are allowlisted without any `[[ingest.namespaces]]` grants.
+fn api_setup_with_hosts(has_grants: bool) -> (ApiServer, Vec<str>) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
     let uds = std.sys.Env.var_non_empty("TELLTALE_API_UDS")
     let port: Option<u16> = .None
     if std.sys.Env.var_non_empty("TELLTALE_API_HTTP_PORT") is .Some(raw) {
@@ -121,7 +130,19 @@ fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.
         }
         port = .Some(v.to_u16())
     }
-    ApiServer.start(uds, port)?
+    let hosts = api_allowed_hosts()?
+    if !hosts.is_empty() && !has_grants {
+        fail .InvalidConfig { reason: "TELLTALE_API_ALLOWED_HOSTS requires at least one [[ingest.namespaces]] auth grant" }
+    }
+    let srv = ApiServer.start(uds, port)?
+    (srv, hosts)
+}
+
+/// Reads optional API endpoints from `TELLTALE_API_UDS` (path) and `TELLTALE_API_HTTP_PORT` (loopback only),
+/// and validates `TELLTALE_API_ALLOWED_HOSTS` fail-closed.
+fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
+    let (srv, _hosts) = api_setup_with_hosts(false)?
+    srv
 }
 
 /// Buffers this tick's anomaly events for `GET /v1/anomalies`.
@@ -195,6 +216,30 @@ pub fn should_flush_events(gate: DaemonLoopGate, st: ApiState, sample_gen: u64) 
         || st.ingest.pending_events.len() > 0u64
 }
 
+/// Accepts pending UDS (same-UID) and HTTP (CSRF-guarded with optional exact-match `allowed_hosts`) connections
+/// via shared `accept_some_with_hosts` without running `collect_events`.
+pub fn ApiServer.accept_all_with_hosts(
+    mut srv: ApiServer,
+    mut st: ApiState,
+    my_uid: u32,
+    allowed_hosts: [str],
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let mutated = false
+    let empty: Vec<str> = []
+    if srv.uds >= 0 {
+        if accept_some_with_hosts(mut st, mut srv, srv.uds, .Some(my_uid), false, .None, empty.view_of()) {
+            mutated = true
+        }
+    }
+    if srv.http >= 0 {
+        let expected_port = listener_local_port(srv.http)
+        if accept_some_with_hosts(mut st, mut srv, srv.http, .None, true, expected_port, allowed_hosts) {
+            mutated = true
+        }
+    }
+    mutated
+}
+
 /// Accepts pending UDS (same-UID) and loopback HTTP (CSRF-guarded) connections via shared `accept_some`
 /// without running `collect_events`. Returns `true` when at least one mutating request succeeded.
 pub fn ApiServer.accept_all(
@@ -202,19 +247,8 @@ pub fn ApiServer.accept_all(
     mut st: ApiState,
     my_uid: u32,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
-    let mutated = false
-    if srv.uds >= 0 {
-        if accept_some(mut st, mut srv, srv.uds, .Some(my_uid), false, .None) {
-            mutated = true
-        }
-    }
-    if srv.http >= 0 {
-        let expected_port = listener_local_port(srv.http)
-        if accept_some(mut st, mut srv, srv.http, .None, true, expected_port) {
-            mutated = true
-        }
-    }
-    mutated
+    let empty: Vec<str> = []
+    srv.accept_all_with_hosts(mut st, my_uid, empty.view_of())
 }
 
 /// Flushes pending events and SSE streams via `ApiServer.pump` without running `accept_some` a second time.
@@ -232,19 +266,18 @@ fn flush_sse_via_pump(
     srv.http = saved_http
 }
 
-/// Non-blocking daemon API pump: accepts pending clients once via `ApiServer.accept_all`,
-/// sets `st.ingest.default_ts_ns = now_ns`, and gates `collect_events` / SSE flushes on
-/// `should_flush_events` so idle 10 Hz ticks skip SSE collection.
-pub fn pump_daemon_api(
+/// Non-blocking daemon API pump with optional exact-match `allowed_hosts` allowlist for HTTP CSRF checks.
+pub fn pump_daemon_api_with_hosts(
     mut srv: ApiServer,
     mut st: ApiState,
     mut gate: DaemonLoopGate,
     my_uid: u32,
     now_ns: u64,
+    allowed_hosts: [str],
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     st.record_clock(now_ns)
     st.ingest.default_ts_ns = now_ns
-    if srv.accept_all(mut st, my_uid) {
+    if srv.accept_all_with_hosts(mut st, my_uid, allowed_hosts) {
         gate.bump_mutation()
     }
     let sample_gen = registry_sample_gen(st.registry)
@@ -259,6 +292,20 @@ pub fn pump_daemon_api(
     gate.last_sample_gen = registry_sample_gen(st.registry)
     gate.last_accepted_total = st.ingest.accepted_total
     true
+}
+
+/// Non-blocking daemon API pump: accepts pending clients once via `ApiServer.accept_all`,
+/// sets `st.ingest.default_ts_ns = now_ns`, and gates `collect_events` / SSE flushes on
+/// `should_flush_events` so idle 10 Hz ticks skip SSE collection.
+pub fn pump_daemon_api(
+    mut srv: ApiServer,
+    mut st: ApiState,
+    mut gate: DaemonLoopGate,
+    my_uid: u32,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let empty: Vec<str> = []
+    pump_daemon_api_with_hosts(mut srv, mut st, mut gate, my_uid, now_ns, empty.view_of())
 }
 
 /// Records platform (GPU/cgroup/pressure) gauges into `ApiState.registry` and updates unified `/metrics` exposition.

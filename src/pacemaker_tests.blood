@@ -362,3 +362,120 @@ test "pump_daemon_api runs a single accept_some batch on a dirty flush tick" {
         let _ = std.sys.Fs.remove(path) catch { _ => () }
     }
 }
+
+test "parse_allowed_hosts normalises exact host:port entries and fails closed on invalid input" {
+    assert((parse_allowed_hosts("")?).is_empty())
+    assert((parse_allowed_hosts("   ,  , ")?).is_empty())
+    let hosts = parse_allowed_hosts("Mac-Mini.Tail1234.ts.net:443, box.ts.net:8443, mac-mini.tail1234.ts.net:443, [FD7A:115C:A1E0::1]:8443, 100.64.0.1:9408")?
+    assert(hosts.len() == 4u64)
+    assert(hosts[0] == "mac-mini.tail1234.ts.net:443")
+    assert(hosts[1] == "box.ts.net:8443")
+    assert(hosts[2] == "[fd7a:115c:a1e0::1]:8443")
+    assert(hosts[3] == "100.64.0.1:9408")
+
+    let bad_entries = [
+        "*.ts.net:443",
+        "mac-mini.ts.net",
+        "https://mac-mini.ts.net:443",
+        "mac-mini.ts.net:0443",
+        "mac-mini.ts.net:0",
+        "mac-mini.ts.net:65536",
+        "user@mac-mini.ts.net:443",
+        "mac-mini.ts.net:443/path",
+        "[::1]",
+        "mac-mini..ts.net:443",
+        ".ts.net:443",
+        "mac-mini.ts.net.:443",
+        "mac-mini.ts.net:443,invalid",
+    ]
+    for i in 0..bad_entries.len() {
+        assert((try { parse_allowed_hosts(bad_entries[i])? }) is .Err(.InvalidConfig { .. }))
+    }
+    assert(parse_allowed_host_entry("node.ts.net:443") == .Some("node.ts.net:443"))
+    assert(parse_allowed_host_entry("café.ts.net:443") is .None)
+}
+
+test "check_loopback_csrf_with_hosts allows exact Tailscale Serve authorities while keeping fail-closed defaults" {
+    let allow = parse_allowed_hosts("mac-mini.tail1234.ts.net:443, box.ts.net:8443, [fd7a:115c:a1e0::1]:8443")?
+    let empty: Vec<str> = []
+
+    // Default empty allowlist continues rejecting non-loopback authorities.
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443").view_of(), "GET", "/v1/metrics", .Some(9408u16), empty.view_of()) is .Some(_))
+
+    // Exact-match allowlisted Host and matching https/http Origin succeed (case-insensitive hostname).
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443").view_of(), "GET", "/v1/metrics", .Some(9408u16), allow.view_of()) is .None)
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: MAC-MINI.TAIL1234.TS.NET:443\r\nOrigin: https://mac-mini.tail1234.ts.net:443\r\nSec-Fetch-Site: same-origin").view_of(), "GET", "/v1/metrics", .Some(9408u16), allow.view_of()) is .None)
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("POST /v1/alarms HTTP/1.1\r\nHost: box.ts.net:8443\r\nOrigin: http://box.ts.net:8443\r\nSec-Fetch-Site: none").view_of(), "POST", "/v1/alarms", .Some(9408u16), allow.view_of()) is .None)
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: [FD7A:115C:A1E0::1]:8443").view_of(), "GET", "/v1/metrics", .Some(9408u16), allow.view_of()) is .None)
+    // Loopback remains accepted alongside allowlist.
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: http://127.0.0.1:9408").view_of(), "GET", "/v1/metrics", .Some(9408u16), allow.view_of()) is .None)
+
+    // Subdomains, wrong ports, missing ports, leading zeroes, cross-host Origin, https loopback, and cross-site SFS stay rejected.
+    let rejected = [
+        "GET /v1/metrics HTTP/1.1\r\nHost: sub.mac-mini.tail1234.ts.net:443",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:8443",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:0443",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443\r\nOrigin: https://box.ts.net:8443",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443\r\nOrigin: ftp://mac-mini.tail1234.ts.net:443",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443\r\nOrigin: https://mac-mini.tail1234.ts.net:443/x",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443\r\nSec-Fetch-Site: cross-site",
+        "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://mac-mini.tail1234.ts.net:443",
+        "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://127.0.0.1:9408",
+        "GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443\r\nOrigin: https://café.ts.net:443",
+    ]
+    for i in 0..rejected.len() {
+        assert(check_loopback_csrf_with_hosts(std.bytes.of_str(rejected[i]).view_of(), "GET", "/v1/metrics", .Some(9408u16), allow.view_of()) is .Some(_))
+    }
+    // Fail closed if listener port is unavailable even when Host is allowlisted.
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443").view_of(), "GET", "/healthz", .None, allow.view_of()) is .Some(_))
+    // Un-normalised invalid allowlist entries never match.
+    let bad_raw = ["*.ts.net:443", "mac-mini.tail1234.ts.net"]
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net:443").view_of(), "GET", "/v1/metrics", .Some(9408u16), bad_raw) is .Some(_))
+    assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net").view_of(), "GET", "/v1/metrics", .Some(9408u16), bad_raw) is .Some(_))
+}
+
+fn send_http_with_hosts(mut st: ApiState, req: str, hosts: [str]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+    let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return "" } }
+    std.sys.Fs.write_all(c, std.bytes.of_str(req).view_of()) catch { _ => assert(false) }
+    serve_http_conn_with_hosts(mut st, mut srv, s, .Some(9408u16), hosts)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = std.sys.Fs.read_some(c, mut buf) catch { _ => 0u64 }
+    let _ = std.sys.Fs.close(move c) catch { _ => () }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "api_setup and serve_http_conn_with_hosts honour TELLTALE_API_ALLOWED_HOSTS" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set(API_ENV_ALLOWED_HOSTS, "*.ts.net:443")
+            assert((try { api_setup()? }) is .Err(.InvalidConfig { .. }))
+            std.sys.Env.TestControl.set(API_ENV_ALLOWED_HOSTS, "node.tail1234.ts.net:443, other.ts.net:8443")
+            assert((try { api_setup()? }) is .Err(.InvalidConfig { .. }))
+            let hosts = api_allowed_hosts()?
+            assert(hosts.len() == 2u64 && hosts[0] == "node.tail1234.ts.net:443")
+            let empty: Vec<str> = []
+            let st = ApiState.new(MetricRegistry.with_defaults())
+            let ok_req = "GET /v1/metrics HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nOrigin: https://node.tail1234.ts.net:443\r\n\r\n"
+            // Default empty allowlist rejects proxied Host with 403.
+            assert(send_http_with_hosts(mut st, ok_req, empty.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+            // Allowlisted Host without grants fails closed with 401 across read/SSE routes and loopback Host.
+            let unauth_paths = ["/v1/metrics", "/v1/events", "/v1/alarms", "/v1/alarms/rules", "/v1/query", "/metrics"]
+            for i in 0..unauth_paths.len() {
+                let r = "GET ${unauth_paths[i]} HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\n\r\n"
+                assert(send_http_with_hosts(mut st, r, hosts.view_of()).starts_with("HTTP/1.1 401 Unauthorized"))
+            }
+            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", hosts.view_of()).starts_with("HTTP/1.1 401 Unauthorized"))
+            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\n\r\n", hosts.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+            // Valid Bearer token grant succeeds on allowlisted Host while unauthenticated/unlisted still fail closed.
+            let tok = "tt_tailnet_reader_token"
+            let grants: Vec<NamespaceGrant> = [NamespaceGrant { ns: "alpha", max_series: 2u64, can_read: true, can_write: false, uids: [], credential_hashes: [sha256_hex(tok)] }]
+            st.ingest.auth.configure(grants, .None)
+            assert(send_http_with_hosts(mut st, ok_req, hosts.view_of()).starts_with("HTTP/1.1 401 Unauthorized"))
+            let auth_req = "GET /v1/metrics HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nOrigin: https://node.tail1234.ts.net:443\r\nAuthorization: Bearer ${tok}\r\n\r\n"
+            assert(send_http_with_hosts(mut st, auth_req, hosts.view_of()).starts_with("HTTP/1.1 200 OK"))
+            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\nAuthorization: Bearer ${tok}\r\n\r\n", hosts.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+        }
+    }
+}
