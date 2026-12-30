@@ -62,6 +62,7 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
+                let allow_ro_webui = api_tailnet_readonly_webui()
                 let state = ApiState.new(MetricRegistry.with_defaults())
                 let rr = try { restore_runtime(mut state, fcfg, parsed.cfg.state_dir.clone())? }
                 if rr is .Err(e) {
@@ -94,7 +95,7 @@ pub fn main() -> u8 {
                         // Serve the local API between ticks in short slices; skip SSE collection when idle.
                         let waited = 0u64
                         while waited < parsed.cfg.interval_ms {
-                            if pump_daemon_api_with_hosts(mut api, mut state, mut gate, my_uid, std.sys.Clock.now(), allowed_hosts.view_of()) {
+                            if pump_daemon_api_with_hosts(mut api, mut state, mut gate, my_uid, std.sys.Clock.now(), allowed_hosts.view_of(), allow_ro_webui) {
                                 saved = persist_runtime(state, fcfg, parsed.cfg.state_dir.clone(), saved)
                             }
                             std.sys.Clock.sleep(slice)
@@ -116,6 +117,11 @@ fn api_allowed_hosts() -> Vec<str> needs { std.sys.Env } fails { TelltaleError }
         .Some(raw) => parse_allowed_hosts(raw)?,
         .None => [],
     }
+}
+
+/// Reads explicit opt-in `TELLTALE_API_TAILNET_READONLY_WEBUI` (`"1"` or `"true"` only; default `false`).
+fn api_tailnet_readonly_webui() -> bool needs { std.sys.Env } {
+    parse_tailnet_readonly_webui(std.sys.Env.var_non_empty(API_ENV_TAILNET_READONLY_WEBUI))
 }
 
 /// Reads optional API endpoints and exact-match `TELLTALE_API_ALLOWED_HOSTS` allowlist, failing closed
@@ -223,17 +229,18 @@ pub fn ApiServer.accept_all_with_hosts(
     mut st: ApiState,
     my_uid: u32,
     allowed_hosts: [str],
+    allow_tailnet_readonly_webui: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let mutated = false
     let empty: Vec<str> = []
     if srv.uds >= 0 {
-        if accept_some_with_hosts(mut st, mut srv, srv.uds, .Some(my_uid), false, .None, empty.view_of()) {
+        if accept_some_with_hosts(mut st, mut srv, srv.uds, .Some(my_uid), false, .None, empty.view_of(), false) {
             mutated = true
         }
     }
     if srv.http >= 0 {
         let expected_port = listener_local_port(srv.http)
-        if accept_some_with_hosts(mut st, mut srv, srv.http, .None, true, expected_port, allowed_hosts) {
+        if accept_some_with_hosts(mut st, mut srv, srv.http, .None, true, expected_port, allowed_hosts, allow_tailnet_readonly_webui) {
             mutated = true
         }
     }
@@ -248,7 +255,7 @@ pub fn ApiServer.accept_all(
     my_uid: u32,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let empty: Vec<str> = []
-    srv.accept_all_with_hosts(mut st, my_uid, empty.view_of())
+    srv.accept_all_with_hosts(mut st, my_uid, empty.view_of(), false)
 }
 
 /// Flushes pending events and SSE streams via `ApiServer.pump` without running `accept_some` a second time.
@@ -274,10 +281,11 @@ pub fn pump_daemon_api_with_hosts(
     my_uid: u32,
     now_ns: u64,
     allowed_hosts: [str],
+    allow_tailnet_readonly_webui: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     st.record_clock(now_ns)
     st.ingest.default_ts_ns = now_ns
-    if srv.accept_all_with_hosts(mut st, my_uid, allowed_hosts) {
+    if srv.accept_all_with_hosts(mut st, my_uid, allowed_hosts, allow_tailnet_readonly_webui) {
         gate.bump_mutation()
     }
     let sample_gen = registry_sample_gen(st.registry)
@@ -305,7 +313,7 @@ pub fn pump_daemon_api(
     now_ns: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let empty: Vec<str> = []
-    pump_daemon_api_with_hosts(mut srv, mut st, mut gate, my_uid, now_ns, empty.view_of())
+    pump_daemon_api_with_hosts(mut srv, mut st, mut gate, my_uid, now_ns, empty.view_of(), false)
 }
 
 /// Records platform (GPU/cgroup/pressure) gauges into `ApiState.registry` and updates unified `/metrics` exposition.

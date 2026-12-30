@@ -435,14 +435,15 @@ test "check_loopback_csrf_with_hosts allows exact Tailscale Serve authorities wh
     assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net").view_of(), "GET", "/v1/metrics", .Some(9408u16), bad_raw) is .Some(_))
 }
 
-fn send_http_with_hosts(mut st: ApiState, req: str, hosts: [str]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+fn send_http_with_hosts(mut st: ApiState, req: str, hosts: [str], allow_ro: bool) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
     let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return "" } }
     std.sys.Fs.write_all(c, std.bytes.of_str(req).view_of()) catch { _ => assert(false) }
-    serve_http_conn_with_hosts(mut st, mut srv, s, .Some(9408u16), hosts)
+    serve_http_conn_with_hosts(mut st, mut srv, s, .Some(9408u16), hosts, allow_ro)
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let _ = std.sys.Fs.read_some(c, mut buf) catch { _ => 0u64 }
     let _ = std.sys.Fs.close(move c) catch { _ => () }
+    for i in 0..srv.sse.len() { let fd = std.os.from_raw(srv.sse[i]); let _ = std.sys.Fs.close(move fd) catch { _ => () } }
     std.text.from_utf8_lossy(buf.view_of())
 }
 
@@ -459,23 +460,39 @@ test "api_setup and serve_http_conn_with_hosts honour TELLTALE_API_ALLOWED_HOSTS
             let st = ApiState.new(MetricRegistry.with_defaults())
             let ok_req = "GET /v1/metrics HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nOrigin: https://node.tail1234.ts.net:443\r\n\r\n"
             // Default empty allowlist rejects proxied Host with 403.
-            assert(send_http_with_hosts(mut st, ok_req, empty.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+            assert(send_http_with_hosts(mut st, ok_req, empty.view_of(), false).starts_with("HTTP/1.1 403 Forbidden"))
             // Allowlisted Host without grants fails closed with 401 across read/SSE routes and loopback Host.
             let unauth_paths = ["/v1/metrics", "/v1/events", "/v1/alarms", "/v1/alarms/rules", "/v1/query", "/metrics"]
             for i in 0..unauth_paths.len() {
                 let r = "GET ${unauth_paths[i]} HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\n\r\n"
-                assert(send_http_with_hosts(mut st, r, hosts.view_of()).starts_with("HTTP/1.1 401 Unauthorized"))
+                assert(send_http_with_hosts(mut st, r, hosts.view_of(), false).starts_with("HTTP/1.1 401 Unauthorized"))
             }
-            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", hosts.view_of()).starts_with("HTTP/1.1 401 Unauthorized"))
-            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\n\r\n", hosts.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", hosts.view_of(), false).starts_with("HTTP/1.1 401 Unauthorized"))
+            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\n\r\n", hosts.view_of(), false).starts_with("HTTP/1.1 403 Forbidden"))
             // Valid Bearer token grant succeeds on allowlisted Host while unauthenticated/unlisted still fail closed.
             let tok = "tt_tailnet_reader_token"
             let grants: Vec<NamespaceGrant> = [NamespaceGrant { ns: "alpha", max_series: 2u64, can_read: true, can_write: false, uids: [], credential_hashes: [sha256_hex(tok)] }]
             st.ingest.auth.configure(grants, .None)
-            assert(send_http_with_hosts(mut st, ok_req, hosts.view_of()).starts_with("HTTP/1.1 401 Unauthorized"))
+            assert(send_http_with_hosts(mut st, ok_req, hosts.view_of(), false).starts_with("HTTP/1.1 401 Unauthorized"))
             let auth_req = "GET /v1/metrics HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nOrigin: https://node.tail1234.ts.net:443\r\nAuthorization: Bearer ${tok}\r\n\r\n"
-            assert(send_http_with_hosts(mut st, auth_req, hosts.view_of()).starts_with("HTTP/1.1 200 OK"))
-            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\nAuthorization: Bearer ${tok}\r\n\r\n", hosts.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+            assert(send_http_with_hosts(mut st, auth_req, hosts.view_of(), false).starts_with("HTTP/1.1 200 OK"))
+            assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\nAuthorization: Bearer ${tok}\r\n\r\n", hosts.view_of(), false).starts_with("HTTP/1.1 403 Forbidden"))
         }
+    }
+}
+
+test "TELLTALE_API_TAILNET_READONLY_WEBUI allows opt-in read-only GETs and keeps mutations closed" {
+    provide { std.sys.Host } {
+        let hosts: Vec<str> = ["node.tail1234.ts.net:443"]; let empty: Vec<str> = []
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let grants: Vec<NamespaceGrant> = [NamespaceGrant { ns: "alpha", max_series: 2u64, can_read: true, can_write: false, uids: [], credential_hashes: [sha256_hex("tt_ro_tok")] }]
+        st.ingest.auth.configure(grants, .None)
+        provide { std.sys.Env.Test } { assert(!api_tailnet_readonly_webui()); std.sys.Env.TestControl.set(API_ENV_TAILNET_READONLY_WEBUI, "1"); assert(api_tailnet_readonly_webui()); std.sys.Env.TestControl.set(API_ENV_TAILNET_READONLY_WEBUI, "TRUE"); assert(!api_tailnet_readonly_webui() && parse_tailnet_readonly_webui(.Some("true"))) }
+        assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\n\r\n", hosts.view_of(), false).starts_with("HTTP/1.1 401"))
+        let ro_paths = ["/v1/metrics", "/v1/anomalies", "/v1/events", "/metrics", "/v1/capsule"]
+        for i in 0..ro_paths.len() { assert(send_http_with_hosts(mut st, "GET ${ro_paths[i]} HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nOrigin: https://node.tail1234.ts.net:443\r\n\r\n", hosts.view_of(), true).starts_with("HTTP/1.1 200 OK")) }
+        let blocked = ["GET /v1/metrics HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nAuthorization: Bearer bad\r\n\r\n", "POST /v1/alarms HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nContent-Length: 0\r\n\r\n", "POST /v1/ingest HTTP/1.1\r\nHost: node.tail1234.ts.net:443\r\nContent-Length: 0\r\n\r\n", "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n"]
+        for i in 0..blocked.len() { assert(send_http_with_hosts(mut st, blocked[i], if i == 3u64 { empty.view_of() } else { hosts.view_of() }, true).starts_with("HTTP/1.1 401")) }
+        assert(send_http_with_hosts(mut st, "GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:443\r\n\r\n", hosts.view_of(), true).starts_with("HTTP/1.1 403"))
     }
 }

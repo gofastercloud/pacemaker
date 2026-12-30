@@ -136,6 +136,17 @@ fn has_ascii_prefix_ci(bs: [u8], prefix: str) -> bool {
 /// Environment variable specifying comma-separated exact-match `host:port` authorities for reverse proxies.
 pub const API_ENV_ALLOWED_HOSTS: str = "TELLTALE_API_ALLOWED_HOSTS"
 
+/// Environment variable opting into unauthenticated read-only WebUI/metrics GET routes behind `TELLTALE_API_ALLOWED_HOSTS`.
+pub const API_ENV_TAILNET_READONLY_WEBUI: str = "TELLTALE_API_TAILNET_READONLY_WEBUI"
+
+/// Parses `TELLTALE_API_TAILNET_READONLY_WEBUI` fail-closed: true only when value equals `"1"` or `"true"`.
+pub fn parse_tailnet_readonly_webui(raw: Option<str>) -> bool {
+    match raw {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
+
 priv fn is_host_char(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8)
         || (b >= 65u8 && b <= 90u8)
