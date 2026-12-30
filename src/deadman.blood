@@ -1,36 +1,21 @@
 /// Agent safety tripwires (zero raw logs or prompts):
 /// - Hash-only `RetryLoopDetector` over validated 64-hex `output_sha256` digests.
 /// - Fail-closed latched liveness `DeadmanTripwire` with caller-injected timestamps.
+/// Wire-vs-Delete decision (W2B-7): WIRE — opt-in agent/harness liveness & retry-loop safety tripwire
+/// (distinct from `pressure.blood` host deadman).
 namespace telltale
 
 const DEADMAN_NS_PER_S: u64 = 1000000000u64
 const DEADMAN_MAX_REASON_LEN: u64 = 48u64
-const RETRY_SHA256_HEX_LEN: u64 = 64u64
 const RETRY_MAX_WINDOW: u64 = 128u64
 
 /// Validates an ASCII 64-character SHA-256 hex digest and normalises it to lowercase.
 /// Returns `.None` for empty, wrong-length, or non-hex input so raw logs cannot be smuggled in.
 pub fn normalise_sha256_hex(raw: str) -> Option<str> {
-    let bytes = std.bytes.of_str(raw)
-    if bytes.len() != RETRY_SHA256_HEX_LEN {
+    if !is_valid_sha256_hex(raw) {
         return .None
     }
-    let digits = "0123456789abcdef"
-    let out = ""
-    for i in 0..RETRY_SHA256_HEX_LEN {
-        let b = bytes[i].to_u64()
-        let nib = if b >= 48u64 && b <= 57u64 {
-            b - 48u64
-        } else if b >= 65u64 && b <= 70u64 {
-            b - 55u64
-        } else if b >= 97u64 && b <= 102u64 {
-            b - 87u64
-        } else {
-            return .None
-        }
-        out.push(digits[nib..nib + 1u64])
-    }
-    .Some(out)
+    .Some(raw.lower())
 }
 
 /// Configuration for the hash-only repeated `output_sha256` retry-loop detector.
@@ -366,8 +351,15 @@ pub fn DeadmanTripwire.heartbeat_checked(
         return build_deadman_verdict(d, now_ns, false)
     }
     if now_ns > claimed_ts_ns && now_ns - claimed_ts_ns >= d.cfg.timeout_ns {
-        let _ = d.tick(now_ns)
-        return build_deadman_verdict(d, now_ns, false)
+        let v = d.tick(now_ns)
+        if v.tripped {
+            return v
+        }
+        return DeadmanVerdict {
+            state: v.state, tripped: false, accepted: false, reason_code: "stale_heartbeat",
+            elapsed_ns: v.elapsed_ns, remaining_ns: v.remaining_ns, last_seq: v.last_seq,
+            total_heartbeats: v.total_heartbeats, replayed_seqs: v.replayed_seqs, trip_count: v.trip_count,
+        }
     }
     d.heartbeat(if claimed_ts_ns < now_ns { claimed_ts_ns } else { now_ns }, seq)
 }

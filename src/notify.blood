@@ -1,5 +1,7 @@
 /// Multi-transport alarm/subscription delivery: renders events for UDS (JSON lines), SSE and webhook (HTTP POST)
 /// and writes them to connected fds. Rendering and queueing are pure so tests need no sockets or sleeps.
+/// Wire-vs-Delete decision (W2B-7): DELETE — superseded by `AdvEngine` + `api_http.blood` SSE/UDS framing;
+/// unwired outbox references superseded `AlarmEvent`. Hardened against CRLF injection until removed or rewritten.
 namespace telltale
 
 /// Max queued, undelivered messages per notifier (oldest dropped first).
@@ -40,16 +42,24 @@ pub fn render_sse(json: str) -> str {
     sse_frame(json)
 }
 
-/// Webhook framing: HTTP/1.1 POST with idempotency key (the dedup fingerprint) when known.
-pub fn render_webhook(host: str, path: str, json: str, fingerprint: str) -> str {
-    "POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nIdempotency-Key: ${fingerprint}\r\nConnection: close\r\n\r\n${json}"
+fn has_crlf(s: str) -> bool {
+    s.contains("\r") || s.contains("\n")
 }
 
-/// Renders `json` for `t`.
-pub fn render_for(t: Transport, json: str, fingerprint: str) -> str {
+/// Webhook framing: HTTP/1.1 POST with idempotency key (the dedup fingerprint) when known.
+/// Fails closed (`.None`) if `host`, `path`, or `fingerprint` contains `\r` or `\n`.
+pub fn render_webhook(host: str, path: str, json: str, fingerprint: str) -> Option<str> {
+    if has_crlf(host) || has_crlf(path) || has_crlf(fingerprint) {
+        return .None
+    }
+    .Some("POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nIdempotency-Key: ${fingerprint}\r\nConnection: close\r\n\r\n${json}")
+}
+
+/// Renders `json` for `t`; returns `.None` when webhook header validation rejects `t` or `fingerprint`.
+pub fn render_for(t: Transport, json: str, fingerprint: str) -> Option<str> {
     match t {
-        .Uds => render_uds(json)
-        .Sse => render_sse(json)
+        .Uds => .Some(render_uds(json))
+        .Sse => .Some(render_sse(json))
         .Webhook { host, path } => render_webhook(host, path, json, fingerprint)
     }
 }
@@ -83,11 +93,15 @@ fn enqueue(mut n: Notifier, move d: Delivery) {
     n.outbox.push(d)
 }
 
-/// Queues `json` on every target.
+/// Queues `json` on every target; drops fail-closed when header validation rejects a webhook frame.
 pub fn Notifier.publish_json(mut n: Notifier, json: str, fingerprint: str) {
     for i in 0..n.targets.len() {
         let t = n.targets[i].clone()
-        enqueue(mut n, Delivery { transport: t.clone(), payload: render_for(t, json, fingerprint) })
+        if render_for(t.clone(), json, fingerprint) is .Some(payload) {
+            enqueue(mut n, Delivery { transport: t, payload: payload })
+        } else {
+            n.dropped += 1u64
+        }
     }
 }
 

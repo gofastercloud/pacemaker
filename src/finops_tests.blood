@@ -329,3 +329,22 @@ test "format_finops_vitals_json and DeadmanTripwire.to_json emit numeric/hash-on
     assert(djson.contains("\"tripped\":false"))
     assert(djson.contains("\"total_heartbeats\":1"))
 }
+
+test "heartbeat_checked preserves distinct stale_heartbeat reason code when not tripped" {
+    let dm = DeadmanTripwire.with_defaults(100u64 * FT_NS_S)
+    // Within startup_grace_ns (30s): rejected with stale_heartbeat, not awaiting_heartbeat.
+    let stale_arm = dm.heartbeat_checked(110u64 * FT_NS_S, 40u64 * FT_NS_S, 1u64)
+    assert(!stale_arm.accepted && !stale_arm.tripped && stale_arm.reason_code == "stale_heartbeat")
+    assert(dm.state == .Armed && dm.reason_code == "awaiting_heartbeat")
+
+    // Healthy tripwire rejects stale claimed timestamp with stale_heartbeat without overwriting ok.
+    assert(dm.heartbeat(112u64 * FT_NS_S, 1u64).accepted)
+    let stale_ok = dm.heartbeat_checked(120u64 * FT_NS_S, 50u64 * FT_NS_S, 2u64)
+    assert(!stale_ok.accepted && !stale_ok.tripped && stale_ok.reason_code == "stale_heartbeat")
+    assert(dm.state == .Healthy && dm.reason_code == "ok")
+
+    // Past startup grace on an un-heartbeated tripwire still latches startup_timeout.
+    let dm2 = DeadmanTripwire.with_defaults(100u64 * FT_NS_S)
+    let stale_trip = dm2.heartbeat_checked(140u64 * FT_NS_S, 50u64 * FT_NS_S, 1u64)
+    assert(!stale_trip.accepted && stale_trip.tripped && stale_trip.reason_code == "startup_timeout")
+}

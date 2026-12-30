@@ -1,11 +1,14 @@
 /// Generic alarm engine: hysteresis, per-alarm cooldown and dedup fingerprints. Works for any metric series
 /// (host load, AI-harness quota remaining, burn rate); no product-specific knowledge.
+/// Wire-vs-Delete decision (W2B-7): PARTIAL DELETE — KEEP `fingerprint_of`/`alarm_fingerprint` (live, reused
+/// by `alarms_advanced.blood`); DELETE `AlarmEngine`, `AlarmRule`, `AlarmEvent`, `quota_remaining_pct`, and
+/// `burn_per_hour` once fingerprint helpers are moved into `alarms_advanced.blood`.
 namespace telltale
 
 /// Max rules held by one engine (bounds memory).
 pub const ALARM_MAX_RULES: u64 = 256u64
 
-/// Max remembered fingerprints (oldest-first eviction by clear-all when exceeded).
+/// Max remembered fingerprints (oldest-entry eviction when exceeded).
 pub const ALARM_MAX_FINGERPRINTS: u64 = 1024u64
 
 /// Threshold rule. `gt`: fires when value >= `fire_at`, clears when value <= `clear_at` (reverse for `lt`).
@@ -120,6 +123,26 @@ fn make_event(r: AlarmRule, kind: str, v: f64, ts: u64) -> AlarmEvent {
     }
 }
 
+fn in_cooldown_window(ts_ns: u64, last_ns: u64, cooldown_ns: u64) -> bool {
+    ts_ns < last_ns || ts_ns - last_ns < cooldown_ns
+}
+
+fn evict_oldest_seen(mut e: AlarmEngine) {
+    let keys = e.seen.keys()
+    if keys.is_empty() { return }
+    let oldest_key = keys[0].clone()
+    let oldest_ts = e.seen.lookup(oldest_key.clone()) ?? 0u64
+    for i in 1u64..keys.len() {
+        let k = keys[i].clone()
+        let ts = e.seen.lookup(k.clone()) ?? 0u64
+        if ts < oldest_ts {
+            oldest_ts = ts
+            oldest_key = k
+        }
+    }
+    let _ = e.seen.remove(oldest_key)
+}
+
 /// Feeds one sample of `series` through every matching rule; returns emitted transitions.
 /// - Fire requires crossing `fire_at`, and (if it fired before) `cooldown_ns` elapsed since the last fire and
 ///   a not-recently-seen fingerprint; a suppressed fire leaves the rule armed so it fires once cooldown ends.
@@ -140,14 +163,14 @@ pub fn AlarmEngine.observe(mut e: AlarmEngine, series: str, value: f64, ts_ns: u
             }
         } else if crossed_fire(r, value) {
             let ev = make_event(r, "fired", value, ts_ns)
-            let in_cooldown = r.ever_fired && ts_ns < r.last_fire_ns + r.cooldown_ns
-            let dup = match e.seen.lookup(ev.fingerprint.clone()) {
-                .Some(last) => ts_ns < last + r.cooldown_ns
-                .None => false
+            let in_cooldown = r.ever_fired && in_cooldown_window(ts_ns, r.last_fire_ns, r.cooldown_ns)
+            let (already_seen, dup) = match e.seen.lookup(ev.fingerprint.clone()) {
+                .Some(last) => (true, in_cooldown_window(ts_ns, last, r.cooldown_ns))
+                .None => (false, false)
             }
             if !in_cooldown && !dup {
-                if e.seen.len() >= ALARM_MAX_FINGERPRINTS {
-                    e.seen = Map.new<str, u64>()
+                if !already_seen && e.seen.len() >= ALARM_MAX_FINGERPRINTS {
+                    evict_oldest_seen(mut e)
                 }
                 e.seen.insert(ev.fingerprint.clone(), ts_ns)
                 e.rules[i].firing = true

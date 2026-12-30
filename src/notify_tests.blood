@@ -75,3 +75,41 @@ test "outbox is bounded" {
     assert(n.outbox.len() == NOTIFY_MAX_QUEUE && n.dropped == 44u64)
     assert(n.outbox[0].payload.contains("\"i\":44"))
 }
+
+test "render_webhook rejects CRLF header injection fail-closed" {
+    assert(render_webhook("h", "/hook", "{}", "fp") is .Some(_))
+    assert(render_webhook("h\r\nEvil: 1", "/hook", "{}", "fp") is .None)
+    assert(render_webhook("h\nEvil: 1", "/hook", "{}", "fp") is .None)
+    assert(render_webhook("h", "/hook\r\nX: y", "{}", "fp") is .None)
+    assert(render_webhook("h", "/hook\nX: y", "{}", "fp") is .None)
+    assert(render_webhook("h", "/hook", "{}", "fp\r\nX: y") is .None)
+    assert(render_webhook("h", "/hook", "{}", "fp\n") is .None)
+    let n = Notifier.new()
+    n.add_target(.Webhook { host: "h\r\nX: 1", path: "/hook" })
+    n.add_target(.Webhook { host: "h", path: "/ok" })
+    n.publish_json("{}", "fp")
+    let d = n.drain()
+    assert(d.len() == 1u64 && n.dropped == 1u64)
+    n.publish_json("{}", "bad\r\nfp")
+    assert(n.drain().len() == 0u64 && n.dropped == 3u64)
+}
+
+test "AlarmEngine guards cooldown_ns overflow and evicts only oldest fingerprint" {
+    let e = AlarmEngine.new()
+    assert(e.add_rule("max_cd", "cpu", "crit", true, 90.0, 70.0, 18446744073709551615u64) is .Some(_))
+    assert(e.observe("cpu", 95.0, 1000u64).len() == 1u64)
+    assert(e.observe("cpu", 10.0, 1010u64).len() == 1u64)
+    assert(e.observe("cpu", 95.0, 1020u64).len() == 0u64)
+    assert(e.observe("cpu", 95.0, 500u64).len() == 0u64)
+
+    let e2 = AlarmEngine.new()
+    for i in 0..ALARM_MAX_FINGERPRINTS {
+        e2.seen.insert("fp_${i}", i + 1u64)
+    }
+    assert(e2.add_rule("fresh", "mem", "warn", true, 80.0, 60.0, 100u64) is .Some(_))
+    assert(e2.observe("mem", 90.0, 2000u64).len() == 1u64)
+    assert(e2.seen.len() == ALARM_MAX_FINGERPRINTS)
+    assert(e2.seen.lookup("fp_0") is .None)
+    assert(e2.seen.lookup("fp_1") is .Some(2u64))
+    assert(e2.seen.lookup("fp_1023") is .Some(1024u64))
+}
