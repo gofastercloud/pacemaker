@@ -31,12 +31,26 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     parse_http_request_bytes(std.bytes.of_str(raw).view_of())
 }
 
-/// Serializes a response with `Connection: close` and strict security headers using shared `http_reason`.
+/// Prometheus text exposition format 0.0.4 media type required by Prometheus 3.x scrapes.
+pub const PROMETHEUS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+fn is_prometheus_exposition(body: str) -> bool {
+    body.starts_with("# HELP ") || body.starts_with("# TYPE ")
+}
+
+fn format_http_response_with_type(r: ApiResponse, content_type: str) -> str {
+    "HTTP/1.1 ${r.status} ${http_reason(r.status)}\r\nContent-Type: ${content_type}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
+}
+
+/// Serialises a response with `Connection: close` and strict security headers using shared `http_reason`.
 pub fn format_http_response(r: ApiResponse) -> str {
     if r.status == 200u16 && r.body.starts_with("<!doctype html>") {
         return webui_http_response_body(r.body)
     }
-    "HTTP/1.1 ${r.status} ${http_reason(r.status)}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
+    if r.status == 200u16 && is_prometheus_exposition(r.body) {
+        return format_http_response_with_type(r, PROMETHEUS_CONTENT_TYPE)
+    }
+    format_http_response_with_type(r, "application/json")
 }
 
 /// SSE handshake header.
@@ -212,7 +226,12 @@ fn serve_conn_with_guard(
                 return
             }
             let body = std.text.from_utf8_lossy(raw.view_of()[head_end..(head_end + content_length)])
-            format_http_response(handle_request_authed(mut st, method, target, body, principal))
+            let api_resp = handle_request_authed(mut st, method, target, body, principal)
+            if method == "GET" && path == "/metrics" && api_resp.status == 200u16 {
+                format_http_response_with_type(api_resp, PROMETHEUS_CONTENT_TYPE)
+            } else {
+                format_http_response(api_resp)
+            }
         }
         .TooLarge => auth_err_resp(413u16, "request too large"),
         .BadRequest => auth_err_resp(400u16, "bad request"),

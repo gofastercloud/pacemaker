@@ -358,3 +358,51 @@ test "api_read_request tracks raw byte lengths for non-UTF-8 bodies and enforces
         let _ = std.sys.Fs.close(move s3) catch { _ => () }
     }
 }
+
+test "GET /metrics serves Prometheus 0.0.4 exposition Content-Type header" {
+    let st = new_state()
+    let resp = handle_request(mut st, "GET", "/metrics", "")
+    assert(resp.status == 200u16)
+    let wire = format_http_response(resp)
+    assert(wire.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(wire.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
+    assert(!wire.contains("Content-Type: application/json"))
+    assert(wire.contains("telltale_ingest_accepted_total"))
+
+    let json_wire = format_http_response(handle_request(mut st, "GET", "/v1/metrics", ""))
+    assert(json_wire.contains("Content-Type: application/json\r\n"))
+
+    let err_wire = format_http_response(handle_request(mut st, "POST", "/metrics", ""))
+    assert(err_wire.starts_with("HTTP/1.1 404 Not Found\r\n"))
+    assert(err_wire.contains("Content-Type: application/json\r\n"))
+
+    provide { std.sys.Host } {
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let (c1, s1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c1, std.bytes.of_str("GET /metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s1)
+        let b1 = std.bytes.Bytes.with_capacity(4096u64)
+        let n1 = std.sys.Fs.read_some(c1, mut b1) catch { _ => 0u64 }
+        assert(n1 > 0u64)
+        let t1 = std.text.from_utf8_lossy(b1.view_of())
+        assert(t1.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(t1.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
+        assert(!t1.contains("Content-Type: application/json"))
+        assert(t1.contains("telltale_ingest_accepted_total"))
+        let _ = std.sys.Fs.close(move c1) catch { _ => () }
+
+        // Empty filtered exposition still carries the Prometheus 0.0.4 Content-Type on the wire.
+        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c2, std.bytes.of_str("GET /metrics?namespace=nonexistent HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s2)
+        let b2 = std.bytes.Bytes.with_capacity(1024u64)
+        let n2 = std.sys.Fs.read_some(c2, mut b2) catch { _ => 0u64 }
+        assert(n2 > 0u64)
+        let t2 = std.text.from_utf8_lossy(b2.view_of())
+        assert(t2.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(t2.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"))
+        assert(!t2.contains("Content-Type: application/json"))
+        assert(t2.contains("Content-Length: 0\r\n"))
+        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+    }
+}
