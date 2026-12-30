@@ -67,28 +67,15 @@ test "http parsing and formatting" {
 
 test "serve_conn answers over a socketpair and retains SSE streams" {
     provide { std.sys.Host } {
-        let st = new_state()
-        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
-        let (c, s) = std.sys.Unix.pair() catch {
-            _ => {
-                assert(false)
-                (std.os.from_raw(-1), std.os.from_raw(-1))
-            }
-        }
+        let st = new_state(); let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
         std.sys.Fs.write_all(c, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
         serve_conn(mut st, mut srv, s)
         let buf = std.bytes.Bytes.with_capacity(4096u64)
         let n = std.sys.Fs.read_some(c, mut buf) catch { _ => 0u64 }
-        assert(n > 0u64)
-        let text = std.text.from_utf8_lossy(buf.view_of())
-        assert(text.starts_with("HTTP/1.1 200 OK") && text.contains("cpu"))
+        assert(n > 0u64 && std.text.from_utf8_lossy(buf.view_of()).starts_with("HTTP/1.1 200 OK") && std.text.from_utf8_lossy(buf.view_of()).contains("cpu"))
 
-        let (c2, s2) = std.sys.Unix.pair() catch {
-            _ => {
-                assert(false)
-                (std.os.from_raw(-1), std.os.from_raw(-1))
-            }
-        }
+        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
         std.sys.Fs.write_all(c2, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
         serve_conn(mut st, mut srv, s2)
         assert(srv.sse.len() == 1u64)
@@ -98,8 +85,7 @@ test "serve_conn answers over a socketpair and retains SSE streams" {
         let buf2 = std.bytes.Bytes.with_capacity(4096u64)
         let n2 = std.sys.Fs.read_some(c2, mut buf2) catch { _ => 0u64 }
         assert(n2 > 0u64 && std.text.from_utf8_lossy(buf2.view_of()).contains("data: {"))
-        let _ = std.sys.Fs.close(move c) catch { _ => () }
-        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+        let _ = std.sys.Fs.close(move c) catch { _ => () }; let _ = std.sys.Fs.close(move c2) catch { _ => () }
     }
 }
 
@@ -108,12 +94,7 @@ test "uds listener is 0700 and same-uid clients are served" {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-api-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
-        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
-            _ => {
-                assert(false)
-                ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
-            }
-        }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch { _ => { assert(false); return } }
         let stt = std.sys.Fs.stat(path) catch { _ => { assert(false); return } }
         assert((stt.mode & 511u16) == 448u16)
         let st = new_state()
@@ -124,13 +105,7 @@ test "uds listener is 0700 and same-uid clients are served" {
         let n = std.sys.Fs.read_some(cl, mut buf) catch { _ => 0u64 }
         assert(n > 0u64)
         // Wrong-UID expectation drops the client without a reply.
-        let cl2 = std.sys.Unix.connect(path) catch {
-            _ => {
-                let _ = std.sys.Fs.close(move cl) catch { _ => () }
-                assert(false)
-                return
-            }
-        }
+        let cl2 = std.sys.Unix.connect(path) catch { _ => { let _ = std.sys.Fs.close(move cl) catch { _ => () }; assert(false); return } }
         srv.pump(mut st, current_uid() + 1u32)
         let b2 = std.bytes.Bytes.with_capacity(64u64)
         let n2 = std.sys.Fs.read_some(cl2, mut b2) catch { _ => 0u64 }
@@ -205,9 +180,7 @@ test "current_uid_checked fails closed and legacy current_uid never returns root
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-invalid-uid-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
-        let srv = ApiServer.start(.Some(path.clone()), .None) catch {
-            _ => { assert(false); return }
-        }
+        let srv = ApiServer.start(.Some(path.clone()), .None) catch { _ => { assert(false); return } }
         let st = new_state()
         let cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }
         std.sys.Fs.write_all(cl, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
@@ -215,8 +188,7 @@ test "current_uid_checked fails closed and legacy current_uid never returns root
         let buf = std.bytes.Bytes.with_capacity(64u64)
         let n = std.sys.Fs.read_some(cl, mut buf) catch { _ => 0u64 }
         assert(n == 0u64)
-        let _ = std.sys.Fs.close(move cl) catch { _ => () }
-        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        let _ = std.sys.Fs.close(move cl) catch { _ => () }; let _ = std.sys.Fs.remove(path) catch { _ => () }
     }
 }
 
@@ -235,10 +207,8 @@ test "uds owner/mode guard rejects symlinks, non-sockets, wrong mode, wrong uid,
         let sym = "${base}.sym"
         let bad_sock = "${base}.0755.sock"
         let live_sock = "${base}.live.sock"
-        let _ = std.sys.Fs.remove(bad_file) catch { _ => () }
-        let _ = std.sys.Fs.remove(sym) catch { _ => () }
-        let _ = std.sys.Fs.remove(bad_sock) catch { _ => () }
-        let _ = std.sys.Fs.remove(live_sock) catch { _ => () }
+        let _ = std.sys.Fs.remove(bad_file) catch { _ => () }; let _ = std.sys.Fs.remove(sym) catch { _ => () }
+        let _ = std.sys.Fs.remove(bad_sock) catch { _ => () }; let _ = std.sys.Fs.remove(live_sock) catch { _ => () }
 
         std.sys.Fs.write(bad_file, std.bytes.of_str("x")) catch { _ => assert(false) }
         assert((try { ApiServer.start(.Some(bad_file.clone()), .None)? }) is .Err(_))
@@ -255,10 +225,8 @@ test "uds owner/mode guard rejects symlinks, non-sockets, wrong mode, wrong uid,
         assert((try { ApiServer.start(.Some(live_sock.clone()), .None)? }) is .Err(_))
         let _ = std.sys.Fs.close(std.os.from_raw(srv_live.uds)) catch { _ => () }
 
-        let _ = std.sys.Fs.remove(bad_file) catch { _ => () }
-        let _ = std.sys.Fs.remove(sym) catch { _ => () }
-        let _ = std.sys.Fs.remove(bad_sock) catch { _ => () }
-        let _ = std.sys.Fs.remove(live_sock) catch { _ => () }
+        let _ = std.sys.Fs.remove(bad_file) catch { _ => () }; let _ = std.sys.Fs.remove(sym) catch { _ => () }
+        let _ = std.sys.Fs.remove(bad_sock) catch { _ => () }; let _ = std.sys.Fs.remove(live_sock) catch { _ => () }
     }
 }
 
@@ -287,24 +255,20 @@ test "loopback Host/Origin/Sec-Fetch-Site CSRF guard fails closed" {
 
     provide { std.sys.Host } {
         assert(listener_local_port(-1) is .None)
-        let st = new_state()
-        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
-        let (c1, s1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
-        std.sys.Fs.write_all(c1, std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n").view_of()) catch { _ => assert(false) }
-        serve_http_conn(mut st, mut srv, s1, .None)
-        let b1 = std.bytes.Bytes.with_capacity(1024u64)
-        let _ = std.sys.Fs.read_some(c1, mut b1) catch { _ => 0u64 }
-        assert(std.text.from_utf8_lossy(b1.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
-        let _ = std.sys.Fs.close(move c1) catch { _ => () }
-
-        let (c2, s2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
-        std.sys.Fs.write_all(c2, std.bytes.of_str("GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://evil.test\r\n\r\n").view_of()) catch { _ => assert(false) }
-        serve_http_conn(mut st, mut srv, s2, .Some(9408u16))
-        let b2 = std.bytes.Bytes.with_capacity(1024u64)
-        let _ = std.sys.Fs.read_some(c2, mut b2) catch { _ => 0u64 }
-        assert(std.text.from_utf8_lossy(b2.view_of()).starts_with("HTTP/1.1 403 Forbidden") && srv.sse.len() == 0u64)
-        let _ = std.sys.Fs.close(move c2) catch { _ => () }
+        let st = new_state(); let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        assert(http_roundtrip(mut st, mut srv, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", .None).starts_with("HTTP/1.1 403 Forbidden"))
+        assert(http_roundtrip(mut st, mut srv, "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://evil.test\r\n\r\n", .Some(9408u16)).starts_with("HTTP/1.1 403 Forbidden") && srv.sse.len() == 0u64)
     }
+}
+
+fn http_roundtrip(mut st: ApiState, mut srv: ApiServer, raw: str, port: Option<u16>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return "" } }
+    std.sys.Fs.write_all(c, std.bytes.of_str(raw).view_of()) catch { _ => assert(false) }
+    serve_http_conn(mut st, mut srv, s, port)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = std.sys.Fs.read_some(c, mut buf) catch { _ => 0u64 }
+    let _ = std.sys.Fs.close(move c) catch { _ => () }
+    std.text.from_utf8_lossy(buf.view_of())
 }
 
 test "api_read_request tracks raw byte lengths for non-UTF-8 bodies and enforces wire bounds" {
@@ -485,5 +449,39 @@ test "pump_daemon_api bumps mutation_gen on mutating POST only and reuses accept
         for i in 0..cases.len() { let cl = std.sys.Unix.connect(path) catch { _ => { assert(false); return } }; std.sys.Fs.write_all(cl, std.bytes.of_str(cases[i].0).view_of()) catch { _ => assert(false) }; assert(pump_daemon_api(mut srv, mut st, mut gate, uid, 100u64 + i) == cases[i].1 && gate.mutation_gen == cases[i].2 && gate.last_mutation_gen == cases[i].2); let _ = std.sys.Fs.close(move cl) catch { _ => () } }
         assert(!pump_daemon_api(mut srv, mut st, mut gate, uid, 200u64) && gate.mutation_gen == 1u64 && gate.skipped_ticks == 3u64 && st.alarms.len() == 1u64)
         let _ = std.sys.Fs.remove(path) catch { _ => () }
+    }
+}
+
+test "webui read-only loopback GET routes work without grants and fail closed with grants or bad CSRF" {
+    provide { std.sys.Host } {
+        let st = new_state()
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let ok_hdr = "Host: 127.0.0.1:9408\r\n\r\n"
+        let routes = ["/v1/metrics", "/v1/query?name=cpu&l.core=0&n=5", "/v1/alarms", "/v1/alarms/rules", "/v1/events"]
+        // Zero grants: all five WebUI GET routes are readable over loopback HTTP.
+        let r_m = http_roundtrip(mut st, mut srv, "GET ${routes[0]} HTTP/1.1\r\n${ok_hdr}", .Some(9408u16))
+        let r_q = http_roundtrip(mut st, mut srv, "GET ${routes[1]} HTTP/1.1\r\n${ok_hdr}", .Some(9408u16))
+        assert(r_m.starts_with("HTTP/1.1 200 OK") && r_m.contains("\"name\":\"cpu\"") && r_q.starts_with("HTTP/1.1 200 OK") && r_q.contains("[1,0.5]"))
+        assert(http_roundtrip(mut st, mut srv, "GET ${routes[2]} HTTP/1.1\r\n${ok_hdr}", .Some(9408u16)).starts_with("HTTP/1.1 200 OK"))
+        assert(http_roundtrip(mut st, mut srv, "GET ${routes[3]} HTTP/1.1\r\n${ok_hdr}", .Some(9408u16)).starts_with("HTTP/1.1 200 OK"))
+        let r_ev = http_roundtrip(mut st, mut srv, "GET ${routes[4]} HTTP/1.1\r\n${ok_hdr}", .Some(9408u16))
+        assert(r_ev.starts_with("HTTP/1.1 200 OK") && r_ev.contains("text/event-stream") && srv.sse.len() == 1u64)
+        // Non-GET, non-WebUI GET, and malformed auth still fail closed 401; CSRF guards fail closed 403.
+        let bad = [
+            ("POST /v1/alarms HTTP/1.1\r\nContent-Length: 26\r\n${ok_hdr}name=cpu&op=gt&threshold=1", "HTTP/1.1 401 Unauthorized"),
+            ("DELETE /v1/alarms/1 HTTP/1.1\r\n${ok_hdr}", "HTTP/1.1 401 Unauthorized"),
+            ("GET /v1/status HTTP/1.1\r\n${ok_hdr}", "HTTP/1.1 401 Unauthorized"),
+            ("GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nAuthorization: Basic abc\r\n\r\n", "HTTP/1.1 401 Unauthorized"),
+            ("GET /v1/metrics HTTP/1.1\r\n\r\n", "HTTP/1.1 403 Forbidden"),
+            ("GET /v1/query?name=cpu&l.core=0 HTTP/1.1\r\nHost: evil.test:9408\r\n\r\n", "HTTP/1.1 403 Forbidden"),
+            ("GET /v1/alarms HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nOrigin: https://evil.test\r\n\r\n", "HTTP/1.1 403 Forbidden"),
+            ("GET /v1/alarms/rules HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nSec-Fetch-Site: cross-site\r\n\r\n", "HTTP/1.1 403 Forbidden"),
+        ]
+        for i in 0..bad.len() { assert(http_roundtrip(mut st, mut srv, bad[i].0, .Some(9408u16)).starts_with(bad[i].1)) }
+        // With explicit grants configured, unauthenticated GETs fail closed 401 on all five routes.
+        st.ingest.auth.configure([NamespaceGrant { ns: "alpha", max_series: 4u64, can_read: true, can_write: true, uids: [501u64], credential_hashes: [] }], .Some(501u32))
+        let srv2 = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        for i in 0..routes.len() { assert(http_roundtrip(mut st, mut srv2, "GET ${routes[i]} HTTP/1.1\r\n${ok_hdr}", .Some(9408u16)).starts_with("HTTP/1.1 401 Unauthorized")) }
+        assert(srv2.sse.len() == 0u64)
     }
 }

@@ -131,6 +131,14 @@ fn is_public_http_path(method: str, path: str) -> bool {
     method == "GET" && (path == "/healthz" || is_webui_path(path))
 }
 
+fn is_webui_read_path(path: str) -> bool {
+    path == "/v1/metrics"
+        || path == "/v1/query"
+        || path == "/v1/alarms"
+        || path == "/v1/alarms/rules"
+        || path == "/v1/events"
+}
+
 fn resolve_conn_principal(
     mut st: ApiState,
     head_bytes: [u8],
@@ -143,7 +151,7 @@ fn resolve_conn_principal(
         if is_public_http_path(method, path) {
             return (.Some(AuthPrincipal.loopback_default_read()), 200u16, "")
         }
-        let is_read = method == "GET" && (path == "/metrics" || path == "/v1/capsule")
+        let is_read = method == "GET" && (path == "/metrics" || path == "/v1/capsule" || is_webui_read_path(path))
         return st.ingest.auth.authenticate_http(head_bytes, is_read)
     }
     if peer_uid is .Some(uid) {
