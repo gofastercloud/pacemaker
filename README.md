@@ -4,7 +4,9 @@ Standalone **Blood-native** system monitor, namespaced metric registry, and stat
 
 > **Not ClusterLabs:** Telltale (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is an independent open-source telemetry daemon and anomaly detector. It is **not** affiliated with ClusterLabs high-availability cluster resource manager software.
 
-`telltale` (`v0.1.2`) has **zero external third-party dependencies**. It compiles directly with Blood `0.0.25+` to a **~1.85 MB** native binary using only first-party Blood packages (`mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc` — BLAKE3-pinned in [`package.lock`](package.lock)).
+`telltale` (`v0.1.2`, per `telltale --version` in [`src/main.blood`](src/main.blood#L39)) has **zero external third-party dependencies**. It compiles directly with Blood `0.0.28` ([`package.blood`](package.blood)) to a **~1.85 MB** native binary using only first-party Blood packages (`mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc` — BLAKE3-pinned in [`package.lock`](package.lock)).
+
+> **Version note:** `telltale --version` reports `0.1.2` (`src/main.blood:39`). Staged drift remains across [`package.blood`](package.blood) (`0.1.0`), `usage_text()` (`src/daemon.blood:323`, `0.1.0`), `new_session()` (`src/mcp_server.blood:8`, `0.1.0`), `serve_mcp_compact()` (`src/mcp_tools.blood:87`, `0.3.0`), and [`docs/openapi.yaml`](docs/openapi.yaml)/[`docs/openapi.json`](docs/openapi.json) (`0.2.0`).
 
 ## Tell Your Agent to Install Telltale in Your App
 
@@ -12,7 +14,7 @@ Paste this into Claude Code, OpenCode, Agy (Antigravity), or Cursor:
 
 ```text
 Install Telltale (gofastercloud/telltale) to monitor this host and my app:
-build with `blood build --release -o ~/.local/bin/telltale` (Blood 0.0.25+),
+build with `blood build --release -o ~/.local/bin/telltale` (Blood 0.0.28),
 install the bundled skill from `skills/telltale/SKILL.md`, create a non-symlink
 0700 state dir at `~/.local/state/telltale` (never `/tmp`), place
 `TELLTALE_API_UDS` at `~/.local/state/telltale/telltale.sock`, configure
@@ -46,10 +48,10 @@ Enable the built-in single-page WebUI (`<28 KiB`, zero CDN, pure Blood HTML/CSS/
 - **Statistical anomaly detection built in:** online **Welford** z-score, **EWMA**, robust **MAD**, least-squares **drift slope**, and **predictive runway** (`runway` / `runway_lt` with `horizon_s`) catch slow leaks and regime shifts before hard emergency backstops trip.
 - **Silent Learning Mode:** `--learn 24h` warms up Welford/EWMA/MAD baselines via an O(1) circular window (`LEARN_WINDOW_CAP = 64`), suppresses statistical/drift noise while keeping emergency backstops active, and persists atomically to `0600` `learning.state`.
 - **Flexible custom namespaced metrics:** `POST /v1/ingest` enforces `<namespace>_<name>` isolation, protects reserved built-in prefixes (`host_`, `telltale_`, `gpu_`, `cgroup_`, `harness_`, `proc_`, `sys_`), enforces per-namespace series quotas (default `64` within global `256`), and authenticates via `0700` UDS `SO_PEERCRED` or constant-time SHA-256 Bearer grants.
-- **Day-1 agent readiness:** `telltale mcp` serves 11 compact stdio MCP tools sharing `plan_tool` with 7 CLI verbs (`status`, `query`, `ingest`, `alarms`, `snooze`, `learn`, `mcp`), paired with the bundled [`skills/telltale/SKILL.md`](skills/telltale/SKILL.md).
+- **Day-1 agent readiness:** `telltale mcp` serves the compact 5-verb stdio MCP catalogue (`serve_mcp_compact`, with all 11 legacy tool aliases in `telltale_tools()` at [`src/mcp_tools.blood`](src/mcp_tools.blood#L47)) sharing `plan_tool` with 8 CLI verbs (`capsule`, `status`, `query`, `ingest`, `alarms`, `snooze`, `learn`, `mcp`) plus `bench` (9 subcommands total), paired with the bundled [`skills/telltale/SKILL.md`](skills/telltale/SKILL.md).
 - **OpenAPI 3.1.0 & 5 zero-dependency SDKs:** canonical [`docs/openapi.yaml`](docs/openapi.yaml) and [`docs/openapi.json`](docs/openapi.json) drive deterministic, stdlib-only SDKs for **Python**, **TypeScript**, **Go**, and **Rust** ([`sdk/README.md`](sdk/README.md)), plus the transport-agnostic **Blood** SDK ([`src/client.blood`](src/client.blood)).
 - **Unified Prometheus `/metrics`, `/healthz` & fork-pressure telemetry:** macOS + Linux + Apple Silicon GPU (`ioreg -c AGXAccelerator`) + cgroup v2 + `host_load_per_core`, `host_proc_count`, `host_proc_limit`, and `host_proc_pressure_pct` with bounded cardinality, stale-label resets, and `?namespace=` filtering.
-- **Hardened by default:** fail-closed UID lookup, `0700` non-symlink UDS & state dirs, `0600` `AtomicFile` persistence, loopback `Host`/`Origin`/`Sec-Fetch-Site` CSRF guard, bounded HTTP wire I/O, and transport-level Bearer/TLS checks across every generated SDK.
+- **Hardened by default (Shipped & wired):** fail-closed UID lookup, `0700` non-symlink UDS & state dirs, `0600` `AtomicFile` persistence, loopback `Host`/`Origin`/`Sec-Fetch-Site` CSRF guard, bounded HTTP wire I/O, optional fail-closed `TELLTALE_API_ALLOWED_HOSTS` / `TELLTALE_API_TAILNET_READONLY_WEBUI` (default off), and transport-level Bearer/TLS checks across every generated SDK. See [`SECURITY.md`](SECURITY.md) for the full **Shipped (wired)** vs **Staged (unwired)** breakdown.
 
 ## Architecture Overview
 
@@ -60,7 +62,7 @@ flowchart LR
     Engine --> Api
     Api --> Prom["MetricsServer\n/metrics · /healthz"]
     Api --> WebUI["Embedded WebUI\nHost + Custom Namespace SVG Panel"]
-    Api --> Mcp["telltale mcp & CLI Verbs\n11 Tools · 7 Verbs · SSE /v1/events"]
+    Api --> Mcp["telltale mcp & CLI Verbs\n5-Verb Compact (11 Aliases) · 8 Verbs + bench · SSE /v1/events"]
     Spec["OpenAPI 3.1.0"] --> Sdks["Python · TS · Go · Rust · Blood SDKs"]
     Sdks --> Api
 ```
@@ -106,13 +108,15 @@ Verified zero-fork native OS probe run (`2209af5`, `--iters 512` under active lo
 | --- | --- |
 | `TELLTALE_API_UDS` | Enable Local API v1 on a mode `0700` Unix domain socket (inside a non-symlink `0700` `state_dir`, never `/tmp`) |
 | `TELLTALE_API_HTTP_PORT` | Enable Local API v1 + embedded WebUI (`/` and `/ui`) on `127.0.0.1:<port>` with CSRF protection |
+| `TELLTALE_API_ALLOWED_HOSTS` | Optional comma-separated exact-match `host:port` allowlist for proxied/tailnet HTTP access (requires at least one `[[ingest.namespaces]]` grant; fail-closed) |
+| `TELLTALE_API_TAILNET_READONLY_WEBUI` | Explicit opt-in (`"1"` or `"true"`; default off/fail-closed) allowing unauthenticated read-only WebUI/metrics `GET` routes behind `TELLTALE_API_ALLOWED_HOSTS`; mutations and `POST /v1/ingest` stay authenticated |
 | `TELLTALE_METRICS_ADDR` | Enable native Prometheus `/metrics` and `/healthz` HTTP/1.1 exposition (e.g. `127.0.0.1:9408`) |
 
-Run `telltale --help` for all daemon flags (`--once`, `--watch`, `--config`, `--state-dir`, `--learn`, `--learn-mute-backstops`, `--anomalies-only`, `--json`, `--ndjson`, `--interval-ms`, `--history`, `--z-threshold`, `--watch-dir`, `--watch-proc`, `--notify-uds`, `--harness`, `--claude-dir`).
+Run `telltale --help` for all daemon flags (`--once`, `--watch`, `--config`, `--state-dir`, `--learn`, `--learn-mute-backstops`, `--anomalies-only`, `--json`, `--ndjson`, `--interval-ms`, `--history`, `--z-threshold`, `--watch-dir`, `--watch-proc`, `--notify-uds`, `--harness`, `--claude-dir`, `--harness-interval-ms`, `--opencode-days`, `--version` / `-V`, `--help` / `-h`).
 
 ## Build, Test & Verify
 
-Requires Blood `0.0.25+` (pinned in [`package.blood`](package.blood)):
+Requires Blood `0.0.28` (pinned in [`package.blood`](package.blood)):
 
 ```sh
 blood check
@@ -126,7 +130,7 @@ blood build --release
 
 - [`QUICKSTART.md`](QUICKSTART.md) — 1-prompt agent install, custom namespaced metrics, WebUI, SDKs, troubleshooting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test/audit gates, zero-3P-deps policy, OpenAPI-first SDK workflow, pre-push hook
-- [`SECURITY.md`](SECURITY.md) — shipped security controls, operational caveats, vulnerability reporting
+- [`SECURITY.md`](SECURITY.md) — Shipped (wired) vs Staged (unwired) security controls, caveats, vulnerability reporting
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — module layout, bounded-memory invariants, data flow
 - [`skills/telltale/SKILL.md`](skills/telltale/SKILL.md) — bundled agent skill (`<=120` lines / `<900` tokens)
 - [`docs/API.md`](docs/API.md), [`docs/openapi.yaml`](docs/openapi.yaml), [`docs/openapi.json`](docs/openapi.json), [`docs/api-schema.json`](docs/api-schema.json) — API contracts

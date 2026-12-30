@@ -4,7 +4,7 @@ Thank you for contributing to **Telltale** (`gofastercloud/telltale`, MIT Licenc
 
 ## Prerequisites
 
-- **Blood toolchain:** `0.0.25+` (pinned in [`package.blood`](package.blood))
+- **Blood toolchain:** `0.0.28` (pinned in [`package.blood`](package.blood))
 - **Bandage linter:** `bandage` for mechanical governance rules defined in [`bandage.toml`](bandage.toml)
 - **Python 3.9+:** standard library only, used by the deterministic SDK generator ([`scripts/gen_sdk.py`](scripts/gen_sdk.py))
 
@@ -78,7 +78,7 @@ Keep in-process microbenchmarks strictly separate from live `0700` UDS and host-
 - **File size limits:** keep production modules `<=600` non-blank LOC and test files `<=800` non-blank LOC with zero `pub` items. Split cleanly by responsibility when approaching the limit.
 - **Deterministic tests:** zero wall-clock sleeps or elapsed-duration assertions in unit tests. Inject clocks, `ProbeBackend`, and `EventSink` fakes instead.
 - **Fail-closed security:** never bypass error handling, never weaken `0700`/`0600` permissions, `SO_PEERCRED` checks, CSRF guards, or namespace isolation, and never commit secret-like literals.
-- **Spelling:** use Australian spelling in prose, comments, and documentation (for example *analyse*, *authorisation*, *behaviour*, *colour*, *customise*, *initialise*, *labelled*, *licence*, *normalised*, *optimised*, *serialise*, *utilisation*, *visualisation*).
+- **Spelling:** use Australian spelling in prose, comments, and documentation (for example *analyse*, *authorisation*, *behaviour*, *catalogue*, *colour*, *customise*, *initialise*, *labelled*, *licence*, *normalised*, *optimised*, *serialise*, *summarise*, *utilisation*, *visualisation*).
 - **General-purpose scope:** keep docs, examples, and APIs free of downstream orchestrator or environment-specific coupling.
 - **Security issues:** follow [`SECURITY.md`](SECURITY.md) rather than filing public exploit details.
 

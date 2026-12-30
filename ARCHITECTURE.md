@@ -1,10 +1,10 @@
 # Telltale Architecture
 
-**Telltale** (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is a standalone Blood-native (`0.0.27+`) system monitor, bounded metric registry, statistical anomaly detector, lightweight WebUI, and local observability daemon for macOS and Linux. It has **zero third-party dependencies** and **zero external orchestrator coupling**.
+**Telltale** (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is a standalone Blood-native (`0.0.28`) system monitor, bounded metric registry, statistical anomaly detector, lightweight WebUI, and local observability daemon for macOS and Linux. It has **zero third-party dependencies** and **zero external orchestrator coupling**.
 
-Authoritative manifests: [`package.blood`](package.blood) (`bordersquirrel_telltale`, version `0.1.0`, toolchain `0.0.27`, legacy entrypoint `entry: "pacemaker.main"`), [`package.lock`](package.lock) (first-party BLAKE3-pinned `mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc`). Read-only OS probe FFI symbols: `statvfs`, `sysctlbyname`, `mach_host_self`, `host_statistics64`, `getloadavg`.
+Authoritative manifests: [`package.blood`](package.blood) (`bordersquirrel_telltale`, package version `0.1.0`, toolchain `0.0.28`, `entry: "telltale.main"`), [`package.lock`](package.lock) (first-party BLAKE3-pinned `mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc`). Read-only OS probe FFI symbols: `statvfs`, `sysctlbyname`, `mach_host_self`, `host_statistics64`, `getloadavg`.
 
-> **Historical naming note:** Internal Blood modules still declare `namespace pacemaker` and `package.blood` keeps `entry: "pacemaker.main"` as compatibility identifiers. All public CLI, API, metric, WebUI, and environment surfaces use `telltale` / `TELLTALE_*`.
+> **Version alignment note:** The authoritative CLI `--version` string is `telltale 0.1.2` (`src/main.blood:39`). Residual version drift exists in [`package.blood`](package.blood) (`0.1.0`), `usage_text()` (`src/daemon.blood:323`, `0.1.0`), `new_session()` (`src/mcp_server.blood:8`, `0.1.0`), `serve_mcp_compact()` (`src/mcp_tools.blood:87`, `0.3.0`), and [`docs/openapi.yaml`](docs/openapi.yaml)/[`docs/openapi.json`](docs/openapi.json) (`0.2.0`). All internal Blood modules declare `namespace telltale`.
 
 ## High-Level Data Flow
 
@@ -26,7 +26,7 @@ flowchart LR
     Spec["OpenAPI 3.1.0\ndocs/openapi.{yaml,json}"] --> Gen["scripts/gen_sdk.py"]
     Gen --> Clients
 
-    subgraph LibV03V05["v0.3–v0.5 Library Modules (Tested, Pending Daemon Wiring)"]
+    subgraph LibV03V05["Staged (Unwired) Library Modules — Tested, Pending Daemon Wiring"]
         Otlp["OtlpReceiver (otlp_json.blood)\nResponseDedup · ActiveRunTable · LogHistogram"] --> RollupExp["OtlpRollupExporter (otlp_transport.blood)\nFIFO Spool · Loopback/TLS Guard"]
         FinOps["FinOps & Safety\nfinops.blood · deadman.blood"]
         Sandbox["IngestSocketServer (ingest_socket.blood)\ntelltale-ingest.sock · 0600 Write-Only"]
@@ -39,26 +39,26 @@ flowchart LR
 
 | Domain | Modules | Responsibility |
 | --- | --- | --- |
-| Entrypoint, loop & CLI | `main.blood`, `daemon.blood`, `cli_cmds.blood`, `types.blood` | CLI parsing, `TelltaleEngine` tick loop, `DaemonLoopGate` 10 Hz idle gating, platform metric unification into `ApiState.registry`, `--once` / `--watch`, 9 CLI verbs (`capsule`, `status`, `query`, `ingest`, `alarms`, `snooze`, `learn`, `mcp`, `bench`) |
+| Entrypoint, loop & CLI | `main.blood`, `daemon.blood`, `cli_cmds.blood`, `types.blood` | CLI parsing, `TelltaleEngine` tick loop, `DaemonLoopGate` 10 Hz idle gating, platform metric unification into `ApiState.registry`, `--once` / `--watch`, 8 CLI verbs (`capsule`, `status`, `query`, `ingest`, `alarms`, `snooze`, `learn`, `mcp`) plus `bench` (9 subcommands) |
 | Config & persistence | `config.blood` | First-party `pkg/toml` config parser, `[[ingest.namespaces]]` grant parsing, `0700` non-symlink directory checks, `0600` durable `AtomicFile` persistence (`telltale-runtime-v1`, `telltale-learning-v1`) |
 | Host & platform probes | `probe.blood`, `probe_native.blood`, `probe_cmd.blood`, `probe_du.blood`, `probe_platform.blood`, `parse_linux.blood`, `parse_macos.blood` | Zero-fork native OS probes (fail-closed `.None`), `host_load_per_core` / `host_proc_count` / `host_proc_limit` / `host_proc_pressure_pct` capacity telemetry, bounded subprocess runner (`5 s` / `256 KiB`), transient `ENOENT`/`du` exit-1 handling, Linux `/proc` & cgroup v2 (`telltale_cgroup_*`), Apple AGX GPU (`telltale_gpu_*`) & thermal |
 | Statistics & learning | `stats.blood`, `ring.blood`, `anomaly.blood`, `learning.blood` | Online Welford z-score, EWMA, robust MAD, least-squares slope (u64 underflow guarded), percentiles, Schmitt-trigger hysteresis, fixed `HistoryRing`, silent Learning Mode with O(1) circular `Baseline` window (`0600` persistence) |
 | Metric registry & ingest | `registry.blood`, `registry_ring.blood`, `registry_schema.blood`, `ingest.blood`, `ingest_auth.blood`, `ingest_auth_crypto.blood` | O(1) steady-state `MetricRegistry`, bounded name/label lengths, `IngestEngine` (Welford/EWMA/MAD, monotonic counters, `labels` on SSE `ingest_anomaly`), mandatory `<namespace>_<name>` isolation, reserved built-in prefixes, `SO_PEERCRED` & constant-time SHA-256 Bearer auth, `telltale_ingest_auth_denied_total{reason}` |
-| Local API, transport & alarms | `api.blood`, `api_routes.blood`, `api_http.blood`, `api_http_guard.blood`, `http_wire.blood`, `alarms.blood`, `alarms_advanced.blood`, `notify.blood` | Split pure API router (`api_routes.blood`), `std.url.decode_component`, `0700` UDS owner/mode/symlink verification, fail-closed `current_uid_checked()` (legacy `current_uid()` returns `API_INVALID_UID`), loopback `Host`/`Origin`/`Sec-Fetch-Site` CSRF guard, byte-accurate `api_read_request`, shared non-blocking `http_wire` (`http_reason`, deadlines, retries), SSE `/v1/events`, threshold/runway/composite/snooze alarms |
+| Local API, transport & alarms | `api.blood`, `api_routes.blood`, `api_http.blood`, `api_http_guard.blood`, `http_wire.blood`, `alarms.blood`, `alarms_advanced.blood`, `notify.blood` | Split pure API router (`api_routes.blood`), `std.url.decode_component`, `0700` UDS owner/mode/symlink verification, fail-closed `current_uid_checked()` (legacy `current_uid()` returns `API_INVALID_UID`), loopback `Host`/`Origin`/`Sec-Fetch-Site` CSRF guard with optional `TELLTALE_API_ALLOWED_HOSTS` & `TELLTALE_API_TAILNET_READONLY_WEBUI` (default off/fail-closed), byte-accurate `api_read_request`, shared non-blocking `http_wire` (`http_reason`, deadlines, retries), SSE `/v1/events`, threshold/runway/composite/snooze alarms |
 | Situational capsule & pressure (v0.3) | `capsule.blood`, `pressure.blood` | `<150`-token `GET /v1/capsule` & `telltale capsule` digest (`build_capsule` / `build_capsule_for`), domain-neutral `PressureTracker` (`NOMINAL \| ELEVATED \| SATURATED \| HALT_DEADMAN`, `runway_s`, `bottleneck`, `reason_code`) emitted on SSE `/v1/events` |
 | OTLP/HTTP JSON & GenAI rollup (v0.3) | `otlp_json.blood`, `otlp_dedup.blood`, `histogram.blood`, `run_table.blood`, `otlp_transport.blood` | Zero-SDK OTLP/HTTP JSON `gen_ai.*` receiver (`OtlpReceiver`, `POST /v1/metrics`, JSON-only), bounded LRU `provider_response_id` dedup (`cachedContentTokenCount -> 0`, `partial_usage`), fixed 64-bucket `LogHistogram` (`p50`/`p95`/`p99`), bounded LRU `ActiveRunTable` with lossless cumulative rollup, optional pure-Blood `OtlpRollupExporter` mirroring `otel.http` semantics with bounded FIFO retry spool (`flush_spool` / `drain_spool`) |
 | Agent FinOps & safety vitals (v0.4) | `finops.blood`, `deadman.blood` | Pure numeric/hash behavioural vitals (zero raw logs or prompts): `context_rebuild_ratio` thrash alarm (`ContextThrashState`), self-calibrating rolling-window `BudgetEnvelope` (`cost_usd_micros/min` spend-velocity breaker), validated 64-hex `output_sha256` `RetryLoopDetector`, latched fail-closed `DeadmanTripwire` (maps `.Tripped -> HALT_DEADMAN`) |
 | Sandbox ingest, disk ring & edge push (v0.5) | `ingest_socket.blood`, `ring_disk.blood`, `rollup_push.blood` | Write-only `0600` `telltale-ingest.sock` with SHA-256 per-worktree capability tokens (`Seatbelt`/`Landlock`/`Firecracker`), non-blocking client reads, optional `4–16 MiB` circular CRC32 `DiskFlightRing` surviving OOM/kernel panics, optional `60 s` edge/CI `RollupPushConfig` (Prometheus pull remains Cloud default) |
 | Embedded WebUI | `webui.blood`, `webui_custom.blood` | Zero-CDN `<28 KiB` single-page HTML/CSS/SVG dashboard (`GET /`, `GET /ui`) with strict CSP, read-only host vitals KPI strip, live trend charts, and auto-discovered custom namespace filter pills, quota bars, sparklines, EWMA baselines, and crimson anomaly badges |
 | Prometheus exporter | `metrics_http.blood` | HTTP/1.1 `/metrics` and `/healthz` over shared `http_wire`, single `HELP`/`TYPE` per family, bounded cardinality, stale-label resets, namespace filtering, `telltale_scrapes_total` |
-| Client SDK & MCP | `client.blood`, `mcp_client.blood`, `mcp_tools.blood`, `mcp_server.blood` | Transport-agnostic Blood SDK, peer-UID-verified UDS bridge (`4 MiB` cap), consolidated 5-verb `telltale mcp` (`serve_mcp_compact`) plus legacy 11-tool `pacemaker_tools()` / `plan_tool` aliases (default `n=20`), 9 CLI verbs |
+| Client SDK & MCP | `client.blood`, `mcp_client.blood`, `mcp_tools.blood`, `mcp_server.blood` | Transport-agnostic Blood SDK, peer-UID-verified UDS bridge (`4 MiB` cap), consolidated 5-verb `telltale mcp` (`serve_mcp_compact`) plus legacy 11-tool `telltale_tools()` (`src/mcp_tools.blood:47`) / `plan_tool` aliases (default `n=20`), 8 CLI verbs + `bench` |
 | Harness collectors | `harness_usage.blood` | Opt-in bounded CLI/JSONL usage collectors (`5 s` / `256 KiB` CLI, `64` files / `1 MiB` file / `4 MiB` total JSONL; zero OAuth or credential access) |
 | Benchmarks | `bench.blood`, `bench_e2e.blood` | Reproducible `telltale bench` CLI, RSS high-water samplers, separated microbenchmarks and live `0700` UDS / host-probe scrape runners |
 
-## Wiring Status (`f36d4f5`)
+## Wiring Status (`1836977`)
 
-- **Daemon-wired (active in `telltale --watch`):** Host/native/GPU/cgroup v2/thermal probes, `LearningState`, `AnomalyDetector`, unified `ApiState.registry` & Prometheus `/metrics`, `IngestAuth`, `ApiServer` (`0700` UDS + loopback CSRF), `GET /v1/capsule`, `PressureTracker` SSE events, embedded WebUI, `telltale capsule` CLI, and consolidated 5-verb `telltale mcp` (`serve_mcp_compact`).
-- **Library-ready & unit-tested (pending daemon/HTTP/CLI flag wiring):** `OtlpReceiver` (`POST /v1/metrics`), `OtlpRollupExporter`, `ContextThrashState`, `BudgetEnvelope`, `RetryLoopDetector`, `DeadmanTripwire`, `IngestSocketServer` (`telltale-ingest.sock`), `DiskFlightRing`, and `RollupPushConfig`.
+- **Shipped (wired in `telltale --watch`):** Host/native/GPU/cgroup v2/thermal probes, `LearningState`, `AnomalyDetector`, unified `ApiState.registry` & Prometheus `/metrics`, `IngestAuth`, `ApiServer` (`0700` UDS + loopback CSRF + opt-in `TELLTALE_API_ALLOWED_HOSTS` / `TELLTALE_API_TAILNET_READONLY_WEBUI`), `GET /v1/capsule`, `PressureTracker` SSE events, embedded WebUI, `telltale capsule` CLI, and consolidated 5-verb `telltale mcp` (`serve_mcp_compact`).
+- **Staged (unwired library modules, unit-tested):** `OtlpReceiver` (`POST /v1/metrics`), `OtlpRollupExporter`, `ContextThrashState`, `BudgetEnvelope`, `RetryLoopDetector`, `DeadmanTripwire`, `IngestSocketServer` (`telltale-ingest.sock`), `DiskFlightRing`, and `RollupPushConfig`.
 
 ## Architectural Invariants
 
@@ -92,11 +92,11 @@ flowchart LR
 1. Built-in defaults (`1000 ms` interval, `3600` history, `warmup_samples: 30`, `z_threshold: 3.5`, `drift_slope_mib_per_min: 10.0`, `cooldown_samples: 5`, backstops `min_mem_free_pct: 12.0`, `min_disk_free_pct: 10.0`, `max_load_per_core: 3.0`, `max_swap_used_pct: 85.0`).
 2. Declarative TOML file loaded via `--config <path>` (`pkg/toml`).
 3. CLI flags override file values.
-4. Environment variables: `TELLTALE_API_UDS`, `TELLTALE_API_HTTP_PORT` (loopback only + WebUI), `TELLTALE_METRICS_ADDR`, and `OTEL_EXPORTER_OTLP_ENDPOINT` (parsed by `otlp_json.blood`).
+4. Environment variables: `TELLTALE_API_UDS`, `TELLTALE_API_HTTP_PORT` (loopback only + WebUI), `TELLTALE_API_ALLOWED_HOSTS` (comma-separated exact-match `host:port`, requires auth grants), `TELLTALE_API_TAILNET_READONLY_WEBUI` (`"1"`/`"true"` opt-in, default off), `TELLTALE_METRICS_ADDR`, and `OTEL_EXPORTER_OTLP_ENDPOINT` (parsed by staged `otlp_json.blood`).
 
 ## MCP & CLI Verb Surface
 
-`cli_main` starts the consolidated 5-verb `serve_mcp_compact` server (`telltale mcp`) to minimise per-turn schema tokens; `plan_tool` in `src/mcp_tools.blood` also accepts all 11 legacy `telltale_*` tool names (retained in `pacemaker_tools()` / `src/mcp_server.blood`):
+`cli_main` starts the consolidated 5-verb `serve_mcp_compact` server (`telltale mcp`) to minimise per-turn schema tokens; `plan_tool` in `src/mcp_tools.blood` also accepts all 11 legacy `telltale_*` tool names (defined in `telltale_tools()` at `src/mcp_tools.blood:47`, wrapped by `src/mcp_server.blood`):
 
 | CLI Verb | Compact MCP Tool (5-verb) | Legacy MCP Alias(es) (11-tool) | Local API Route(s) |
 | --- | --- | --- | --- |
@@ -109,7 +109,7 @@ flowchart LR
 | `alarms` | `telltale_alarm` (`list\|create\|delete`) | `telltale_list_alarms`, `telltale_create_alarm`, `telltale_delete_alarm` | `GET/POST/DELETE /v1/alarms`, `/v1/alarms/rules` |
 | `snooze` | `telltale_alarm` (`action="snooze"`) | `telltale_snooze_alarm` | `POST /v1/snooze` |
 | `learn` | `telltale_learn` (`status\|start`) | `telltale_learning_status`, `telltale_start_learning` | `GET/POST /v1/learning` |
-| `mcp` | Serves compact 5-verb catalog over stdio | `src/mcp_server.blood` serves 11-tool catalog | Bridges `tools/call` to UDS |
+| `mcp` | Serves compact 5-verb catalogue over stdio | `telltale_tools()` (`src/mcp_tools.blood:47`) defines the 11-tool catalogue; `src/mcp_server.blood` wraps it | Bridges `tools/call` to UDS |
 
 ## Governance & Quality Gates
 

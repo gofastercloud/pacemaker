@@ -5,7 +5,7 @@ Complete guide for installing `telltale`, running it as a background daemon (`la
 > [!NOTE]
 > **Not ClusterLabs HA Pacemaker.** This project is a standalone, Blood-native host/GPU/container telemetry monitor and statistical anomaly detector for AI agent runtimes. It is unrelated to ClusterLabs' Corosync/Pacemaker high-availability cluster resource manager.
 
-`telltale` has **zero external third-party dependencies** and **zero Jugular or orchestrator coupling**. It depends only on Blood `0.0.26+` first-party packages (`mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc`).
+`telltale` (`--version`: `0.1.2` per `src/main.blood:39`) has **zero external third-party dependencies** and **zero Jugular or orchestrator coupling**. It depends only on Blood `0.0.28` first-party packages (`mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc`).
 
 ## Tell Your Agent to Set Up Telltale
 
@@ -14,7 +14,7 @@ Copy and paste this prompt directly into Claude Code, OpenCode, Agy (Antigravity
 ```text
 Set up telltale (the standalone Blood-native telemetry monitor — NOT ClusterLabs HA Pacemaker) on this machine:
 
-1. Build and install: check `blood --version` (needs 0.0.26+). Build with `blood build --release -o ~/.local/bin/telltale` from this repo and verify `~/.local/bin/telltale --version`.
+1. Build and install: check `blood --version` (needs 0.0.28). Build with `blood build --release -o ~/.local/bin/telltale` from this repo and verify `~/.local/bin/telltale --version`.
 2. Private state directory: create `~/.local/state/telltale` with exact mode `0700` (non-symlink; never use `/tmp`). Place the API socket at `~/.local/state/telltale/api.sock` via `TELLTALE_API_UDS`.
 3. Config: copy `examples/pacemaker.toml` to `~/.config/telltale/telltale.toml` and set `state_dir` to the absolute path of `~/.local/state/telltale`. Keep `prometheus_bind = "127.0.0.1:9408"` and `learn = "24h"` (silent Learning Mode with emergency backstops still enabled).
 4. Background daemon: install and start a user service running `telltale --watch --config ~/.config/telltale/telltale.toml --anomalies-only` with `TELLTALE_API_UDS=~/.local/state/telltale/api.sock` (expanded to absolute path). Use a `launchd` LaunchAgent on macOS (`~/Library/LaunchAgents/local.telltale.plist`) or `systemd --user` on Linux (`~/.config/systemd/user/telltale.service`).
@@ -27,7 +27,7 @@ Set up telltale (the standalone Blood-native telemetry monitor — NOT ClusterLa
 
 ## 1. Build & Install
 
-Requires Blood `0.0.26+`:
+Requires Blood `0.0.28`:
 
 ```sh
 blood --version
@@ -154,7 +154,7 @@ While Learning Mode is active:
 
 ## 6. Register the MCP Server
 
-`telltale mcp` speaks standard MCP over stdio and bridges all 11 tools directly to `TELLTALE_API_UDS` (or `--uds PATH`). Replace `/ABS/HOME` with your absolute home directory.
+`telltale mcp` speaks standard MCP over stdio using the consolidated 5-verb catalogue (`serve_mcp_compact`, with all 11 legacy tool aliases in `telltale_tools()` at `src/mcp_tools.blood:47` still accepted by `plan_tool`) and bridges calls directly to `TELLTALE_API_UDS` (or `--uds PATH`). Replace `/ABS/HOME` with your absolute home directory.
 
 ### Claude Code
 
@@ -288,18 +288,20 @@ scrape_configs:
 ```
 
 > [!NOTE]
-> `MetricsServer` (`TELLTALE_METRICS_ADDR`) exposes host gauges, macOS Apple Silicon GPU (`telltale_gpu_*`) / thermal / Linux cgroup v2 (`telltale_cgroup_*`) series, and `telltale_scrapes_total`. Pushed custom series from `POST /v1/ingest` and `telltale_ingest_*` counters are currently exposed on Local API `GET /metrics` (`ADR-001` tracks unifying both endpoints).
+> `record_platform_and_unify_prom` (`src/main.blood:320`) unifies host, GPU (`telltale_gpu_*`), thermal, Linux cgroup v2 (`telltale_cgroup_*`), and custom ingest metrics into Local API `GET /metrics` (`ApiState.registry`). `MetricsServer` (`TELLTALE_METRICS_ADDR`) exposes host gauges, platform series, and `telltale_scrapes_total`.
+>
+> For optional proxied/tailnet WebUI access, set exact-match `TELLTALE_API_ALLOWED_HOSTS` (requires at least one `[[ingest.namespaces]]` auth grant) and explicitly opt into `TELLTALE_API_TAILNET_READONLY_WEBUI=1` (default off/fail-closed). Mutations and `POST /v1/ingest` remain strictly authenticated.
 
 ## 9. Token-Efficient Agent Habits
 
-- Query small windows: `telltale query host_load_1m 10` (or `n=10..20` in `telltale_query_series`).
-- Call `telltale_status` first to check counts and Learning Mode state before listing series or anomalies.
+- Query small windows: `telltale query host_load_1m 10` (or `n=10..20` in `telltale_metrics` / `telltale_query_series`), or fetch `telltale capsule` first for a `<150`-token digest.
+- Call `telltale_capsule` or `telltale_metrics` (`action="status"`) before listing series or anomalies.
 - Prefer `telltale_create_alarm` (threshold, runway, composite) and event streams over repeated polling.
 - Never place `TELLTALE_API_UDS` in `/tmp` — keep it inside the `0700` state directory.
 
 ## Security & Further Reading
 
-- [`SECURITY.md`](../SECURITY.md) — security model and hardening targets
+- [`SECURITY.md`](../SECURITY.md) — Shipped (wired) vs Staged (unwired) security controls, caveats, and hardening guidance
 - [`docs/sdr/SDR-001-uds-uid-failclosed-and-0600-state.md`](sdr/SDR-001-uds-uid-failclosed-and-0600-state.md) — fail-closed UID auth and `0700`/`0600` atomic state
 - [`docs/sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md`](sdr/SDR-002-loopback-csrf-ingest-bounds-and-bounded-probes.md) — loopback CSRF, ingest bounds, and bounded probes
 - [`docs/api-schema.json`](api-schema.json) — Local API v1 JSON Schema

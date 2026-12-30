@@ -11,7 +11,7 @@ Copy and paste this single prompt into Claude Code, OpenCode, Agy (Antigravity),
 ```text
 Install Telltale (gofastercloud/telltale) to monitor this host and my app:
 1. Build Telltale from source with `blood build --release -o ~/.local/bin/telltale`
-   (Blood 0.0.25+) and install the bundled skill from `skills/telltale/SKILL.md`.
+   (Blood 0.0.28) and install the bundled skill from `skills/telltale/SKILL.md`.
 2. Create a non-symlink mode 0700 state dir at `~/.local/state/telltale` (never `/tmp`),
    set `TELLTALE_API_UDS=~/.local/state/telltale/telltale.sock`, and create
    `~/.config/telltale/telltale.toml` based on `examples/pacemaker.toml` with absolute
@@ -39,7 +39,7 @@ For full `launchd`/`systemd` unit templates and per-agent MCP config snippets, s
 
 ### 1. Build and Take a Snapshot
 
-Requires Blood `0.0.25+`.
+Requires Blood `0.0.28`.
 
 ```sh
 git clone https://github.com/gofastercloud/telltale.git
@@ -109,7 +109,7 @@ All SDKs are generated deterministically from [`docs/openapi.yaml`](docs/openapi
 | TypeScript (Node `>=18`) | [`sdk/typescript/src/index.ts`](sdk/typescript/src/index.ts) | Node built-ins only |
 | Go (`>=1.22`) | [`sdk/go/telltale.go`](sdk/go/telltale.go) | stdlib only |
 | Rust (`2021`) | [`sdk/rust/src/lib.rs`](sdk/rust/src/lib.rs) | `std` only |
-| Blood (`0.0.25+`) | [`src/client.blood`](src/client.blood) | first-party only |
+| Blood (`0.0.28`) | [`src/client.blood`](src/client.blood) | first-party only |
 
 Example (Python over mode `0700` UDS):
 
@@ -125,7 +125,8 @@ print(client.query_series("myapp_queue_depth", n=10, labels={"env": "prod"}))
 ### 5. Arm Alarms & Register MCP
 
 ```sh
-# Check status, Learning Mode, and armed alarms
+# Check situational digest, status, Learning Mode, and armed alarms
+telltale capsule
 telltale status
 telltale learn
 telltale alarms
@@ -133,7 +134,7 @@ telltale alarms
 # Snooze a noisy alert by rule ID for 30 minutes
 telltale snooze 30m --id 2
 
-# Run the stdio MCP server (11 tools sharing plan_tool with CLI verbs)
+# Run the stdio MCP server (compact 5-verb catalogue; 11 legacy tool aliases accepted via plan_tool)
 TELLTALE_API_UDS="$HOME/.local/state/telltale/telltale.sock" telltale mcp
 ```
 
@@ -145,4 +146,4 @@ Full API specification: [`docs/API.md`](docs/API.md) · [`docs/openapi.yaml`](do
 - **`400 invalid_namespace`:** Prefix custom metrics with `<namespace>_<name>` (for example `myapp_latency_ms`).
 - **`403 reserved_prefix`:** Do not ingest into `host_`, `telltale_`, `gpu_`, `cgroup_`, `harness_`, `proc_`, or `sys_`.
 - **`429` series cap:** Default quota is `64` series per namespace within a `256` global custom series budget. Configure `[[ingest.namespaces]].max_series` (up to `256`) if needed.
-- **No WebUI listening:** Set `TELLTALE_API_HTTP_PORT=9410` (binds `127.0.0.1` only; browser CSRF checks enforce loopback `Host`/`Origin`/`Sec-Fetch-Site`).
+- **No WebUI listening:** Set `TELLTALE_API_HTTP_PORT=9410` (binds `127.0.0.1` only; browser CSRF checks enforce loopback `Host`/`Origin`/`Sec-Fetch-Site`). For proxied/tailnet read-only viewing, configure `TELLTALE_API_ALLOWED_HOSTS` (with `[[ingest.namespaces]]` grants) and explicitly opt into `TELLTALE_API_TAILNET_READONLY_WEBUI=1` (default off/fail-closed).

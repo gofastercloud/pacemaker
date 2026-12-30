@@ -2,18 +2,18 @@
 
 Canonical machine-readable specifications:
 
-- OpenAPI 3.1.0 (JSON): [`docs/openapi.json`](openapi.json) (`https://telltale.bordersquirrel.io/openapi.json`)
-- OpenAPI 3.1.0 (YAML, Swagger UI / Redoc-ready): [`docs/openapi.yaml`](openapi.yaml)
+- OpenAPI 3.1.0 (JSON): [`docs/openapi.json`](openapi.json) (`https://telltale.bordersquirrel.io/openapi.json`, spec version `0.2.0`)
+- OpenAPI 3.1.0 (YAML, Swagger UI / Redoc-ready): [`docs/openapi.yaml`](openapi.yaml) (spec version `0.2.0`)
 - JSON Schema 2020-12: [`docs/api-schema.json`](api-schema.json)
 
-`telltaled` (`telltale --watch`) is a standalone, zero-third-party-dependency host telemetry daemon written in Blood. All request parameters are `application/x-www-form-urlencoded` (query string or body) with labels encoded as `l.<name>=<value>`.
+`telltaled` (`telltale --watch`, CLI `--version` `0.1.2` per `src/main.blood:39`) is a standalone, zero-third-party-dependency host telemetry daemon written in Blood (`0.0.28`). All request parameters are `application/x-www-form-urlencoded` (query string or body) with labels encoded as `l.<name>=<value>`.
 
 ## Transports & Base URLs
 
 | Transport | Configuration | Default / Example | Notes |
 | --- | --- | --- | --- |
 | Unix Domain Socket (preferred) | `TELLTALE_API_UDS` | `$HOME/.local/state/telltale/telltale.sock` | Mode `0700`, non-symlink, verified fail-closed via `SO_PEERCRED` peer UID. |
-| Loopback Local API & WebUI | `TELLTALE_API_HTTP_PORT` | `http://127.0.0.1:9410` | Binds `127.0.0.1` only; enforces `Host`, `Origin`, and `Sec-Fetch-Site` CSRF checks. |
+| Loopback Local API & WebUI | `TELLTALE_API_HTTP_PORT` | `http://127.0.0.1:9410` | Binds `127.0.0.1` only; enforces `Host`, `Origin`, and `Sec-Fetch-Site` CSRF checks (plus optional exact-match `TELLTALE_API_ALLOWED_HOSTS` and opt-in `TELLTALE_API_TAILNET_READONLY_WEBUI`). |
 | Prometheus `MetricsServer` | `TELLTALE_METRICS_ADDR` / `prometheus_bind` | `http://127.0.0.1:9408` | Serves `/metrics` (`text/plain; version=0.0.4`) and plain-text `/healthz`. |
 
 Wire limits: `16,384` bytes max request (`8,192` bytes max header), `64` params per request, `16` concurrent SSE clients, `3,600` points max per query, `64` max subscriptions/alarms/rules/anomalies, `256` max active snoozes, `256` max global custom ingest series (`64` per namespace by default).
@@ -23,6 +23,7 @@ Wire limits: `16,384` bytes max request (`8,192` bytes max header), `64` params 
 - **UDS (`SO_PEERCRED`):** The daemon rejects peers whose kernel-verified UID does not match the daemon owner (or a matching `[[ingest.namespaces]].uids` grant when grants are configured).
 - **Bearer auth (`auth_hdr`):** Over loopback HTTP, callers pass `Authorization: Bearer <bearer_cred>`. Credentials are SHA-256 hashed immediately and matched in constant time against `[[ingest.namespaces]].credential_sha256` (plaintext credentials are never persisted or logged).
 - **Unconfigured loopback reads:** When zero `[[ingest.namespaces]]` grants exist, unauthenticated loopback `GET /metrics` receives a read-only all-access principal. `GET /healthz`, `GET /`, and `GET /ui` are always public on loopback HTTP.
+- **Proxied / tailnet opt-in (default off, fail-closed):** Setting `TELLTALE_API_ALLOWED_HOSTS` (comma-separated exact-match `host:port`) requires at least one `[[ingest.namespaces]]` auth grant and disables the default unauthenticated read fallback. Setting `TELLTALE_API_TAILNET_READONLY_WEBUI=1` (or `true`) explicitly opts into unauthenticated read-only `GET` access to `/`, `/ui`, `/metrics`, `/v1/metrics`, `/v1/query`, `/v1/alarms`, `/v1/alarms/rules`, `/v1/events`, `/v1/anomalies`, and `/v1/capsule` behind allowlisted hosts; all mutations and `POST /v1/ingest` stay strictly authenticated.
 - **Namespace format:** Every `POST /v1/ingest` metric name must follow `<namespace>_<name>`, where `<namespace>` matches `[a-z][a-z0-9]{1,23}`. Reserved built-in prefixes (`host_`, `telltale_`, `gpu_`, `cgroup_`, `harness_`, `proc_`, `sys_`) cannot be written by custom ingest (returns `403`).
 - **Scopes & filtering:** Grants specify `scopes` (`read`, `write`, `read_write`, or `*`), `uids`, `credential_sha256` (64-char hex SHA-256 digests), and `max_series` (<= `256`). Optional `?namespace=<ns>` filters `GET /metrics`, `GET /v1/metrics`, and `GET /v1/events`.
 
@@ -42,8 +43,9 @@ credential_sha256 = ["<64-char-lowercase-sha256-hex-digest>"]
 | Method & Path | Auth | Summary | Success |
 | --- | --- | --- | --- |
 | `GET /healthz` | Public | Liveness check (`JSON` on Local API; `ok\n` on `MetricsServer`). | `200` |
-| `GET /`, `GET /ui` | Public | Embedded single-page HTML/CSS/SVG WebUI (<20 KiB, strict CSP). | `200` |
+| `GET /`, `GET /ui` | Public | Embedded single-page HTML/CSS/SVG WebUI (`<28 KiB`, `WEBUI_MAX_BYTES = 28672`, strict CSP). | `200` |
 | `GET /metrics` | Read | Prometheus exposition 0.0.4; supports `?namespace=`. | `200` |
+| `GET /v1/capsule` | Read (`host`) | Compact `<150`-token situational digest (`CAPSULE_MAX_BYTES = 512`). | `200` |
 | `GET /v1/status` | Auth | Counts of metrics, subscriptions, alarms, rules, anomalies, and learning state. | `200` |
 | `GET /v1/metrics` | Read | Discovered metrics (`name`, `namespace`, `source`, `series`, `label_keys`); supports `?namespace=`. | `200` |
 | `GET /v1/query` | Read | Recent `[ts_ns, value]` points (`name`, optional `n` default `60` max `3600`, `l.<name>=<value>`). | `200` |
@@ -125,9 +127,9 @@ Connects with `HTTP/1.1 200 OK`, `Content-Type: text/event-stream`, sends an ini
 - `sample`: `{"type":"sample","sub":1,"name":"host_load_1m","ts":...,"value":1.42}`
 - `alarm_fired` / `alarm_cleared`: `{"type":"alarm_fired","alarm":2,"name":"host_mem_free_pct","value":12.1,"threshold":15}`
 - `rule_fired` / `rule_cleared`: `{"type":"rule_fired","rule":3,"name":"mem_runway","fingerprint":"...","ts":...}`
-- `ingest_anomaly`: `{"type":"ingest_anomaly","name":"payments_queue_depth","ts":...,"value":999,"welford_z":4.2,"ewma_mean":41.5,"mad_z":5.1}`
+- `ingest_anomaly`: `{"type":"ingest_anomaly","name":"payments_queue_depth","labels":[...],"ts":...,"value":999,"welford_z":4.2,"ewma_mean":41.5,"mad_z":5.1}`
 
-Buffered `GET /v1/anomalies` stores host `AnomalyEvent` objects and `ingest_anomaly` records (note: the buffered `ingest_anomaly` copy currently includes `labels` and omits `welford_z`, `ewma_mean`, and `mad_z`).
+Buffered `GET /v1/anomalies` stores host `AnomalyEvent` objects and `ingest_anomaly` records (note: the buffered `ingest_anomaly` copy in `src/api_routes.blood:127` currently includes `labels` and omits `welford_z`, `ewma_mean`, and `mad_z`).
 
 ## Prometheus Exposition Reference (`/metrics`)
 
@@ -148,7 +150,7 @@ Default cardinality caps on `MetricsExporter`: `64` mounts, `64` watched directo
 
 ## MCP Tool Cross-Reference (`telltale mcp`)
 
-All 11 stdio MCP tools share `plan_tool` with the `telltale` CLI verbs:
+`telltale mcp` runs the consolidated 5-verb `serve_mcp_compact` catalogue (`telltale_capsule`, `telltale_metrics`, `telltale_ingest`, `telltale_alarm`, `telltale_learn`) over stdio. `plan_tool` in `src/mcp_tools.blood` also accepts all 11 legacy `telltale_*` tool names defined in `telltale_tools()` (`src/mcp_tools.blood:47`):
 
 | MCP Tool | Read-Only | Local API Endpoint(s) | CLI Verb |
 | --- | --- | --- | --- |
