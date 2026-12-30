@@ -21,20 +21,57 @@ pub fn resolve_uds(explicit: Option<str>) -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var_non_empty("TELLTALE_API_UDS")
 }
 
-/// Writes `wire` to `fd` and drains the reply until EOF; `.None` on any I/O failure or oversize reply.
-fn exchange(fd: std.os.Fd, wire: str) -> Option<str> needs { std.sys.Fs } {
-    std.sys.Fs.write_all(fd, std.bytes.of_str(wire).view_of()) catch { _ => return .None }
-    let buf = std.bytes.Bytes.with_capacity(DAEMON_READ_CHUNK_BYTES)
+/// Reads from `fd` until EOF up to `max_bytes`, sizing each `read_some` chunk to at most
+/// `min(remaining, chunk_bytes)` before reading so `buf` never allocates past `max_bytes`.
+/// Returns `.None` on any I/O failure or oversize reply.
+fn read_response_bounded(fd: std.os.Fd, max_bytes: u64, chunk_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if chunk_bytes == 0u64 {
+        return .None
+    }
+    let cap0 = if max_bytes < chunk_bytes { max_bytes } else { chunk_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap0)
+    let chunk = std.bytes.Bytes.with_capacity(cap0)
     while true {
-        let n = std.sys.Fs.read_some(fd, mut buf) catch { _ => return .None }
-        if n == 0u64 {
+        if buf.len() >= max_bytes {
+            // Probe for 1 extra byte to distinguish an exact-cap reply from an oversize reply.
+            let probe = std.bytes.Bytes.with_capacity(1u64)
+            let extra = std.sys.Fs.read_some(fd, mut probe) catch { _ => return .None }
+            if extra > 0u64 {
+                return .None
+            }
             break
         }
-        if buf.len() > DAEMON_MAX_RESPONSE_BYTES {
-            return .None
+        let rem = max_bytes - buf.len()
+        let want = if rem < cap0 { rem } else { cap0 }
+        if want == cap0 {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(fd, mut chunk) catch { _ => return .None }
+            if n == 0u64 {
+                break
+            }
+            if n > rem {
+                return .None
+            }
+            buf.push_bytes(chunk.view_range(0u64, n))
+        } else {
+            let tail = std.bytes.Bytes.with_capacity(want)
+            let got = std.sys.Fs.read_some(fd, mut tail) catch { _ => return .None }
+            if got == 0u64 {
+                break
+            }
+            if got > rem {
+                return .None
+            }
+            buf.push_bytes(tail.view_range(0u64, got))
         }
     }
     .Some(buf.into_str_lossy())
+}
+
+/// Writes `wire` to `fd` and drains the reply until EOF; `.None` on any I/O failure or oversize reply.
+fn exchange(fd: std.os.Fd, wire: str) -> Option<str> needs { std.sys.Fs } {
+    std.sys.Fs.write_all(fd, std.bytes.of_str(wire).view_of()) catch { _ => return .None }
+    read_response_bounded(fd, DAEMON_MAX_RESPONSE_BYTES, DAEMON_READ_CHUNK_BYTES)
 }
 
 /// Sends `req` to the daemon listening on UDS `uds` and returns its parsed response (status may be 4xx/5xx).

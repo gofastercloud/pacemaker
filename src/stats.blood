@@ -128,12 +128,8 @@ pub fn sorted_copy(xs: [f64]) -> Vec<f64> {
     out
 }
 
-/// Nearest-rank percentile (`p` in 0..=100) of `xs`; `None` when empty.
-pub fn percentile(xs: [f64], p: f64) -> Option<f64> {
-    if xs.len() == 0u64 {
-        return .None
-    }
-    let s = sorted_copy(xs)
+/// Nearest-rank percentile (`p` clamped to 0..=100) over a non-empty ascending-sorted slice.
+priv fn percentile_sorted(s: [f64], p: f64) -> f64 {
     let pp = if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
     let n = s.len()
     // rank = ceil(p/100 * n), at least 1
@@ -148,7 +144,16 @@ pub fn percentile(xs: [f64], p: f64) -> Option<f64> {
     if rank > n {
         rank = n
     }
-    .Some(s[rank - 1u64])
+    s[rank - 1u64]
+}
+
+/// Nearest-rank percentile (`p` in 0..=100) of `xs`; `None` when empty.
+pub fn percentile(xs: [f64], p: f64) -> Option<f64> {
+    if xs.len() == 0u64 {
+        return .None
+    }
+    let s = sorted_copy(xs)
+    .Some(percentile_sorted(s.view_of(), p))
 }
 
 /// Window aggregation: p50/p95/p99 plus min/max.
@@ -162,20 +167,21 @@ pub struct WindowStats {
     pub p99: f64,
 }
 
-/// Aggregates a window; `None` when empty.
+/// Aggregates a window with a single sort; `None` when empty.
 pub fn window_stats(xs: [f64]) -> Option<WindowStats> {
     if xs.len() == 0u64 {
         return .None
     }
     let s = sorted_copy(xs)
+    let sv = s.view_of()
     let n = s.len()
     .Some(WindowStats {
         count: n,
         min: s[0u64],
         max: s[n - 1u64],
-        p50: percentile(xs, 50.0) ?? 0.0,
-        p95: percentile(xs, 95.0) ?? 0.0,
-        p99: percentile(xs, 99.0) ?? 0.0,
+        p50: percentile_sorted(sv, 50.0),
+        p95: percentile_sorted(sv, 95.0),
+        p99: percentile_sorted(sv, 99.0),
     })
 }
 

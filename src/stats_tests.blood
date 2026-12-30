@@ -88,3 +88,39 @@ test "sqrt_f64 and abs_f64 delegate to std.f64 intrinsics" {
     assert(abs_f64(3.5) == 3.5)
     assert(abs_f64(0.0) == 0.0)
 }
+
+test "window_stats handles unsorted, single-element, empty, and clamped percentiles" {
+    assert(window_stats([]) is .None)
+    let single = window_stats([42.0]) ?? WindowStats { count: 0u64, min: 0.0, max: 0.0, p50: 0.0, p95: 0.0, p99: 0.0 }
+    assert(single.count == 1u64 && near(single.min, 42.0) && near(single.max, 42.0))
+    assert(near(single.p50, 42.0) && near(single.p95, 42.0) && near(single.p99, 42.0))
+
+    let unsorted: [f64] = [9.0, 1.0, 5.0, 3.0, 7.0, 2.0, 8.0, 4.0, 6.0, 10.0]
+    let w = window_stats(unsorted) ?? WindowStats { count: 0u64, min: 0.0, max: 0.0, p50: 0.0, p95: 0.0, p99: 0.0 }
+    assert(w.count == 10u64 && near(w.min, 1.0) && near(w.max, 10.0))
+    assert(near(w.p50, 5.0) && near(w.p95, 10.0) && near(w.p99, 10.0))
+    assert(near(percentile(unsorted, -10.0) ?? 0.0, 1.0))
+    assert(near(percentile(unsorted, 150.0) ?? 0.0, 10.0))
+}
+
+test "parse_macos_vm_stat handles G/K/M swap units and clamps swap_used <= swap_total" {
+    // Regression test placed here because probe_tests.blood is outside W2B-8 owned_files.
+    let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 100.\n"
+    let mem_g = parse_macos_vm_stat(vm, 1048576u64, "total = 2.00G  used = 512.00M  free = 1536.00M")
+    assert(near(mem_g.swap_used_pct, 25.0))
+
+    let mem_k = parse_macos_vm_stat(vm, 1048576u64, "total = 2.00M  used = 1024.00K  free = 1024.00K")
+    assert(near(mem_k.swap_used_pct, 50.0))
+
+    let mem_clamp = parse_macos_vm_stat(vm, 1048576u64, "total = 1.00G  used = 2.00G  free = 0.00G")
+    assert(near(mem_clamp.swap_used_pct, 100.0))
+
+    let mem_zero = parse_macos_vm_stat(vm, 1048576u64, "total = 0.00M  used = 128.00M  free = 0.00M")
+    assert(near(mem_zero.swap_used_pct, 0.0))
+
+    let mem_neg = parse_macos_vm_stat(vm, 1048576u64, "total = 1024.00M  used = -50.00M")
+    assert(near(mem_neg.swap_used_pct, 0.0))
+
+    let direct_clamp = macos_mem_from_pages(10u64, 0u64, 0u64, 0u64, 16384u64, 1048576u64, 100.0, 250.0)
+    assert(near(direct_clamp.swap_used_pct, 100.0))
+}

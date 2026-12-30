@@ -283,3 +283,52 @@ test "GET /v1/capsule over HTTP and pressure SSE emission over /v1/events work e
         let _ = std.sys.Fs.close(move c3) catch { _ => () }
     }
 }
+
+test "build_capsule_for enforces CAPSULE_MAX_BYTES even with heavily escaped top names" {
+    let st = cap_state()
+    let ts = 110u64 * T_NS_S
+    st.record_clock(ts)
+    st.registry.record("host_cpu_busy_pct", [], ts, 84.5) catch { _ => assert(false) }
+    st.registry.record("host_mem_free_pct", [], ts, 12.3) catch { _ => assert(false) }
+    st.registry.record("host_swap_used_pct", [], ts, 31.2) catch { _ => assert(false) }
+    st.registry.record("host_load_1m", [], ts, 3.7) catch { _ => assert(false) }
+    // Each 24-byte control-char name expands to 146 bytes as JSON (\u00xx), pushing 3 entries + base past 512 bytes.
+    let esc_a = "\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}\u{0001}"
+    let esc_b = "\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}\u{0002}"
+    let esc_c = "\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}\u{0003}"
+    st.alarms.push(Alarm { id: 1u64, name: esc_a, labels: [], gt: true, threshold: 1.0, firing: true })
+    st.alarms.push(Alarm { id: 2u64, name: esc_b, labels: [], gt: true, threshold: 1.0, firing: true })
+    st.alarms.push(Alarm { id: 3u64, name: esc_c, labels: [], gt: true, threshold: 1.0, firing: true })
+    let body = build_capsule_for(st, AuthPrincipal.owner_all_access())
+    assert(body.len() <= CAPSULE_MAX_BYTES)
+    assert(body.ends_with("]}"))
+    assert(!body.contains("\\u0003"))
+    let parsed = std.json.decode<std.json.Value>(body) catch { _ => { assert(false); return } }
+    assert(parsed is .Object)
+}
+
+test "read_response_bounded enforces exact cap and rejects oversize replies" {
+    provide { std.sys.Host } {
+        // 1. Exact-cap multi-chunk reply succeeds.
+        let (r1, w1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(w1, std.bytes.of_str("0123456789").view_of()) catch { _ => assert(false) }
+        let _ = std.sys.Fs.close(move w1) catch { _ => () }
+        let ok = read_response_bounded(r1, 10u64, 4u64)
+        let _ = std.sys.Fs.close(move r1) catch { _ => () }
+        assert(ok is .Some(s) && s == "0123456789")
+
+        // 2. One byte over cap fails closed to .None.
+        let (r2, w2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(w2, std.bytes.of_str("0123456789X").view_of()) catch { _ => assert(false) }
+        let _ = std.sys.Fs.close(move w2) catch { _ => () }
+        let over = read_response_bounded(r2, 10u64, 4u64)
+        let _ = std.sys.Fs.close(move r2) catch { _ => () }
+        assert(over is .None)
+
+        // 3. Zero chunk size fails closed.
+        let (r3, w3) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        let _ = std.sys.Fs.close(move w3) catch { _ => () }
+        assert(read_response_bounded(r3, 10u64, 0u64) is .None)
+        let _ = std.sys.Fs.close(move r3) catch { _ => () }
+    }
+}

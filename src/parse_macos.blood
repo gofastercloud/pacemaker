@@ -49,14 +49,38 @@ pub fn parse_macos_sysctl_batch(raw: str) -> ((f64, f64, f64), str) {
     (parse_macos_loadavg(load_line), swap_line)
 }
 
-/// Strips a trailing ASCII `.` or `:` from a numeric token (e.g. `vm_stat` page counts like `"12345."`).
+/// Strips a trailing ASCII `.`, `:`, or `%` from a numeric token (e.g. `vm_stat` page counts like `"12345."`).
 priv fn trim_num_punct(s: str) -> str {
     let t = s.trim()
-    if t.ends_with(".") || t.ends_with(":") || t.ends_with("M") || t.ends_with("%") {
+    if t.ends_with(".") || t.ends_with(":") || t.ends_with("%") {
         t[0..(t.len() - 1u64)].clone()
     } else {
         t
     }
+}
+
+/// Parses a `vm.swapusage` size token (e.g. `"2.00G"`, `"512.00M"`, `"1024.00K"`) into MiB.
+/// Returns `0.0` for malformed, negative, or non-finite values.
+priv fn parse_swap_mib(raw_tok: str) -> f64 {
+    let t = raw_tok.trim()
+    let scale: f64 = 1.0
+    let num = if t.ends_with("G") || t.ends_with("g") {
+        scale = 1024.0
+        t[0..(t.len() - 1u64)].clone()
+    } else if t.ends_with("M") || t.ends_with("m") {
+        t[0..(t.len() - 1u64)].clone()
+    } else if t.ends_with("K") || t.ends_with("k") {
+        scale = 1.0 / 1024.0
+        t[0..(t.len() - 1u64)].clone()
+    } else {
+        trim_num_punct(t)
+    }
+    let v = std.num.parse_f64(num) catch { _ => 0.0 }
+    if v < 0.0 || !is_finite_f64(v) {
+        return 0.0
+    }
+    let scaled = v * scale
+    if !is_finite_f64(scaled) { 0.0 } else { scaled }
 }
 
 /// Computes a `MemSummary` from macOS page counts using `vm_stat` semantics:
@@ -82,7 +106,18 @@ pub fn macos_mem_from_pages(
     } else {
         0.0
     }
-    let swap_pct = if swap_total > 0.0 { (swap_used * 100.0) / swap_total } else { 0.0 }
+    let clamped_used = if swap_used < 0.0 || !is_finite_f64(swap_used) {
+        0.0
+    } else if swap_total > 0.0 && swap_used > swap_total {
+        swap_total
+    } else {
+        swap_used
+    }
+    let swap_pct = if swap_total > 0.0 && is_finite_f64(swap_total) {
+        (clamped_used * 100.0) / swap_total
+    } else {
+        0.0
+    }
     MemSummary {
         total_mib: total_mem_bytes / (1024u64 * 1024u64),
         avail_mib: clamped_avail / (1024u64 * 1024u64),
@@ -132,15 +167,19 @@ pub fn parse_macos_vm_stat(vm_stat_raw: str, total_mem_bytes: u64, swap_raw: str
     }
 
     // Parse `vm.swapusage`: "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)"
+    // Handles G/M/K suffixes normalised to MiB and clamps `swap_used <= swap_total`.
     let swap_total = 0.0
     let swap_used = 0.0
     let sw_toks = split_ws(swap_raw)
     for i in 0..sw_toks.len() {
         if sw_toks[i] == "total" && (i + 2u64) < sw_toks.len() && sw_toks[i + 1u64] == "=" {
-            swap_total = std.num.parse_f64(trim_num_punct(sw_toks[i + 2u64])) catch { _ => 0.0 }
+            swap_total = parse_swap_mib(sw_toks[i + 2u64])
         } else if sw_toks[i] == "used" && (i + 2u64) < sw_toks.len() && sw_toks[i + 1u64] == "=" {
-            swap_used = std.num.parse_f64(trim_num_punct(sw_toks[i + 2u64])) catch { _ => 0.0 }
+            swap_used = parse_swap_mib(sw_toks[i + 2u64])
         }
+    }
+    if swap_used > swap_total {
+        swap_used = swap_total
     }
     macos_mem_from_pages(
         pages_free,
@@ -190,7 +229,12 @@ pub fn parse_du_sk_mib(raw: str) -> u64 {
     kib / 1024u64
 }
 
-/// Parses `ps -eo pid,pcpu,rss,comm` lines matching any prefix in `prefixes`.
+/// Public contract: parses legacy 4-column `ps -eo pid,pcpu,rss,comm` output, returning rows
+/// whose `comm` token contains any substring in `prefixes`.
+/// - Skips the header row (line 0) and any row with fewer than 4 whitespace-separated tokens or a non-numeric `pid`.
+/// - Returns `[]` immediately when `prefixes` is empty; malformed `pcpu`/`rss` default to `0.0`/`0`.
+/// - Retained for callers/tests expecting the 4-column fixture format (`src/pacemaker_tests.blood`);
+///   production probing uses `parse_ps_uid_and_filtered` (`ps -eo uid,pid,pcpu,rss,comm`) in `src/probe_platform.blood`.
 pub fn parse_ps_filtered(raw: str, prefixes: [str]) -> Vec<ProcStat> {
     if prefixes.len() == 0u64 {
         return []

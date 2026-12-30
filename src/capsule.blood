@@ -103,15 +103,28 @@ pub fn build_capsule_for(st: ApiState, p: AuthPrincipal) -> str {
     s.push(opt_vital_json("load", st.registry, "host_load_1m"))
     let series = st.registry.series_count()
     s.push(",\"alarms\":${firing},\"anoms\":${st.anomalies.len()},\"series\":${series},\"learn\":${st.learn.learning_enabled},\"top\":[")
-    let top = collect_top_series(st, p)
-    for i in 0..top.len() {
-        if i > 0u64 {
-            s.push(",")
+    if s.len() + 2u64 <= CAPSULE_MAX_BYTES {
+        let top = collect_top_series(st, p)
+        let added = 0u64
+        for i in 0..top.len() {
+            let enc = std.json.encode(top[i])
+            let sep = if added > 0u64 { "," } else { "" }
+            // Reserve 2 bytes for the closing `]}` so the capsule always stays valid JSON and <= CAPSULE_MAX_BYTES.
+            if s.len() + sep.len() + enc.len() + 2u64 <= CAPSULE_MAX_BYTES {
+                s.push(sep)
+                s.push(enc)
+                added += 1u64
+            }
         }
-        s.push(std.json.encode(top[i]))
+        s.push("]}")
+        return s
     }
-    s.push("]}")
-    s
+    let minimal = "{\"state\":\"${snap.state.as_str()}\",\"runway_s\":${runway},\"alarms\":${firing},\"anoms\":${st.anomalies.len()},\"series\":${series},\"learn\":${st.learn.learning_enabled},\"top\":[]}"
+    if minimal.len() <= CAPSULE_MAX_BYTES {
+        minimal
+    } else {
+        "{\"state\":\"${snap.state.as_str()}\",\"top\":[]}"
+    }
 }
 
 /// Builds the compact JSON situational digest using the state's owner principal.
