@@ -382,3 +382,48 @@ pub fn collect_platform_probes() -> PlatformSnapshot needs { std.sys.Fs, std.sys
     let therm_raw = run_cmd_stdout("pmset", ["-g", "therm"]) catch { _ => "" }
     PlatformSnapshot { gpu: parse_ioreg_gpu(gpu_raw), cgroup: .None, pressure: .Some(build_host_pressure(mp_raw, therm_raw)) }
 }
+
+/// Default TTL (10 seconds) for cached platform probes to avoid forking `ioreg`/`memory_pressure`/`pmset` every tick.
+pub const PLATFORM_PROBE_CACHE_TTL_NS: u64 = 10_000_000_000u64
+
+/// Caches the latest `PlatformSnapshot` for `ttl_ns` nanoseconds; refreshes on cold start, TTL expiry, or clock rollback.
+@derive(Eq, Show)
+pub struct PlatformProbeCache {
+    pub cached: Option<PlatformSnapshot>,
+    pub last_ts_ns: u64,
+    pub ttl_ns: u64,
+}
+
+/// Creates an empty `PlatformProbeCache` with the given TTL in nanoseconds.
+pub fn PlatformProbeCache.new(ttl_ns: u64) -> PlatformProbeCache {
+    PlatformProbeCache { cached: .None, last_ts_ns: 0u64, ttl_ns: ttl_ns }
+}
+
+/// Creates an empty `PlatformProbeCache` initialised with `PLATFORM_PROBE_CACHE_TTL_NS`.
+pub fn PlatformProbeCache.with_defaults() -> PlatformProbeCache {
+    PlatformProbeCache.new(PLATFORM_PROBE_CACHE_TTL_NS)
+}
+
+/// Returns `true` when the cache is empty, `now_ns` rolled back before `last_ts_ns`, or elapsed time reached `ttl_ns`.
+pub fn PlatformProbeCache.is_stale(cache: PlatformProbeCache, now_ns: u64) -> bool {
+    if cache.cached is .None || now_ns < cache.last_ts_ns {
+        return true
+    }
+    (now_ns - cache.last_ts_ns) >= cache.ttl_ns
+}
+
+/// Returns the cached `PlatformSnapshot` when fresh, or calls `collect_platform_probes()` and updates the cache.
+pub fn PlatformProbeCache.get_or_refresh(
+    mut cache: PlatformProbeCache,
+    now_ns: u64,
+) -> PlatformSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !cache.is_stale(now_ns) {
+        if cache.cached is .Some(snap) {
+            return snap.clone()
+        }
+    }
+    let fresh = collect_platform_probes()
+    cache.cached = .Some(fresh.clone())
+    cache.last_ts_ns = now_ns
+    fresh
+}

@@ -304,6 +304,8 @@ pub fn read_ingest_frame_bounded(
     let nb = try { std.sys.Net.set_nonblocking(fd, true)? }
     if nb is .Err(e) { return .Error { reason: "set_nonblocking failed: ${e}" } }
     let st = FrameReadState { buf: "", polls: 0u64 }
+    let buf_cap = if max_bytes < INGEST_SOCK_MAX_FRAME_BYTES { max_bytes } else { INGEST_SOCK_MAX_FRAME_BYTES }
+    let chunk = std.bytes.Bytes.with_capacity(buf_cap)
     let start_ns = std.sys.Clock.now()
     while true {
         let now_ns = std.sys.Clock.now()
@@ -311,8 +313,9 @@ pub fn read_ingest_frame_bounded(
         if elapsed_ns >= deadline_ns { return .Timeout }
         let rem = max_bytes - st.buf.len()
         if rem == 0u64 { return .TooLarge }
-        let chunk = std.bytes.Bytes.with_capacity(rem)
-        let res = try { std.sys.Net.recv_upto(fd, mut chunk, rem)? }
+        let want = if rem < buf_cap { rem } else { buf_cap }
+        chunk.clear()
+        let res = try { std.sys.Net.recv_upto(fd, mut chunk, want)? }
         let ev = match res {
             .Ok(n) => if n == 0u64 { ReadStep.Eof } else { ReadStep.Bytes { data: std.text.from_utf8_lossy(chunk.view_of()) } },
             .Err(e) => if e.kind is .WouldBlock { ReadStep.WouldBlock } else { ReadStep.Failed { reason: "${e}" } },

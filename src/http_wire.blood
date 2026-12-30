@@ -83,7 +83,8 @@ pub fn HeadReaderState.step(mut st: HeadReaderState, ev: ReadStep, elapsed_ns: u
     }
 }
 
-priv fn backoff_for_deadline(elapsed_ns: u64, deadline_ns: u64) needs { std.sys.Clock } {
+/// Sleeps up to `METRICS_POLL_BACKOFF_NS`, clamped so the wait never exceeds `deadline_ns`.
+pub fn backoff_for_deadline(elapsed_ns: u64, deadline_ns: u64) needs { std.sys.Clock } {
     if elapsed_ns >= deadline_ns { return }
     let rem_ns = deadline_ns - elapsed_ns
     let step_ns = if rem_ns < METRICS_POLL_BACKOFF_NS { rem_ns } else { METRICS_POLL_BACKOFF_NS }
@@ -105,13 +106,16 @@ pub fn recv_http_head_fd(
     max_polls: u64,
 ) -> ReadHeadResult needs { std.sys.Net, std.sys.Clock } {
     let st = HeadReaderState.new(max_bytes, max_polls)
+    let buf_cap = if max_bytes < METRICS_MAX_HEADER_BYTES { max_bytes } else { METRICS_MAX_HEADER_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(buf_cap)
     let start_ns = std.sys.Clock.now()
     while true {
         if elapsed_since(start_ns) >= deadline_ns { return .Timeout }
         let rem = max_bytes - st.acc.len()
         if rem == 0u64 { return .TooLarge }
-        let buf = std.bytes.Bytes.with_capacity(rem)
-        let res = try { std.sys.Net.recv_upto(fd, mut buf, rem)? }
+        let want = if rem < buf_cap { rem } else { buf_cap }
+        buf.clear()
+        let res = try { std.sys.Net.recv_upto(fd, mut buf, want)? }
         let ev = match res {
             .Ok(n) => if n == 0u64 { ReadStep.Eof } else { ReadStep.Bytes { data: std.text.from_utf8_lossy(buf.view_of()) } },
             .Err(e) => if e.kind is .WouldBlock { ReadStep.WouldBlock } else { ReadStep.Failed { reason: "${e}" } },

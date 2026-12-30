@@ -223,14 +223,18 @@ pub fn api_read_request(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64, max_pol
     let head_end: Option<u64> = .None
     let content_len = 0u64
     let polls = 0u64
+    let buf_cap = if max_bytes < METRICS_MAX_HEADER_BYTES { max_bytes } else { METRICS_MAX_HEADER_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(buf_cap)
     let start_ns = std.sys.Clock.now()
     while true {
         let now_ns = std.sys.Clock.now()
         let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
         if elapsed_ns >= deadline_ns { return .Timeout }
         if raw.len() >= max_bytes { return .TooLarge }
-        let buf = std.bytes.Bytes.with_capacity(max_bytes - raw.len())
-        let res = try { std.sys.Net.recv_upto(fd, mut buf, max_bytes - raw.len())? }
+        let rem = max_bytes - raw.len()
+        let want = if rem < buf_cap { rem } else { buf_cap }
+        buf.clear()
+        let res = try { std.sys.Net.recv_upto(fd, mut buf, want)? }
         match res {
             .Ok(0u64) => return if head_end is .Some(he) && raw.len() >= he && (raw.len() - he) >= content_len {
                 .Complete { raw: raw, head_end: he, content_length: content_len }

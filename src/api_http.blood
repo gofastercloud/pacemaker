@@ -188,6 +188,11 @@ fn serve_sse_conn(
     }
 }
 
+/// Returns `true` when `method` and `status` represent a successful state-mutating request.
+pub fn is_mutating_response(method: str, status: u16) -> bool {
+    status < 400u16 && method != "GET" && method != "HEAD"
+}
+
 fn serve_conn_with_guard(
     mut st: ApiState,
     mut srv: ApiServer,
@@ -195,38 +200,40 @@ fn serve_conn_with_guard(
     is_http: bool,
     expected_port: Option<u16>,
     peer_uid: Option<u32>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
     if is_http && expected_port is .None {
         send_resp_and_close(move fd, auth_err_resp(403u16, "loopback port unavailable"))
-        return
+        return false
     }
     let read_res = api_read_request(fd, API_MAX_REQUEST, METRICS_READ_DEADLINE_NS, METRICS_READ_MAX_POLLS)
+    let mutated = false
     let resp = match read_res {
         .Complete { raw, head_end, content_length } => {
             let head_bytes = raw.view_of()[0u64..(head_end - 4u64)]
             let .Some((method, target, _cl)) = parse_head_meta(head_bytes) else {
                 send_resp_and_close(move fd, auth_err_resp(400u16, "bad request"))
-                return
+                return false
             }
             let path = target.split("?")[0].clone()
             if is_http {
                 if check_loopback_csrf(head_bytes, method, path, expected_port) is .Some(reason) {
                     send_resp_and_close(move fd, auth_err_resp(403u16, reason))
-                    return
+                    return false
                 }
             }
             let (p_opt, a_status, a_err) = resolve_conn_principal(mut st, head_bytes, method, path, is_http, peer_uid)
             let .Some(principal) = p_opt else {
                 send_resp_and_close(move fd, auth_err_resp(a_status, a_err))
-                return
+                return false
             }
             if method == "GET" && path == "/v1/events" {
                 serve_sse_conn(mut st, mut srv, move fd, target, principal)
-                return
+                return false
             }
             let body = std.text.from_utf8_lossy(raw.view_of()[head_end..(head_end + content_length)])
             let api_resp = handle_request_authed(mut st, method, target, body, principal)
+            mutated = is_mutating_response(method, api_resp.status)
             if method == "GET" && path == "/metrics" && api_resp.status == 200u16 {
                 format_http_response_with_type(api_resp, PROMETHEUS_CONTENT_TYPE)
             } else {
@@ -235,10 +242,11 @@ fn serve_conn_with_guard(
         }
         .TooLarge => auth_err_resp(413u16, "request too large"),
         .BadRequest => auth_err_resp(400u16, "bad request"),
-        .Timeout => { close_quiet(move fd); return },
-        .Closed => { close_quiet(move fd); return },
+        .Timeout => { close_quiet(move fd); return false },
+        .Closed => { close_quiet(move fd); return false },
     }
     send_resp_and_close(move fd, resp)
+    mutated
 }
 
 /// Reads one loopback HTTP request from `fd` enforcing Host/Origin/Sec-Fetch-Site CSRF and Bearer auth checks.
@@ -248,28 +256,31 @@ pub fn serve_http_conn(
     move fd: std.os.Fd,
     expected_port: Option<u16>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    serve_conn_with_guard(mut st, mut srv, move fd, true, expected_port, .None)
+    let _ = serve_conn_with_guard(mut st, mut srv, move fd, true, expected_port, .None)
 }
 
 /// Reads one request from `fd` (UDS transport), routes it, replies, closes (SSE `GET /v1/events` is retained in `srv.sse`).
 pub fn serve_conn(mut st: ApiState, mut srv: ApiServer, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    serve_conn_with_guard(mut st, mut srv, move fd, false, .None, .None)
+    let _ = serve_conn_with_guard(mut st, mut srv, move fd, false, .None, .None)
 }
 
-fn accept_some(
+/// Accepts up to 8 pending connections on raw listener `raw` (same-UID checked on UDS; CSRF-guarded on HTTP).
+/// Returns `true` when at least one accepted connection completed a mutating response.
+pub fn accept_some(
     mut st: ApiState,
     mut srv: ApiServer,
     raw: i32,
     check_uid: Option<u32>,
     is_http: bool,
     expected_port: Option<u16>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let listener = std.os.from_raw(raw)
+    let mutated = false
     for _i in 0..8u64 {
         let c = std.sys.Net.accept_nonblocking(listener) catch {
             _ => {
                 let _ = std.os.into_raw(move listener)
-                return
+                return mutated
             }
         }
         let peer_uid_opt: Option<u32> = .None
@@ -290,20 +301,23 @@ fn accept_some(
             }
             peer_uid_opt = .Some(peer.uid())
         }
-        serve_conn_with_guard(mut st, mut srv, c, is_http, expected_port, peer_uid_opt)
+        if serve_conn_with_guard(mut st, mut srv, c, is_http, expected_port, peer_uid_opt) {
+            mutated = true
+        }
     }
     let _ = std.os.into_raw(move listener)
+    mutated
 }
 
 /// One non-blocking service cycle that accepts pending clients (same-UID only on UDS; CSRF-guarded on HTTP) then pushes SSE events.
 pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     st.record_clock(std.sys.Clock.now())
     if srv.uds >= 0 {
-        accept_some(mut st, mut srv, srv.uds, .Some(my_uid), false, .None)
+        let _ = accept_some(mut st, mut srv, srv.uds, .Some(my_uid), false, .None)
     }
     if srv.http >= 0 {
         let expected_port = listener_local_port(srv.http)
-        accept_some(mut st, mut srv, srv.http, .None, true, expected_port)
+        let _ = accept_some(mut st, mut srv, srv.http, .None, true, expected_port)
     }
     let evs = collect_events(mut st)
     if evs.is_empty() {

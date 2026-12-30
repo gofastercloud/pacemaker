@@ -391,3 +391,58 @@ test "SystemProbe proc_capacity enforces scope parity on live host" {
         }
     }
 }
+
+test "PlatformProbeCache.is_stale handles cold start, TTL expiry, and clock rollback" {
+    let cache = PlatformProbeCache.new(5_000_000_000u64)
+    assert(cache.is_stale(0u64) && cache.is_stale(1_000u64))
+    let defaults = PlatformProbeCache.with_defaults()
+    assert(defaults.ttl_ns == PLATFORM_PROBE_CACHE_TTL_NS && defaults.is_stale(100u64))
+    assert(PLATFORM_PROBE_CACHE_TTL_NS >= 5_000_000_000u64 && PLATFORM_PROBE_CACHE_TTL_NS <= 10_000_000_000u64)
+    cache.cached = .Some(PlatformSnapshot { gpu: .None, cgroup: .None, pressure: .None })
+    cache.last_ts_ns = 10_000_000_000u64
+    // Clock rollback before last_ts_ns must force a refresh.
+    assert(cache.is_stale(9_999_999_999u64))
+    // Fresh inside [last_ts_ns, last_ts_ns + ttl_ns).
+    assert(!cache.is_stale(10_000_000_000u64))
+    assert(!cache.is_stale(14_999_999_999u64))
+    // Stale at exact TTL boundary and beyond.
+    assert(cache.is_stale(15_000_000_000u64))
+    assert(cache.is_stale(20_000_000_000u64))
+}
+
+test "PlatformProbeCache.get_or_refresh returns cached snapshot when fresh and refreshes on expiry or rollback" {
+    provide { std.sys.Host } {
+        let sentinel = PlatformSnapshot {
+            gpu: .Some(GpuStat {
+                model: "sentinel-gpu",
+                device_util_pct: 1.0,
+                renderer_util_pct: 2.0,
+                tiler_util_pct: 3.0,
+                in_use_sys_mem_bytes: 0u64,
+                alloc_sys_mem_bytes: 0u64,
+                allocated_pb_bytes: 0u64,
+                tiled_scene_bytes: 0u64,
+                split_scene_count: 0u64,
+                recovery_count: 0u64,
+            }),
+            cgroup: .None,
+            pressure: .None,
+        }
+        let cache = PlatformProbeCache.new(5_000u64)
+        let cold = cache.get_or_refresh(1_000u64)
+        assert(cache.cached is .Some(_) && cache.last_ts_ns == 1_000u64)
+        assert(!(cold.gpu is .Some(g) && g.model == "sentinel-gpu"))
+
+        cache.cached = .Some(sentinel.clone())
+        cache.last_ts_ns = 1_000u64
+        let hit = cache.get_or_refresh(5_999u64)
+        assert(hit.gpu is .Some(hg) && hg.model == "sentinel-gpu" && cache.last_ts_ns == 1_000u64)
+
+        let expired = cache.get_or_refresh(6_000u64)
+        assert(cache.last_ts_ns == 6_000u64 && !(expired.gpu is .Some(eg) && eg.model == "sentinel-gpu"))
+
+        cache.cached = .Some(sentinel.clone())
+        let rolled_back = cache.get_or_refresh(5_999u64)
+        assert(cache.last_ts_ns == 5_999u64 && !(rolled_back.gpu is .Some(rg) && rg.model == "sentinel-gpu"))
+    }
+}
