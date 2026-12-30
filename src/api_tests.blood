@@ -406,3 +406,70 @@ test "GET /metrics serves Prometheus 0.0.4 exposition Content-Type header" {
         let _ = std.sys.Fs.close(move c2) catch { _ => () }
     }
 }
+
+test "handle_request_authed fails closed on unguarded /v1/* routes" {
+    let st = new_state()
+    let anon = AuthPrincipal.anonymous()
+    let scoped_ro = AuthPrincipal { authenticated: true, all_access: false, can_read: true, can_write: false, namespaces: ["alpha"], is_owner_uds: false }
+    let scoped_rw = AuthPrincipal { authenticated: true, all_access: false, can_read: true, can_write: true, namespaces: ["alpha"], is_owner_uds: false }
+    let scoped_wo = AuthPrincipal { authenticated: true, all_access: false, can_read: false, can_write: true, namespaces: ["alpha"], is_owner_uds: false }
+    let loop_ro = AuthPrincipal.loopback_default_read()
+    let owner = AuthPrincipal.owner_all_access()
+
+    assert(handle_request_authed(mut st, "GET", "/v1/status", "", anon).status == 401u16)
+    assert(handle_request_authed(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=1", anon).status == 401u16)
+    assert(handle_request_authed(mut st, "DELETE", "/v1/alarms/1", "", anon).status == 401u16)
+    assert(st.ingest.auth.denied.missing_auth == 3u64)
+
+    let gets = ["/v1/status", "/v1/anomalies", "/v1/learning", "/v1/subscriptions", "/v1/alarms", "/v1/alarms/rules", "/v1/snooze"]
+    let posts = [("/v1/alarms", "name=cpu&op=gt&threshold=1"), ("/v1/subscriptions", "name=cpu"), ("/v1/learning", "secs=60"), ("/v1/alarms/rules", "name=r&c0=cpu,gt,1"), ("/v1/snooze", "fingerprint=x&ttl_s=60")]
+    let dels = ["/v1/alarms/1", "/v1/subscriptions/1", "/v1/alarms/rules/1", "/v1/snooze/x"]
+    let scoped = [scoped_ro.clone(), scoped_rw, scoped_wo]
+    let expected_ws = 0u64
+    for s in 0..scoped.len() {
+        for i in 0..gets.len() {
+            assert(handle_request_authed(mut st, "GET", gets[i], "", scoped[s]).status == 403u16)
+            expected_ws += 1u64
+        }
+        for i in 0..posts.len() {
+            assert(handle_request_authed(mut st, "POST", posts[i].0, posts[i].1, scoped[s]).status == 403u16)
+            expected_ws += 1u64
+        }
+        for i in 0..dels.len() {
+            assert(handle_request_authed(mut st, "DELETE", dels[i], "", scoped[s]).status == 403u16)
+            expected_ws += 1u64
+        }
+    }
+    assert(st.alarms.len() == 0u64 && st.subs.len() == 0u64 && st.adv.rules.len() == 0u64)
+    assert(st.ingest.auth.denied.wrong_scope == expected_ws)
+
+    assert(handle_request_authed(mut st, "GET", "/v1/status", "", loop_ro).status == 200u16)
+    assert(handle_request_authed(mut st, "GET", "/v1/alarms", "", loop_ro).status == 200u16)
+    assert(handle_request_authed(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=1", loop_ro).status == 403u16)
+    assert(handle_request_authed(mut st, "DELETE", "/v1/alarms/1", "", loop_ro).status == 403u16)
+    assert(st.ingest.auth.denied.wrong_scope == expected_ws + 2u64)
+
+    assert(handle_request_authed(mut st, "GET", "/v1/status", "", owner).status == 200u16)
+    assert(handle_request_authed(mut st, "POST", "/v1/alarms", "name=cpu&op=gt&threshold=1", owner).status == 201u16)
+    assert(handle_request_authed(mut st, "GET", "/healthz", "", scoped_ro).status == 200u16)
+}
+
+test "read_ingest_frame_bounded backs off on WouldBlock bounded by deadline" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let (w1, r1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        let res1 = read_ingest_frame_bounded(r1, 256u64, INGEST_SOCK_READ_DEADLINE_NS, INGEST_SOCK_MAX_READ_POLLS)
+        let _ = std.sys.Fs.close(move w1) catch { _ => () }
+        let _ = std.sys.Fs.close(move r1) catch { _ => () }
+        assert(res1 == .Timeout)
+        assert(std.sys.Clock.Test.reading() == INGEST_SOCK_READ_DEADLINE_NS)
+
+        std.sys.Clock.Test.reset()
+        let (w2, r2) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        let res2 = read_ingest_frame_bounded(r2, 256u64, 700_000u64, INGEST_SOCK_MAX_READ_POLLS)
+        let _ = std.sys.Fs.close(move w2) catch { _ => () }
+        let _ = std.sys.Fs.close(move r2) catch { _ => () }
+        assert(res2 == .Timeout)
+        assert(std.sys.Clock.Test.reading() == 700_000u64)
+    }
+}

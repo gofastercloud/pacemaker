@@ -321,6 +321,7 @@ pub fn read_ingest_frame_bounded(
         let after_elapsed = if after_ns >= start_ns { after_ns - start_ns } else { 0u64 }
         let done = step_frame_buf(mut st, ev, max_bytes, max_polls, after_elapsed, deadline_ns)
         if done is .Some(r) { return r }
+        if ev is .WouldBlock { backoff_for_deadline(after_elapsed, deadline_ns) }
     }
     .Timeout
 }

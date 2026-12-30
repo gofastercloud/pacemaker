@@ -153,8 +153,17 @@ fn metrics_json_for(reg: MetricRegistry, p: AuthPrincipal, ns_filter: Option<str
     s
 }
 
+fn authorize_all_access_route(mut denied: AuthDeniedCounters, p: AuthPrincipal, is_read: bool) -> AuthDecision {
+    if !p.authenticated { return deny_dec(mut denied, AUTH_DENY_MISSING, 401u16, "authentication required", "") }
+    if !p.all_access { return deny_dec(mut denied, AUTH_DENY_WRONG_SCOPE, 403u16, "all-access scope required", "") }
+    if is_read && !p.can_read { return deny_dec(mut denied, AUTH_DENY_WRONG_SCOPE, 403u16, "read scope required", "") }
+    if !is_read && !p.can_write { return deny_dec(mut denied, AUTH_DENY_WRONG_SCOPE, 403u16, "write scope required", "") }
+    allow_dec("")
+}
+
 /// Authenticated router enforcing namespace isolation, scope checks, and `?namespace=` filtering
-/// on `POST /v1/ingest`, `GET /v1/metrics`, `GET /v1/query`, and `GET /metrics`.
+/// on `POST /v1/ingest`, `GET /v1/metrics`, `GET /v1/query`, `GET /v1/capsule`, and `GET /metrics`,
+/// and failing closed (requiring `all_access` plus read/write scope) on all other `/v1/*` routes.
 pub fn handle_request_authed(mut st: ApiState, method: str, target: str, body: str, p: AuthPrincipal) -> ApiResponse {
     let pq = target.split("?")
     let path = pq[0].clone()
@@ -183,6 +192,10 @@ pub fn handle_request_authed(mut st: ApiState, method: str, target: str, body: s
         let dec = authorize_read_ns(mut st.ingest.auth.denied, p, ns_f)
         if !dec.ok { return err_reply(dec.status, dec.error) }
         return reply(200u16, st.ingest.render_prometheus_for(p, ns_f))
+    }
+    if path.starts_with("/v1/") {
+        let dec = authorize_all_access_route(mut st.ingest.auth.denied, p, method == "GET")
+        if !dec.ok { return err_reply(dec.status, dec.error) }
     }
     handle_request(mut st, method, target, body)
 }
