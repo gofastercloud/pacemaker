@@ -1,8 +1,8 @@
 # Telltale Architecture
 
-**Telltale** (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is a standalone Blood-native (`0.0.26+`) system monitor, bounded metric registry, statistical anomaly detector, lightweight WebUI, and local observability daemon for macOS and Linux. It has **zero third-party dependencies** and **zero external orchestrator coupling**.
+**Telltale** (`telltale.bordersquirrel.io`, `gofastercloud/telltale`) is a standalone Blood-native (`0.0.27+`) system monitor, bounded metric registry, statistical anomaly detector, lightweight WebUI, and local observability daemon for macOS and Linux. It has **zero third-party dependencies** and **zero external orchestrator coupling**.
 
-Authoritative manifests: [`package.blood`](package.blood) (`bordersquirrel_telltale`, version `0.1.0`, toolchain `0.0.26`, legacy entrypoint `entry: "pacemaker.main"`), [`package.lock`](package.lock) (first-party BLAKE3-pinned `mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc`). Read-only OS probe FFI symbols: `statvfs`, `sysctlbyname`, `mach_host_self`, `host_statistics64`, `getloadavg`.
+Authoritative manifests: [`package.blood`](package.blood) (`bordersquirrel_telltale`, version `0.1.0`, toolchain `0.0.27`, legacy entrypoint `entry: "pacemaker.main"`), [`package.lock`](package.lock) (first-party BLAKE3-pinned `mcp`, `mcp.stdio`, `toml`, and transitive `jsonrpc`). Read-only OS probe FFI symbols: `statvfs`, `sysctlbyname`, `mach_host_self`, `host_statistics64`, `getloadavg`.
 
 > **Historical naming note:** Internal Blood modules still declare `namespace pacemaker` and `package.blood` keeps `entry: "pacemaker.main"` as compatibility identifiers. All public CLI, API, metric, WebUI, and environment surfaces use `telltale` / `TELLTALE_*`.
 

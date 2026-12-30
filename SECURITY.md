@@ -4,7 +4,7 @@
 
 ## Capability, FFI & Dependency Surface
 
-Declared in [`package.blood`](package.blood) (toolchain Blood `0.0.26+`, package `bordersquirrel_telltale`, version `0.1.0`, legacy compatibility entrypoint `entry: "pacemaker.main"`):
+Declared in [`package.blood`](package.blood) (toolchain Blood `0.0.27+`, package `bordersquirrel_telltale`, version `0.1.0`, legacy compatibility entrypoint `entry: "pacemaker.main"`):
 
 - **Capabilities (`caps` / `test_caps`):** `.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Stdio`
 - **Read-only OS probe FFI (`ffi.symbols`):** `statvfs`, `sysctlbyname`, `mach_host_self`, `host_statistics64`, `getloadavg` — owner-approved read-only kernel queries replacing shell subprocess forks where available.
