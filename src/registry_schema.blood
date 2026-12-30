@@ -52,22 +52,27 @@ pub fn validate_label_key(key: str) -> bool {
 
 /// Escapes a label value: `\` -> `\\`, `"` -> `\"`, newline -> `\n`, carriage return -> `\r`.
 pub fn escape_label_value(v: str) -> str {
-    let out = ""
-    for i in 0..v.len() {
-        let b = v.byte(i)
+    let bs = std.bytes.of_str(v)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
         if b == 92u8 {
-            out.push("\\\\")
+            out.push_byte(92u8)
+            out.push_byte(92u8)
         } else if b == 34u8 {
-            out.push("\\\"")
+            out.push_byte(92u8)
+            out.push_byte(34u8)
         } else if b == 10u8 {
-            out.push("\\n")
+            out.push_byte(92u8)
+            out.push_byte(110u8)
         } else if b == 13u8 {
-            out.push("\\r")
+            out.push_byte(92u8)
+            out.push_byte(114u8)
         } else {
-            out.push(v[i..(i + 1u64)])
+            out.push_byte(b)
         }
     }
-    out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Returns labels sorted by key (stable insertion sort).

@@ -122,10 +122,22 @@ pub fn is_allowed_loopback_host(authority: str, expected_port: u16) -> bool {
     parse_strict_port(parts[1].clone()) == .Some(expected_port)
 }
 
+fn has_ascii_prefix_ci(bs: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if bs.len() < p.len() { return false }
+    for i in 0..p.len() {
+        let b = if bs[i] >= 65u8 && bs[i] <= 90u8 { bs[i] + 32u8 } else { bs[i] }
+        let pb = if p[i] >= 65u8 && p[i] <= 90u8 { p[i] + 32u8 } else { p[i] }
+        if b != pb { return false }
+    }
+    true
+}
+
 /// Checks whether an HTTP `Origin` header matches `http://` loopback on `expected_port`.
 pub fn is_allowed_loopback_origin(origin: str, expected_port: u16) -> bool {
-    if expected_port == 0u16 || origin.len() <= 7u64 || origin[0u64..7u64].lower() != "http://" { return false }
-    is_allowed_loopback_host(origin[7u64..origin.len()].clone(), expected_port)
+    let bs = std.bytes.of_str(origin)
+    if expected_port == 0u16 || bs.len() <= 7u64 || !has_ascii_prefix_ci(bs.view_of(), "http://") { return false }
+    is_allowed_loopback_host(std.text.from_utf8_lossy(bs.view_of()[7u64..bs.len()]), expected_port)
 }
 
 /// Validates loopback `Host`, `Origin`, and `Sec-Fetch-Site` headers; returns `.Some(reason)` to reject with 403.

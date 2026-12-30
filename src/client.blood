@@ -43,12 +43,13 @@ priv fn req_delete(target: str) -> ClientRequest {
 
 /// A value is safe in the form-encoded API when it has no separators, whitespace or escapes.
 pub fn client_value_ok(v: str) -> bool {
-    if v.is_empty() {
+    let bs = std.bytes.of_str(v)
+    if bs.is_empty() {
         return false
     }
-    for i in 0..v.len() {
-        let c = v[i..i + 1u64]
-        if c == "&" || c == "=" || c == "?" || c == "%" || c == "+" || c == " " || c == "\n" || c == "\r" || c == "\t" || c == "#" || c == "/" {
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 38u8 || b == 61u8 || b == 63u8 || b == 37u8 || b == 43u8 || b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 35u8 || b == 47u8 {
             return false
         }
     }

@@ -166,8 +166,9 @@ pub fn parse_auth_header_digest(head_bytes: [u8]) -> AuthHeaderState {
         found = .Some(val.trim().clone())
     }
     let .Some(raw) = found else { return .Missing }
-    if raw.len() <= 7u64 || raw[0u64..7u64].lower() != "bearer " { return .Malformed }
-    let cred = raw[7u64..raw.len()].trim()
+    let rbs = std.bytes.of_str(raw)
+    if rbs.len() <= 7u64 || !has_ascii_prefix_ci(rbs.view_of(), "bearer ") { return .Malformed }
+    let cred = std.text.from_utf8_lossy(rbs.view_of()[7u64..rbs.len()]).trim()
     if cred.is_empty() || has_ascii_ws(cred) { return .Malformed }
     .HasCredential { digest_hex: sha256_hex(cred) }
 }
@@ -232,18 +233,18 @@ pub fn target_query_param(target: str, key: str) -> Option<str> {
 pub fn extract_json_name_field(ev: str) -> Option<str> {
     let parts = ev.split("\"name\":\"")
     if parts.len() < 2u64 { return .None }
-    let rest = parts[1]
-    let out = ""
+    let bs = std.bytes.of_str(parts[1])
+    let out = std.bytes.Bytes.with_capacity(bs.len())
     let i = 0u64
-    while i < rest.len() {
-        let b = rest.byte(i)
-        if b == 92u8 && i + 1u64 < rest.len() {
-            out.push(rest[i + 1u64..i + 2u64])
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 92u8 && i + 1u64 < bs.len() {
+            out.push_byte(bs[i + 1u64])
             i += 2u64
             continue
         }
-        if b == 34u8 { return .Some(out) }
-        out.push(rest[i..i + 1u64])
+        if b == 34u8 { return .Some(std.text.from_utf8_lossy(out.view_of())) }
+        out.push_byte(b)
         i += 1u64
     }
     .None

@@ -14,8 +14,12 @@ pub struct FileConfig {
 fn bad(reason: str) -> TelltaleError { .InvalidConfig { reason: reason.clone() } }
 
 fn index_of(s: str, needle: str) -> Option<u64> {
-    for i in 0..s.len() {
-        if s[i..i + 1u64] == needle { return .Some(i) }
+    let bs = std.bytes.of_str(s)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() != 1u64 { return .None }
+    let target = nb[0]
+    for i in 0..bs.len() {
+        if bs[i] == target { return .Some(i) }
     }
     .None
 }

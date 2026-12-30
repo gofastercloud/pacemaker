@@ -298,31 +298,32 @@ pub fn plan_tool(tool: str, args_raw: str) -> Vec<(str, ClientRequest)> fails { 
 
 /// Returns the byte index of the closing `]` or `}` matching `s[0]`, or `0` if invalid/not bracketed.
 priv fn matching_close(s: str) -> u64 {
-    if s.is_empty() {
+    let bs = std.bytes.of_str(s)
+    if bs.is_empty() {
         return 0u64
     }
-    let open = s[0..1u64]
-    if open != "[" && open != "{" {
+    let open = bs[0]
+    if open != 91u8 && open != 123u8 {
         return 0u64
     }
     let depth = 0u64
     let in_str = false
     let esc = false
-    for i in 0..s.len() {
-        let ch = s[i..i + 1u64]
+    for i in 0..bs.len() {
+        let b = bs[i]
         if in_str {
             if esc {
                 esc = false
-            } else if ch == "\\" {
+            } else if b == 92u8 {
                 esc = true
-            } else if ch == "\"" {
+            } else if b == 34u8 {
                 in_str = false
             }
-        } else if ch == "\"" {
+        } else if b == 34u8 {
             in_str = true
-        } else if ch == "[" || ch == "{" {
+        } else if b == 91u8 || b == 123u8 {
             depth += 1u64
-        } else if ch == "]" || ch == "}" {
+        } else if b == 93u8 || b == 125u8 {
             if depth == 0u64 {
                 return 0u64
             }

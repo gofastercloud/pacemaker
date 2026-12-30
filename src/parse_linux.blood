@@ -4,21 +4,22 @@ namespace telltale
 /// Splits `s` on ASCII whitespace into non-empty tokens.
 pub fn split_ws(s: str) -> Vec<str> {
     let out = Vec.new<str>()
-    let cur = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let bs = std.bytes.of_str(s)
+    let cur = std.bytes.Bytes.new()
+    for i in 0..bs.len() {
+        let b = bs[i]
         let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
         if is_ws {
-            if !cur.is_empty() {
-                out.push(cur.clone())
-                cur = ""
+            if cur.len() > 0u64 {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur = std.bytes.Bytes.new()
             }
         } else {
-            cur.push(s[i..(i + 1u64)])
+            cur.push_byte(b)
         }
     }
-    if !cur.is_empty() {
-        out.push(cur)
+    if cur.len() > 0u64 {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
     }
     out
 }
