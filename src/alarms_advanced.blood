@@ -136,13 +136,20 @@ fn rule_hit(reg: MetricRegistry, r: AdvRule) -> bool {
     r.combine_and
 }
 
-/// Stable fingerprint of a rule (name + sorted-by-order series names); used as the snooze key.
-pub fn rule_fingerprint(name: str, conds: Vec<AdvCond>) -> str {
-    let series = ""
+/// Stable fingerprint of a rule (name, combine mode, `for_s`, and each condition's name, op,
+/// threshold, horizon_s, and labels); used as the snooze key.
+pub fn rule_fingerprint(name: str, conds: Vec<AdvCond>, combine_and: bool, for_s: u64) -> str {
+    let spec = "${if combine_and { "and" } else { "or" }}|${for_s}|${conds.len()}|"
     for i in 0..conds.len() {
-        series.push("${conds[i].name},")
+        let c = conds[i]
+        spec.push("${c.name.len()}:${c.name}|${c.op.len()}:${c.op}|${c.threshold}|${c.horizon_s}|${c.labels.len()}:")
+        for j in 0..c.labels.len() {
+            let l = c.labels[j]
+            spec.push("${l.key.len()}:${l.key}=${l.value.len()}:${l.value};")
+        }
+        spec.push(",")
     }
-    alarm_fingerprint(name, series, "fired")
+    alarm_fingerprint(name, spec, "fired")
 }
 
 /// Newest point timestamp across all rule series (0 when no data).
@@ -172,7 +179,7 @@ pub fn AdvEngine.add_rule(mut e: AdvEngine, id: u64, name: str, conds: Vec<AdvCo
             return .None
         }
     }
-    let fp = rule_fingerprint(name, conds)
+    let fp = rule_fingerprint(name, conds, combine_and, for_s)
     e.rules.push(AdvRule {
         id: id, name: name.clone(), conds: conds.clone(), combine_and: combine_and, for_s: for_s,
         firing: false, pending: false, pending_since_ns: 0u64, fingerprint: fp,
@@ -260,7 +267,7 @@ pub fn AdvEngine.evaluate(mut e: AdvEngine, reg: MetricRegistry, now_ns: u64) ->
         let since = if r.pending { r.pending_since_ns } else { now_ns }
         e.rules[i].pending = true
         e.rules[i].pending_since_ns = since
-        let sustained = now_ns - since >= r.for_s * NS_PER_S
+        let sustained = now_ns >= since && (now_ns - since) >= r.for_s * NS_PER_S
         if !r.firing && sustained && !e.is_snoozed(r.fingerprint, now_ns) {
             e.rules[i].firing = true
             out.push(adv_event("fired", r, now_ns))

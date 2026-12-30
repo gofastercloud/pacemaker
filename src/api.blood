@@ -376,7 +376,9 @@ pub fn collect_events(mut st: ApiState) -> Vec<str> {
             out.push("{\"type\":\"${kind}\",\"alarm\":${a.id},\"name\":${std.json.encode(a.name)},\"value\":${v},\"threshold\":${a.threshold}}")
         }
     }
-    let adv_evs = st.adv.evaluate(st.registry, st.adv.latest_ts(st.registry))
+    let latest = st.adv.latest_ts(st.registry)
+    let eval_ts = if st.now_ns > latest { st.now_ns } else { latest }
+    let adv_evs = st.adv.evaluate(st.registry, eval_ts)
     for i in 0..adv_evs.len() { out.push(adv_evs[i].clone()) }
     let ingest_evs = st.ingest.drain_events()
     for i in 0..ingest_evs.len() { out.push(ingest_evs[i].clone()) }

@@ -24,8 +24,6 @@ fn index_of(s: str, needle: str) -> Option<u64> {
     .None
 }
 
-fn is_finite(f: f64) -> bool { f == f && (f - f) == 0.0 }
-
 fn as_str(v: toml.Value, key: str) -> str fails { TelltaleError } {
     if v is .Str { v: s } { return s.clone() }
     fail bad("${key} must be a string")
@@ -43,7 +41,7 @@ fn as_f64(v: toml.Value, key: str) -> f64 fails { TelltaleError } {
         .Int { v: x } => x.to_f64(),
         _ => fail bad("${key} must be a number"),
     }
-    if !is_finite(f) { fail bad("${key} must be a finite number") }
+    if !is_finite_f64(f) { fail bad("${key} must be a finite number") }
     f
 }
 
@@ -133,7 +131,11 @@ fn apply_root_key(k: str, v: toml.Value, mut fc: FileConfig) fails { TelltaleErr
         "harness" => apply_harness_list(as_str_list(v, k)?, mut fc.cfg.harness)?,
         "interval_ms" => fc.cfg.interval_ms = as_u64(v, k, 100u64)?,
         "retention" => fc.cfg.history_capacity = as_u64(v, k, 1u64)?,
-        "z_threshold" => fc.cfg.z_threshold = as_f64(v, k)?,
+        "z_threshold" => {
+            let z = as_f64(v, k)?
+            if z <= 0.0 { fail bad("z_threshold must be > 0") }
+            fc.cfg.z_threshold = z
+        }
         "learn" => fc.cfg.learn_secs = parse_duration_secs(as_str(v, k)?)?,
         "learn_mute_backstops" => fc.cfg.learn_mute_backstops = as_bool(v, k)?,
         "state_dir" => fc.cfg.state_dir = .Some(as_str(v, k)?),
@@ -279,7 +281,7 @@ fn dec_conds(raw: str) -> Vec<AdvCond> fails { TelltaleError } {
         }
         let th = std.num.parse_f64(f[2]) catch { _ => fail bad("corrupt runtime rule threshold '${f[2]}'") }
         let h = std.num.parse_u64(f[3]) catch { _ => fail bad("corrupt runtime rule horizon '${f[3]}'") }
-        if !is_finite(th) || ((f[1] == "runway" || f[1] == "runway_lt") && h == 0u64) {
+        if !is_finite_f64(th) || ((f[1] == "runway" || f[1] == "runway_lt") && h == 0u64) {
             fail bad("corrupt runtime rule threshold/horizon")
         }
         out.push(AdvCond { name: f[0].clone(), labels: dec_labels(f[4]), op: f[1].clone(), threshold: th, horizon_s: h })
@@ -327,6 +329,7 @@ pub fn runtime_decode_into(mut st: ApiState, text: str) fails { TelltaleError } 
         let f = lines[i].split("\t")
         if f.len() == 5u64 && f[0] == "A" && validate_metric_name(f[1]) && (f[2] == "gt" || f[2] == "lt") {
             let th = std.num.parse_f64(f[3]) catch { _ => fail bad("corrupt runtime alarm threshold '${f[3]}'") }
+            if !is_finite_f64(th) { fail bad("corrupt runtime alarm threshold '${f[3]}'") }
             alarms.push(Alarm { id: 0u64, name: f[1].clone(), labels: dec_labels(f[4]), gt: f[2] == "gt", threshold: th, firing: false })
         } else if f.len() == 3u64 && f[0] == "S" && validate_metric_name(f[1]) {
             subs.push(Subscription { id: 0u64, name: f[1].clone(), labels: dec_labels(f[2]), last_ts: 0u64 })

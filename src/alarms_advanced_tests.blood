@@ -148,3 +148,48 @@ test "linear fit guards against out-of-order timestamps" {
     ]
     assert(linear_fit(dup) is .Some(_))
 }
+
+test "evaluate guards against clock rollback without underflow" {
+    let reg = MetricRegistry.with_defaults()
+    let e = AdvEngine.new()
+    assert(e.add_rule(1u64, "hot", [cond("cpu", "gt", 0.9, 0u64)], true, 10u64) is .Some(1u64))
+    rec(mut reg, "cpu", 1u64, 0.95)
+    assert(e.evaluate(reg, 20u64 * S).len() == 0u64)
+    assert(e.evaluate(reg, 5u64 * S).len() == 0u64)
+    assert(e.evaluate(reg, 29u64 * S).len() == 0u64)
+    assert(e.evaluate(reg, 30u64 * S).len() == 1u64)
+}
+
+test "rule_fingerprint distinguishes op, threshold, horizon, labels, combine_and, and for_s" {
+    let base = cond("cpu", "gt", 0.9, 0u64)
+    let fp_base = rule_fingerprint("r", [base.clone()], true, 10u64)
+    assert(fp_base != rule_fingerprint("r", [cond("cpu", "lt", 0.9, 0u64)], true, 10u64))
+    assert(fp_base != rule_fingerprint("r", [cond("cpu", "gt", 0.8, 0u64)], true, 10u64))
+    assert(fp_base != rule_fingerprint("r", [cond("cpu", "gt", 0.9, 60u64)], true, 10u64))
+    let labeled = AdvCond { name: "cpu", labels: [MetricLabel { key: "host", value: "a" }], op: "gt", threshold: 0.9, horizon_s: 0u64 }
+    let labeled_b = AdvCond { name: "cpu", labels: [MetricLabel { key: "host", value: "b" }], op: "gt", threshold: 0.9, horizon_s: 0u64 }
+    assert(fp_base != rule_fingerprint("r", [labeled.clone()], true, 10u64))
+    assert(rule_fingerprint("r", [labeled], true, 10u64) != rule_fingerprint("r", [labeled_b], true, 10u64))
+    assert(fp_base != rule_fingerprint("r", [base.clone()], false, 10u64))
+    assert(fp_base != rule_fingerprint("r", [base], true, 20u64))
+    // Delimiter collision resistance via length prefixing.
+    let l1 = AdvCond { name: "cpu", labels: [MetricLabel { key: "a=b", value: "c" }], op: "gt", threshold: 0.9, horizon_s: 0u64 }
+    let l2 = AdvCond { name: "cpu", labels: [MetricLabel { key: "a", value: "b=c" }], op: "gt", threshold: 0.9, horizon_s: 0u64 }
+    assert(rule_fingerprint("r", [l1], true, 10u64) != rule_fingerprint("r", [l2], true, 10u64))
+}
+
+test "collect_events uses max(latest_ts, st.now_ns) for for_s and snooze expiry" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    st.record_clock(10u64 * S)
+    rec(mut st.registry, "cpu", 10u64, 0.95)
+    assert(st.adv.add_rule(1u64, "sustained", [cond("cpu", "gt", 0.9, 0u64)], true, 30u64) is .Some(1u64))
+    let fp = st.adv.fingerprint_of_id(1u64) ?? ""
+    let exp_until = st.adv.snooze(fp, 50u64, 10u64 * S) ?? 0u64
+    assert(exp_until == 60u64 * S)
+    assert(collect_events(mut st).len() == 0u64)
+    st.record_clock(40u64 * S)
+    assert(collect_events(mut st).len() == 0u64)
+    st.record_clock(60u64 * S)
+    let evs = collect_events(mut st)
+    assert(evs.len() == 1u64 && evs[0].contains("rule_fired") && evs[0].contains("\"ts\":${60u64 * S}"))
+}

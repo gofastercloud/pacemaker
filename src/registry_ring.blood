@@ -42,11 +42,6 @@ pub fn SeriesRing.push(mut ring: SeriesRing, ts_ns: u64, value: f64) {
     ring.total_pushed += 1u64
 }
 
-/// Number of retained points.
-pub fn SeriesRing.len(ring: SeriesRing) -> u64 {
-    ring.items.len()
-}
-
 /// Newest point, or `.None` when empty.
 pub fn SeriesRing.latest(ring: SeriesRing) -> Option<SeriesPoint> {
     let n = ring.items.len()
@@ -54,16 +49,6 @@ pub fn SeriesRing.latest(ring: SeriesRing) -> Option<SeriesPoint> {
         return .None
     }
     let idx = if n < ring.capacity { n - 1u64 } else if ring.write_idx == 0u64 { ring.capacity - 1u64 } else { ring.write_idx - 1u64 }
-    .Some(ring.items[idx].clone())
-}
-
-/// Oldest retained point, or `.None` when empty.
-pub fn SeriesRing.oldest(ring: SeriesRing) -> Option<SeriesPoint> {
-    let n = ring.items.len()
-    if n == 0u64 {
-        return .None
-    }
-    let idx = if n < ring.capacity { 0u64 } else { ring.write_idx }
     .Some(ring.items[idx].clone())
 }
 

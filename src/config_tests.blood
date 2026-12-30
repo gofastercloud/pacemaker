@@ -28,6 +28,9 @@ test "rejects bad config" {
     assert((try { parse_file_config("learn = \"zz\"")? }) is .Err(_))
     assert((try { parse_file_config("interval_ms = 100\ninterval_ms = 200")? }) is .Err(_))
     assert((try { parse_file_config("z_threshold = nan")? }) is .Err(_))
+    assert((try { parse_file_config("z_threshold = 0")? }) is .Err(_))
+    assert((try { parse_file_config("z_threshold = -2.5")? }) is .Err(_))
+    assert((try { parse_file_config("z_threshold = inf")? }) is .Err(_))
     assert((try { parse_file_config("alarm = \"oops\"")? }) is .Err(_))
     assert((try { parse_file_config("subscription = 1")? }) is .Err(_))
 }
@@ -115,6 +118,12 @@ test "runtime state persists 0600 atomically in verified non-symlink 0700 dir ac
         let st_bad = ApiState.new(MetricRegistry.with_defaults())
         assert((try { runtime_decode_into(mut st_bad, "telltale-runtime-v1\nR\tbad\tand\t5\thost_load_1m|runway|10|0|\n")? }) is .Err(_))
         assert(st_bad.adv.rules.is_empty())
+        // Non-finite alarm thresholds rejected without mutating state.
+        let bad_th = ["NaN", "inf", "-inf"]
+        for i in 0..bad_th.len() {
+            assert((try { runtime_decode_into(mut st_bad, "telltale-runtime-v1\nA\thost_load_1m\tgt\t${bad_th[i]}\t\n")? }) is .Err(_))
+        }
+        assert(st_bad.alarms.is_empty())
         // Symlink dir and non-0700 dir rejected on save and load.
         std.sys.Fs.symlink(dir, sym_dir) catch { _ => { assert(false); return } }
         assert((try { runtime_save(sym_dir, enc)? }) is .Err(_))
