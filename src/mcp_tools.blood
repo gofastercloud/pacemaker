@@ -79,12 +79,23 @@ pub fn telltale_compact_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     out
 }
 
+/// Reads requests until stdin EOF; each `tools/call` runs against the daemon at `uds` and gets exactly one reply.
+fn pump_session(mut session: mcp.Session, uds: str) needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { mcp.stdio.Error } {
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if event is .CallTool { call } {
+            let outcome = run_remote(uds, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, to_tool_result(outcome))
+        }
+    }
+}
+
 /// Entry for consolidated 5-verb `telltale mcp`: serves MCP over stdin/stdout via the daemon UDS API.
 pub fn serve_mcp_compact(uds: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } {
     let session = try {
         let tools = telltale_compact_tools()?
         let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
-        mcp.Session.new(mcp.Session.Config.new("telltale", "0.3.0"), catalog)?
+        mcp.Session.new(mcp.Session.Config.new("telltale", TELLTALE_VERSION.clone()), catalog)?
     }
     let s = match session {
         .Ok(ok) => ok,

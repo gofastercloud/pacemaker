@@ -1,6 +1,9 @@
 /// Stateful `TelltaleEngine`, formatters, CLI flag parsing, and continuous daemon runner.
 namespace telltale
 
+/// Authoritative version string shared across CLI `--version`, usage text, and MCP server handshake.
+pub const TELLTALE_VERSION: str = "0.1.2"
+
 /// Outcome of a single `TelltaleEngine.step` tick.
 @derive(Eq, Show)
 pub struct StepResult {
@@ -270,9 +273,13 @@ priv fn apply_value_flag(flag: str, val: str, mut cfg: TelltaleConfig) fails { T
         "--interval-ms" => cfg.interval_ms = parse_u64_flag(flag, val, 100u64)?,
         "--history" => cfg.history_capacity = parse_u64_flag(flag, val, 1u64)?,
         "--z-threshold" => {
-            cfg.z_threshold = std.num.parse_f64(val) catch {
+            let z = std.num.parse_f64(val) catch {
                 _ => fail .InvalidConfig { reason: "invalid --z-threshold '${val}'" }
             }
+            if !is_finite_f64(z) || z <= 0.0 {
+                fail .InvalidConfig { reason: "--z-threshold must be finite and > 0 (got '${val}')" }
+            }
+            cfg.z_threshold = z
         }
         "--watch-dir" => cfg.dir_budgets.push(parse_dir_budget(val)?),
         "--watch-proc" => cfg.proc_prefixes.push(val.clone()),
@@ -320,5 +327,5 @@ pub fn parse_cli_args_with(args: [str], base: TelltaleConfig) -> CliArgs fails {
 
 /// Returns concise CLI usage text.
 pub fn usage_text() -> str {
-    "telltale 0.1.0 — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  telltale --once [--json]\n  telltale --watch [--interval-ms 1000] [--history 3600] [--ndjson] [--anomalies-only]\n                    [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                    [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000]\n                    [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH] [--config telltale.toml]\n  telltale --version | --help\n"
+    "telltale ${TELLTALE_VERSION} — lightweight Blood-native system monitor & statistical anomaly detector\n\nUsage:\n  telltale --once [--json] [--z-threshold 3.5] [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX]\n                  [--harness agy|opencode|claude|all] [--claude-dir PATH] [--opencode-days 1]\n                  [--state-dir PATH] [--config telltale.toml]\n  telltale --watch [--interval-ms 1000] [--history 3600] [--z-threshold 3.5] [--ndjson] [--anomalies-only]\n                   [--watch-dir PATH:MAX_MIB] [--watch-proc PREFIX] [--notify-uds SOCK]\n                   [--harness agy|opencode|claude|all] [--claude-dir PATH] [--harness-interval-ms 60000] [--opencode-days 1]\n                   [--learn 2h|24h] [--learn-mute-backstops] [--state-dir PATH] [--config telltale.toml]\n  telltale capsule | status | query NAME [N] [k=v..] | ingest NAME VALUE [k=v..]\n           | alarms [rm ID] | snooze DURATION | learn [DURATION] | mcp\n           (defaults to TELLTALE_API_UDS; see subcommand usage errors for verb flags)\n  telltale bench [OPTIONS]  (run 'telltale bench --help' for bench flags)\n  telltale --version | --help\n"
 }

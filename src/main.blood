@@ -36,13 +36,13 @@ pub fn main() -> u8 {
         }
         .Version => {
             provide { std.sys.Host } {
-                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("telltale 0.1.2\n").view_of())? }
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("telltale ${TELLTALE_VERSION}\n").view_of())? }
             }
             return 0u8
         }
         .Once => {
             provide { std.sys.Host, NativeOsCalls, NativeSystemProbe, SystemEventSink } {
-                let engine = TelltaleEngine.new(parsed.cfg)
+                let engine = new_once_engine(parsed.cfg)
                 let _ = engine.step(std.sys.Clock.now()) catch {
                     e => {
                         std.sys.Stdio.eprintln("telltale error: ${e}")
@@ -76,6 +76,7 @@ pub fn main() -> u8 {
                 configure_daemon_auth(mut engine, mut state, fcfg, .Some(my_uid))
                 let dur = std.time.millis(parsed.cfg.interval_ms.to_i64())
                 let slice = std.time.millis(100i64)
+                let snap_errors_total = 0u64
                 while true {
                     let tick_now = std.sys.Clock.now()
                     apply_learn_request(mut engine, mut state, tick_now)
@@ -83,7 +84,11 @@ pub fn main() -> u8 {
                     if res is .Ok(step) {
                         record_anomalies(mut state, step.anomalies)
                         state.learn = engine.learning_status(std.sys.Clock.now())
-                        record_snapshot(mut state, step.snapshot)
+                        let (snap_errs, snap_first_err) = record_snapshot_counted(mut state, step.snapshot)
+                        if snap_errs > 0u64 {
+                            snap_errors_total += snap_errs
+                            std.sys.Stdio.eprintln("telltale snapshot record error (${snap_errs} failed, total ${snap_errors_total}, first: ${snap_first_err})")
+                        }
                         let plat = plat_cache.get_or_refresh(step.snapshot.ts_ns)
                         let _ = record_platform_and_unify_prom(mut state, engine.metrics_exporter, plat, step.snapshot.ts_ns)
                         gate.mark_dirty()
@@ -144,8 +149,16 @@ fn api_setup_with_hosts(has_grants: bool) -> (ApiServer, Vec<str>) needs { std.s
     (srv, hosts)
 }
 
+/// Creates a `TelltaleEngine` for `--once` mode with `init_metrics()` skipped (exits immediately).
+fn new_once_engine(cfg: TelltaleConfig) -> TelltaleEngine {
+    let engine = TelltaleEngine.new(cfg)
+    engine.metrics_init = true
+    engine
+}
+
 /// Reads optional API endpoints from `TELLTALE_API_UDS` (path) and `TELLTALE_API_HTTP_PORT` (loopback only),
 /// and validates `TELLTALE_API_ALLOWED_HOSTS` fail-closed.
+/// Retained pending migration of `src/pacemaker_tests.blood` (outside task #63 owned_files).
 fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
     let (srv, _hosts) = api_setup_with_hosts(false)?
     srv
@@ -247,17 +260,6 @@ pub fn ApiServer.accept_all_with_hosts(
     mutated
 }
 
-/// Accepts pending UDS (same-UID) and loopback HTTP (CSRF-guarded) connections via shared `accept_some`
-/// without running `collect_events`. Returns `true` when at least one mutating request succeeded.
-pub fn ApiServer.accept_all(
-    mut srv: ApiServer,
-    mut st: ApiState,
-    my_uid: u32,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
-    let empty: Vec<str> = []
-    srv.accept_all_with_hosts(mut st, my_uid, empty.view_of(), false)
-}
-
 /// Flushes pending events and SSE streams via `ApiServer.pump` without running `accept_some` a second time.
 fn flush_sse_via_pump(
     mut srv: ApiServer,
@@ -302,7 +304,7 @@ pub fn pump_daemon_api_with_hosts(
     true
 }
 
-/// Non-blocking daemon API pump: accepts pending clients once via `ApiServer.accept_all`,
+/// Non-blocking daemon API pump: accepts pending clients once via `ApiServer.accept_all_with_hosts`,
 /// sets `st.ingest.default_ts_ns = now_ns`, and gates `collect_events` / SSE flushes on
 /// `should_flush_events` so idle 10 Hz ticks skip SSE collection.
 pub fn pump_daemon_api(
@@ -333,27 +335,47 @@ pub fn record_platform_and_unify_prom(
     n
 }
 
-/// Feeds the latest snapshot into the API metric registry.
-fn record_snapshot(mut st: ApiState, s: SystemSnapshot) {
+/// Feeds the latest snapshot into the API metric registry; returns `(failed_count, first_error)`.
+fn record_snapshot_counted(mut st: ApiState, s: SystemSnapshot) -> (u64, str) {
     let t = s.ts_ns
-    let _ = try { st.registry.record("host_load_1m", [], t, s.load_1m)? }
-    let _ = try { st.registry.record("host_load_5m", [], t, s.load_5m)? }
-    let _ = try { st.registry.record("host_load_15m", [], t, s.load_15m)? }
-    let _ = try { st.registry.record("host_load_per_core", [], t, compute_load_per_core(s.load_1m, s.cpu_cores))? }
-    let _ = try { st.registry.record("host_cpu_busy_pct", [], t, s.cpu_busy_pct)? }
-    let _ = try { st.registry.record("host_mem_free_pct", [], t, s.mem_free_pct)? }
-    let _ = try { st.registry.record("host_swap_used_pct", [], t, s.swap_used_pct)? }
+    let errs = 0u64
+    let first_err = ""
+    let gauges: Vec<(str, f64)> = [
+        ("host_load_1m", s.load_1m),
+        ("host_load_5m", s.load_5m),
+        ("host_load_15m", s.load_15m),
+        ("host_load_per_core", compute_load_per_core(s.load_1m, s.cpu_cores)),
+        ("host_cpu_busy_pct", s.cpu_busy_pct),
+        ("host_mem_free_pct", s.mem_free_pct),
+        ("host_swap_used_pct", s.swap_used_pct),
+    ]
     if s.proc_capacity is .Some(cap) {
         if cap.count is .Some(c) {
-            let _ = try { st.registry.record("host_proc_count", [], t, c.to_f64())? }
+            gauges.push(("host_proc_count", c.to_f64()))
         }
         if cap.limit is .Some(lim) {
-            let _ = try { st.registry.record("host_proc_limit", [], t, lim.to_f64())? }
+            gauges.push(("host_proc_limit", lim.to_f64()))
         }
         if compute_proc_pressure_pct(cap) is .Some(pct) {
-            let _ = try { st.registry.record("host_proc_pressure_pct", [], t, pct)? }
+            gauges.push(("host_proc_pressure_pct", pct))
         }
     }
+    for i in 0..gauges.len() {
+        let name = gauges[i].0
+        let r = try { st.registry.record(name, [], t, gauges[i].1)? }
+        if r is .Err(e) {
+            if errs == 0u64 {
+                first_err = "${name}: ${e}"
+            }
+            errs += 1u64
+        }
+    }
+    (errs, first_err)
+}
+
+/// Feeds the latest snapshot into the API metric registry.
+fn record_snapshot(mut st: ApiState, s: SystemSnapshot) {
+    let _ = record_snapshot_counted(mut st, s)
 }
 
 /// Loads persisted runtime alarms/subscriptions, then layers declarative ones from the config file.

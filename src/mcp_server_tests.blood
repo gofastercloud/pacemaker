@@ -184,3 +184,57 @@ test "MCP tool payloads drop >50% vs 2x duplicated baseline" {
     assert(alarms_body == "{\"alarms\":[],\"rules\":[]}")
     assert(q20_body.len() * 3u64 < q60_body.len() * 2u64)
 }
+
+test "usage_text aligns version and documents z-threshold, opencode-days, verbs, and bench" {
+    let text = usage_text()
+    assert(TELLTALE_VERSION == "0.1.2")
+    assert(text.contains("telltale 0.1.2"))
+    assert(text.contains("--z-threshold"))
+    assert(text.contains("--opencode-days"))
+    assert(text.contains("bench"))
+    let verbs = ["capsule", "status", "query", "ingest", "alarms", "snooze", "learn", "mcp"]
+    for i in 0..verbs.len() {
+        assert(text.contains(verbs[i]))
+    }
+}
+
+test "parse_cli_args rejects non-finite and non-positive --z-threshold" {
+    let bad = ["nan", "inf", "-inf", "0", "0.0", "-2.5"]
+    for i in 0..bad.len() {
+        assert((try { parse_cli_args(["--once", "--z-threshold", bad[i].clone()])? }) is .Err(.InvalidConfig { .. }))
+    }
+    let ok = parse_cli_args(["--once", "--z-threshold", "2.75"])?
+    assert(ok.cfg.z_threshold == 2.75)
+}
+
+test "new_once_engine skips init_metrics even with invalid TELLTALE_METRICS_ADDR" {
+    provide { std.sys.Host, SilentProbe, NoopEventSink } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "not-an-ip-addr")
+            let cfg = TelltaleConfig.defaults()
+            cfg.anomalies_only = true
+            let engine = new_once_engine(cfg)
+            assert(engine.metrics_init)
+            let _ = engine.step(100u64)?
+            assert(engine.metrics_server is .None)
+        }
+    }
+}
+
+test "record_snapshot_counted counts and reports registry write failures" {
+    let snap = SystemSnapshot {
+        ts_ns: 10u64, os_name: "linux", cpu_cores: 4u64,
+        load_1m: 1.0, load_5m: 1.0, load_15m: 1.0, cpu_busy_pct: 20.0,
+        mem_total_mib: 1024u64, mem_avail_mib: 512u64, mem_free_pct: 50.0,
+        swap_used_pct: 5.0, psi_mem_some_avg10: 0.0,
+        mounts: [], dirs: [], procs: [],
+        proc_capacity: .Some(ProcCapacity { scope: .PerUidProcs, count: .Some(10u64), limit: .Some(100u64) }),
+    }
+    let ok_st = fresh_state()
+    let (ok_errs, ok_msg) = record_snapshot_counted(mut ok_st, snap.clone())
+    assert(ok_errs == 0u64 && ok_msg == "")
+
+    let tight = ApiState.new(MetricRegistry.new(RegistryConfig { retention_secs: 60u64, sample_interval_ms: 1000u64, max_series: 1u64 }))
+    let (errs, msg) = record_snapshot_counted(mut tight, snap)
+    assert(errs == 9u64 && msg.contains("host_load_5m:"))
+}
