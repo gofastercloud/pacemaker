@@ -20,13 +20,13 @@ fn ot_sample_receiver() -> OtlpReceiver {
 
 fn ot_ok_exporter(endpoint: str) -> OtlpRollupExporter {
     match OtlpRollupExporter.new(OtlpExportConfig.local_default(endpoint)) {
-        .Ok(e) => e,
+        .Ok(e) => move e,
         .Err(_) => {
             assert(false)
             OtlpRollupExporter {
                 cfg: OtlpExportConfig.disabled(),
                 endpoint: .None,
-                spool: [],
+                spool: std.VecDeque.new<OtlpSpooledBatch>(),
                 spool_bytes: 0u64,
                 exported_total: 0u64,
                 failed_total: 0u64,
@@ -35,6 +35,27 @@ fn ot_ok_exporter(endpoint: str) -> OtlpRollupExporter {
                 spool_delivered_total: 0u64,
             }
         }
+    }
+}
+
+fn ot_assert_new_err(move cfg: OtlpExportConfig) {
+    match OtlpRollupExporter.new(move cfg) {
+        .Ok(e) => { e.wipe(); assert(false) }
+        .Err(_) => (),
+    }
+}
+
+fn ot_spool_body(q: std.VecDeque<OtlpSpooledBatch>, idx: u64) -> str {
+    match q.get(idx) {
+        .Some(b) => b.body.clone(),
+        .None => "",
+    }
+}
+
+fn ot_spool_attempts(q: std.VecDeque<OtlpSpooledBatch>, idx: u64) -> u64 {
+    match q.get(idx) {
+        .Some(b) => b.attempts,
+        .None => 0u64,
     }
 }
 
@@ -65,7 +86,7 @@ test "ipv6 endpoint parser rejects CRLF, whitespace, userinfo, fragment, and spo
     assert(parse_otlp_transport_endpoint("http://[fe80::1]:4318/v1/metrics") is .Err(_))
 }
 
-test "cleartext non-loopback policy rejects bearer even when cleartext is allowed" {
+test "cleartext non-loopback policy rejects Secret bearer even when cleartext is allowed" {
     let ep_ext_http = ParsedOtlpEndpoint { host: "collector.example.com", port: 4318u16, path: "/v1/metrics", is_https: false }
     let ep_ext_https = ParsedOtlpEndpoint { host: "collector.example.com", port: 443u16, path: "/v1/metrics", is_https: true }
     let ep_loop_http = ParsedOtlpEndpoint { host: "127.0.0.1", port: 4318u16, path: "/v1/metrics", is_https: false }
@@ -76,17 +97,17 @@ test "cleartext non-loopback policy rejects bearer even when cleartext is allowe
         endpoint: "http://collector.example.com:4318/v1/metrics",
         service_name: "telltale",
         node_id: "edge-1",
-        bearer: .Some("opaque-demo-header-val"),
+        bearer: .Some(secret_bearer_from_str("opaque-demo-header-val")),
         allow_cleartext_non_loopback: true,
         max_spool_items: 8u64,
         max_spool_bytes: 8192u64,
         max_attempts: 3u64,
     }
     assert(validate_transport_policy(ep_ext_http, cfg_clear_with_cred) is .Err(_))
-    assert(OtlpRollupExporter.new(cfg_clear_with_cred) is .Err(_))
     assert(validate_transport_policy(ep_spoof_http, cfg_clear_with_cred) is .Err(_))
     assert(validate_transport_policy(ep_ext_https, cfg_clear_with_cred) is .Ok(_))
     assert(validate_transport_policy(ep_loop_http, cfg_clear_with_cred) is .Ok(_))
+    ot_assert_new_err(move cfg_clear_with_cred)
 
     let cfg_clear_no_cred = OtlpExportConfig {
         enabled: true,
@@ -100,9 +121,11 @@ test "cleartext non-loopback policy rejects bearer even when cleartext is allowe
         max_attempts: 3u64,
     }
     assert(validate_transport_policy(ep_ext_http, cfg_clear_no_cred) is .Err(_))
+    cfg_clear_no_cred.wipe()
+
     let cfg_bad_cred = OtlpExportConfig.local_default("http://127.0.0.1:4318/v1/metrics")
-    cfg_bad_cred.bearer = .Some("bad\r\nvalue")
-    assert(OtlpRollupExporter.new(cfg_bad_cred) is .Err(_))
+    let cfg_bad_cred = cfg_bad_cred.with_bearer("bad\r\nvalue")
+    ot_assert_new_err(move cfg_bad_cred)
 }
 
 test "encode_rollup_otlp_json round-trips cleanly through OtlpReceiver" {
@@ -122,114 +145,122 @@ test "encode_rollup_otlp_json round-trips cleanly through OtlpReceiver" {
     assert(r.total_input_tokens == 30u64 && r.total_output_tokens == 12u64)
 }
 
-test "spool_push enforces bounded RSS and apply_export_result updates counters" {
+test "spool_push enforces bounded VecDeque RSS and apply_export_result mutates in place" {
     let cfg = OtlpExportConfig.local_default("http://127.0.0.1:4318/v1/metrics")
     cfg.max_spool_items = 2u64
     cfg.max_spool_bytes = 64u64
-    let exp = match OtlpRollupExporter.new(cfg) {
-        .Ok(e) => e,
+    let exp = match OtlpRollupExporter.new(move cfg) {
+        .Ok(e) => move e,
         .Err(_) => { assert(false); return }
     }
-    let (e1, o1) = apply_export_result(exp, "{\"a\":1}", .Ok(200u16))
+    let o1 = apply_export_result(mut exp, "{\"a\":1}", .Ok(200u16))
     assert(o1 is .Delivered { status: 200u16, bytes: 7u64 })
-    assert(e1.exported_total == 1u64 && e1.spool.is_empty())
+    assert(exp.exported_total == 1u64 && exp.spool.is_empty())
 
-    let (e2, o2) = apply_export_result(e1, "{\"b\":2}", .Ok(503u16))
+    let o2 = apply_export_result(mut exp, "{\"b\":2}", .Ok(503u16))
     assert(o2 is .Spooled { reason: _, attempts: 1u64, queue_len: 1u64 })
-    let (e3, o3) = apply_export_result(e2, "{\"c\":3}", .Err("connect refused"))
+    let o3 = apply_export_result(mut exp, "{\"c\":3}", .Err("connect refused"))
     assert(o3 is .Spooled { reason: _, attempts: 1u64, queue_len: 2u64 })
-    let (e4, o4) = spool_push(e3, "{\"d\":4}", "retry")
+    let o4 = spool_push(mut exp, "{\"d\":4}", "retry")
     assert(o4 is .Spooled { reason: _, attempts: 1u64, queue_len: 2u64 })
-    assert(e4.dropped_total == 1u64 && e4.spooled_total == 3u64 && e4.failed_total == 2u64)
-    assert(e4.spool[0].body == "{\"c\":3}" && e4.spool[1].body == "{\"d\":4}")
+    assert(exp.dropped_total == 1u64 && exp.spooled_total == 3u64 && exp.failed_total == 2u64)
+    assert(ot_spool_body(exp.spool, 0u64) == "{\"c\":3}" && ot_spool_body(exp.spool, 1u64) == "{\"d\":4}")
 
-    let (e5, o5) = apply_export_result(e4, "{\"e\":5}", .Ok(400u16))
+    let o5 = apply_export_result(mut exp, "{\"e\":5}", .Ok(400u16))
     assert(o5 is .Dropped { reason: _ })
-    assert(e5.dropped_total == 2u64 && e5.failed_total == 3u64)
-    assert(e5.spool.len() == 2u64)
+    assert(exp.dropped_total == 2u64 && exp.failed_total == 3u64)
+    assert(exp.spool.len() == 2u64)
+    exp.wipe()
 }
 
 test "settle_spool_item keeps retryable batches, delivers on 2xx, and drops at max attempts" {
     let cfg = OtlpExportConfig.local_default("http://127.0.0.1:4318/v1/metrics")
     cfg.max_attempts = 3u64
-    let exp = match OtlpRollupExporter.new(cfg) {
-        .Ok(e) => e,
+    let exp = match OtlpRollupExporter.new(move cfg) {
+        .Ok(e) => move e,
         .Err(_) => { assert(false); return }
     }
     let b1 = OtlpSpooledBatch { body: "{\"batch\":\"one\"}", attempts: 1u64, reason: "offline" }
     let b2 = OtlpSpooledBatch { body: "{\"batch\":\"two\"}", attempts: 1u64, reason: "offline" }
     let b3 = OtlpSpooledBatch { body: "{\"batch\":\"three\"}", attempts: 3u64, reason: "offline" }
     let b_penult = OtlpSpooledBatch { body: "{\"batch\":\"penult\"}", attempts: 2u64, reason: "offline" }
-    let rep0 = OtlpSpoolFlushReport { attempted: 0u64, delivered: 0u64, requeued: 0u64, dropped: 0u64, remaining: 4u64 }
+    let kept = std.VecDeque.new<OtlpSpooledBatch>()
+    let rep = OtlpSpoolFlushReport { attempted: 0u64, delivered: 0u64, requeued: 0u64, dropped: 0u64, remaining: 4u64 }
 
     // Retryable failure must keep item in kept queue with incremented attempts
-    let (e1, k1, r1) = settle_spool_item(exp, b1, .Ok(502u16), [], rep0)
-    assert(k1.len() == 1u64 && k1[0].attempts == 2u64)
-    assert(r1.attempted == 1u64 && r1.requeued == 1u64 && r1.delivered == 0u64 && r1.dropped == 0u64)
-    assert(e1.failed_total == 1u64)
+    settle_spool_item(mut exp, move b1, .Ok(502u16), mut kept, mut rep)
+    assert(kept.len() == 1u64 && ot_spool_attempts(kept, 0u64) == 2u64)
+    assert(rep.attempted == 1u64 && rep.requeued == 1u64 && rep.delivered == 0u64 && rep.dropped == 0u64)
+    assert(exp.failed_total == 1u64)
 
     // Subsequent 2xx removes delivered batch and increments delivered counters
-    let (e2, k2, r2) = settle_spool_item(e1, b2, .Ok(204u16), k1, r1)
-    assert(k2.len() == 1u64 && k2[0].body == "{\"batch\":\"one\"}")
-    assert(r2.attempted == 2u64 && r2.delivered == 1u64)
-    assert(e2.exported_total == 1u64 && e2.spool_delivered_total == 1u64)
+    settle_spool_item(mut exp, move b2, .Ok(204u16), mut kept, mut rep)
+    assert(kept.len() == 1u64 && ot_spool_body(kept, 0u64) == "{\"batch\":\"one\"}")
+    assert(rep.attempted == 2u64 && rep.delivered == 1u64)
+    assert(exp.exported_total == 1u64 && exp.spool_delivered_total == 1u64)
 
     // Item at attempts = 2 with max_attempts = 3 is requeued as attempts = 3 (no off-by-one drop)
-    let (e2b, k2b, r2b) = settle_spool_item(e2, b_penult, .Err("timeout"), k2, r2)
-    assert(k2b.len() == 2u64 && k2b[1].attempts == 3u64 && r2b.requeued == 2u64 && r2b.dropped == 0u64)
+    settle_spool_item(mut exp, move b_penult, .Err("timeout"), mut kept, mut rep)
+    assert(kept.len() == 2u64 && ot_spool_attempts(kept, 1u64) == 3u64 && rep.requeued == 2u64 && rep.dropped == 0u64)
 
     // Item exceeding max_attempts is dropped instead of looping forever
-    let (e3, k3, r3) = settle_spool_item(e2b, b3, .Err("timeout"), k2b, r2b)
-    assert(k3.len() == 2u64 && r3.dropped == 1u64 && e3.dropped_total == 1u64)
+    settle_spool_item(mut exp, move b3, .Err("timeout"), mut kept, mut rep)
+    assert(kept.len() == 2u64 && rep.dropped == 1u64 && exp.dropped_total == 1u64)
 
     // Previously spooled item delivered later succeeds and empties queue
-    let (e4, k4, r4) = settle_spool_item(e3, k3[0].clone(), .Ok(200u16), [], r3)
-    assert(k4.is_empty() && r4.delivered == 2u64)
-    assert(e4.exported_total == 2u64 && e4.spool_delivered_total == 2u64)
+    let .Some(first) = kept.pop_front() else { assert(false); exp.wipe(); return }
+    let kept2 = std.VecDeque.new<OtlpSpooledBatch>()
+    settle_spool_item(mut exp, move first, .Ok(200u16), mut kept2, mut rep)
+    assert(kept2.is_empty() && rep.delivered == 2u64)
+    assert(exp.exported_total == 2u64 && exp.spool_delivered_total == 2u64)
+    exp.wipe()
 }
 
-test "export_rollup and export_from_receiver return updated counters and spool state" {
+test "export_rollup and export_from_receiver mutate counters and spool in FIFO order" {
     provide { std.sys.Host } {
         let addr = ot_closed_loopback_addr()
         let disabled_exp = match OtlpRollupExporter.new(OtlpExportConfig.disabled()) {
-            .Ok(e) => e,
+            .Ok(e) => move e,
             .Err(_) => { assert(false); return }
         }
         let rx = ot_sample_receiver()
-        let (d1, do1) = disabled_exp.export_from_receiver(addr, rx, 1700000000000000000u64)
-        assert(do1 is .Disabled && d1.spooled_total == 0u64 && d1.failed_total == 0u64)
+        let do1 = disabled_exp.export_from_receiver(addr, rx, 1700000000000000000u64)
+        assert(do1 is .Disabled && disabled_exp.spooled_total == 0u64 && disabled_exp.failed_total == 0u64)
+        disabled_exp.wipe()
 
         let exp = ot_ok_exporter("http://127.0.0.1:${addr.port()}/v1/metrics")
-        let (e1, o1) = exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000001u64)
+        let o1 = exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000001u64)
         assert(o1 is .Spooled { reason: _, attempts: 1u64, queue_len: 1u64 })
-        assert(e1.failed_total == 1u64 && e1.spooled_total == 1u64 && e1.spool.len() == 1u64)
-        assert(e1.spool_bytes > 0u64)
+        assert(exp.failed_total == 1u64 && exp.spooled_total == 1u64 && exp.spool.len() == 1u64)
+        assert(exp.spool_bytes > 0u64)
 
-        let (e2, o2) = e1.export_from_receiver(addr, rx, 1700000000000000002u64)
+        let o2 = exp.export_from_receiver(addr, rx, 1700000000000000002u64)
         assert(o2 is .Spooled { reason: _, attempts: 1u64, queue_len: 2u64 })
-        assert(e2.failed_total == 2u64 && e2.spooled_total == 2u64 && e2.spool.len() == 2u64)
+        assert(exp.failed_total == 2u64 && exp.spooled_total == 2u64 && exp.spool.len() == 2u64)
 
-        // drain_spool stops on the first retryable failure, preserving later items' attempt counts
-        let (e_dr0, _) = e2.drain_spool(addr)
-        assert(e_dr0.spool.len() == 2u64 && e_dr0.spool[0].attempts == 2u64 && e_dr0.spool[1].attempts == 1u64)
+        // drain_spool stops on the first retryable failure, preserving FIFO order and later attempt counts
+        let _ = exp.drain_spool(addr)
+        assert(exp.spool.len() == 2u64 && ot_spool_attempts(exp.spool, 0u64) == 2u64 && ot_spool_attempts(exp.spool, 1u64) == 1u64)
 
         // flush_spool retries both queued batches and retains them on retryable failure
-        let (e3, fr) = e2.flush_spool(addr)
+        let fr = exp.flush_spool(addr)
         assert(fr.attempted == 2u64 && fr.requeued == 2u64 && fr.delivered == 0u64 && fr.remaining == 2u64)
-        assert(e3.spool.len() == 2u64 && e3.spool[0].attempts == 2u64 && e3.spool[1].attempts == 2u64)
+        assert(exp.spool.len() == 2u64 && ot_spool_attempts(exp.spool, 0u64) == 3u64 && ot_spool_attempts(exp.spool, 1u64) == 2u64)
 
-        // Second flush_spool requeues items at attempts == max_attempts (3)
-        let (e4, fr2) = e3.flush_spool(addr)
-        assert(fr2.attempted == 2u64 && fr2.requeued == 2u64 && fr2.dropped == 0u64 && fr2.remaining == 2u64)
-        assert(e4.spool.len() == 2u64 && e4.spool[0].attempts == 3u64 && e4.spool[1].attempts == 3u64)
+        // Next flush_spool drops item 0 (exceeded max_attempts=3) and requeues item 1 at attempts=3
+        let fr2 = exp.flush_spool(addr)
+        assert(fr2.attempted == 2u64 && fr2.dropped == 1u64 && fr2.requeued == 1u64 && fr2.remaining == 1u64)
+        assert(exp.spool.len() == 1u64 && ot_spool_attempts(exp.spool, 0u64) == 3u64)
 
-        // Once items exceed max_attempts on another flush_spool, they are dropped cleanly
-        let (e5, dr) = e4.flush_spool(addr)
-        assert(dr.attempted == 2u64 && dr.dropped == 2u64 && dr.requeued == 0u64 && dr.remaining == 0u64)
-        assert(e5.spool.is_empty() && e5.spool_bytes == 0u64)
+        // Final flush_spool drops the last item cleanly
+        let dr = exp.flush_spool(addr)
+        assert(dr.attempted == 1u64 && dr.dropped == 1u64 && dr.requeued == 0u64 && dr.remaining == 0u64)
+        assert(exp.spool.is_empty() && exp.spool_bytes == 0u64)
+        exp.wipe()
 
         let https_exp = ot_ok_exporter("https://127.0.0.1:${addr.port()}/v1/metrics")
-        let (h1, ho1) = https_exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000003u64)
-        assert(ho1 is .Dropped { reason: _ } && h1.dropped_total == 1u64 && h1.spool.is_empty())
+        let ho1 = https_exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000003u64)
+        assert(ho1 is .Dropped { reason: _ } && https_exp.dropped_total == 1u64 && https_exp.spool.is_empty())
+        https_exp.wipe()
     }
 }

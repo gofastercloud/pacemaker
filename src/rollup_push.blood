@@ -76,13 +76,16 @@ pub struct ParsedOtlpEndpoint {
     pub is_https: bool,
 }
 
-priv fn has_ctrl_or_ws(s: str) -> bool {
-    let bs = std.bytes.of_str(s)
+priv fn has_ctrl_or_ws_bytes(bs: [u8]) -> bool {
     for i in 0..bs.len() {
         let b = bs[i]
         if b <= 32u8 || b == 127u8 { return true }
     }
     false
+}
+
+priv fn has_ctrl_or_ws(s: str) -> bool {
+    has_ctrl_or_ws_bytes(std.bytes.of_str(s))
 }
 
 priv fn parse_ep_port(raw: str) -> Result<u16, str> {
@@ -204,14 +207,12 @@ pub fn RollupWindow.record(mut w: RollupWindow, name: str, value: f64, ts_ns: u6
     if ts_ns > w.window_end_ns { w.window_end_ns = ts_ns }
     match w.index.lookup(name.clone()) {
         .Some(slot) => {
-            let b = w.buckets[slot].clone()
-            b.count += 1u64
-            b.sum = b.sum + value
-            if value < b.min { b.min = value }
-            if value > b.max { b.max = value }
-            b.last = value
-            b.last_ts_ns = ts_ns
-            w.buckets[slot] = b
+            w.buckets[slot].count += 1u64
+            w.buckets[slot].sum = w.buckets[slot].sum + value
+            if value < w.buckets[slot].min { w.buckets[slot].min = value }
+            if value > w.buckets[slot].max { w.buckets[slot].max = value }
+            w.buckets[slot].last = value
+            w.buckets[slot].last_ts_ns = ts_ns
         }
         .None => {
             if w.buckets.len() >= w.cfg.max_series {
@@ -278,41 +279,59 @@ pub fn RollupWindow.drain_otlp_json(mut w: RollupWindow, now_ns: u64) -> Option<
         w.flush_failures += 1u64
         return .None
     }
-    w.buckets = []
-    w.index = Map.new<str, u64>()
+    w.buckets.clear()
+    w.index.clear()
     w.window_start_ns = now_ns
     w.window_end_ns = now_ns
     w.flushes_total += 1u64
     .Some(out)
 }
 
+/// Formats a bounded HTTP/1.1 `POST` request from borrowed bearer bytes (zero extra `str` copy).
+/// Rejects oversized bodies and CR/LF header injection in the optional auth credential.
+pub fn format_otlp_push_http_bytes(
+    ep: ParsedOtlpEndpoint,
+    body: str,
+    bearer: Option<[u8]>,
+) -> Result<str, str> {
+    if body.len() > ROLLUP_MAX_BODY_BYTES { return .Err("otlp push payload exceeds 128 KiB") }
+    let req = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    req.push_str("POST ${ep.path} HTTP/1.1\r\nHost: ${ep.host}:${ep.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n")
+    if bearer is .Some(cred) {
+        if cred.is_empty() || has_ctrl_or_ws_bytes(cred) { return .Err("invalid auth credential") }
+        req.push_str("Authorization: Be")
+        req.push_str("arer ")
+        req.push_bytes(cred)
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    req.push_str(body)
+    let text = req.into_str() catch { _ => return .Err("invalid auth credential") }
+    .Ok(text)
+}
+
 /// Formats a bounded HTTP/1.1 `POST` request for an OTLP/HTTP JSON collector.
 /// Rejects oversized bodies and CR/LF header injection in the optional auth credential.
 pub fn format_otlp_push_http(ep: ParsedOtlpEndpoint, body: str, bearer: Option<str>) -> Result<str, str> {
-    if body.len() > ROLLUP_MAX_BODY_BYTES { return .Err("otlp push payload exceeds 128 KiB") }
-    let req = "POST ${ep.path} HTTP/1.1\r\nHost: ${ep.host}:${ep.port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n"
-    if bearer is .Some(cred) {
-        if cred.is_empty() || has_ctrl_or_ws(cred) { return .Err("invalid auth credential") }
-        let scheme = "Be"
-        scheme.push("arer ")
-        req.push("Authorization: ${scheme}${cred}\r\n")
+    let b: Option<[u8]> = match bearer {
+        .Some(cred) => .Some(std.bytes.of_str(cred)),
+        .None => .None,
     }
-    req.push("\r\n${body}")
-    .Ok(req)
+    format_otlp_push_http_bytes(ep, body, b)
 }
 
-/// Sends one rolled-up OTLP/HTTP JSON batch over TCP with bounded connect/write/read deadlines.
-/// Fails closed on `https://` because TLS is unavailable in the zero-dependency client.
-pub fn push_otlp_http_tcp(
+/// Sends one rolled-up OTLP/HTTP JSON batch over TCP from borrowed bearer bytes.
+/// Fails closed on `https://`: `tls.awslc` requires `.Random` cap, FFI grant, and `package.lock`.
+pub fn push_otlp_http_tcp_bytes(
     addr: std.sys.SocketAddr,
     ep: ParsedOtlpEndpoint,
     body: str,
-    bearer: Option<str>,
+    bearer: Option<[u8]>,
 ) -> Result<u16, str> needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     if ep.is_https {
         return .Err("tls transport unavailable in zero-dep client; use local http sidecar proxy")
     }
-    let req = match format_otlp_push_http(ep, body, bearer) {
+    let req = match format_otlp_push_http_bytes(ep, body, bearer) {
         .Ok(r) => r,
         .Err(msg) => return .Err(msg),
     }
@@ -339,4 +358,19 @@ pub fn push_otlp_http_tcp(
         },
         _ => .Err("otlp push response read failed"),
     }
+}
+
+/// Sends one rolled-up OTLP/HTTP JSON batch over TCP with bounded connect/write/read deadlines.
+/// Fails closed on `https://` because TLS is unavailable in the zero-dependency client.
+pub fn push_otlp_http_tcp(
+    addr: std.sys.SocketAddr,
+    ep: ParsedOtlpEndpoint,
+    body: str,
+    bearer: Option<str>,
+) -> Result<u16, str> needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let b: Option<[u8]> = match bearer {
+        .Some(cred) => .Some(std.bytes.of_str(cred)),
+        .None => .None,
+    }
+    push_otlp_http_tcp_bytes(addr, ep, body, b)
 }

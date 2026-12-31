@@ -102,11 +102,72 @@ pub struct DedupOutcome {
     pub evicted: bool,
 }
 
+const LRU_NONE: u64 = 18_446_744_073_709_551_615u64
+
+struct LruNode {
+    prev: u64,
+    next: u64,
+}
+
+/// Intrusive doubly-linked MRU..LRU index list providing O(1) insert, touch, and eviction.
+struct LruOrder {
+    nodes: Vec<LruNode>,
+    head: u64,
+    tail: u64,
+}
+
+fn LruOrder.with_capacity(cap: u64) -> LruOrder {
+    LruOrder {
+        nodes: Vec.with_capacity<LruNode>(cap),
+        head: LRU_NONE,
+        tail: LRU_NONE,
+    }
+}
+
+fn LruOrder.push_front(mut l: LruOrder, slot: u64) {
+    let old_head = l.head
+    l.nodes.push(LruNode { prev: LRU_NONE, next: old_head })
+    if old_head != LRU_NONE {
+        l.nodes[old_head].prev = slot
+    } else {
+        l.tail = slot
+    }
+    l.head = slot
+}
+
+fn LruOrder.touch(mut l: LruOrder, slot: u64) {
+    if slot == l.head { return }
+    let p = l.nodes[slot].prev
+    let nx = l.nodes[slot].next
+    if p != LRU_NONE { l.nodes[p].next = nx }
+    if nx != LRU_NONE { l.nodes[nx].prev = p } else { l.tail = p }
+    let old_head = l.head
+    l.nodes[slot].prev = LRU_NONE
+    l.nodes[slot].next = old_head
+    if old_head != LRU_NONE { l.nodes[old_head].prev = slot }
+    l.head = slot
+}
+
+fn LruOrder.tail_slot(l: LruOrder) -> u64 {
+    if l.tail == LRU_NONE { 0u64 } else { l.tail }
+}
+
+fn LruOrder.mru_slots(l: LruOrder) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(l.nodes.len())
+    let cur = l.head
+    while cur != LRU_NONE {
+        out.push(cur)
+        cur = l.nodes[cur].next
+    }
+    out
+}
+
 /// Bounded LRU deduplicator for streaming GenAI token counts keyed by `provider_response_id`.
 pub struct ResponseDedup {
     pub capacity: u64,
     pub index: Map<str, u64>,
     pub entries: Vec<DedupEntry>,
+    lru: LruOrder,
     pub seq: u64,
     pub unique_responses: u64,
     pub duplicates_dropped: u64,
@@ -128,10 +189,12 @@ fn clamp_dedup_capacity(cap: u64) -> u64 {
 /// Creates a bounded `ResponseDedup` LRU cache.
 pub fn ResponseDedup.new(capacity: u64) -> ResponseDedup {
     let cap = clamp_dedup_capacity(capacity)
+    let init_cap = if cap > 512u64 { 512u64 } else { cap }
     ResponseDedup {
         capacity: cap,
         index: Map.new<str, u64>(),
-        entries: Vec.with_capacity<DedupEntry>(if cap > 512u64 { 512u64 } else { cap }),
+        entries: Vec.with_capacity<DedupEntry>(init_cap),
+        lru: LruOrder.with_capacity(init_cap),
         seq: 0u64,
         unique_responses: 0u64,
         duplicates_dropped: 0u64,
@@ -149,18 +212,6 @@ pub fn ResponseDedup.with_defaults() -> ResponseDedup {
 /// Number of response IDs currently retained in the LRU cache.
 pub fn ResponseDedup.len(d: ResponseDedup) -> u64 {
     d.entries.len()
-}
-
-fn find_lru_dedup_slot(entries: Vec<DedupEntry>) -> u64 {
-    let best_idx = 0u64
-    let best_seq = entries[0u64].last_seq
-    for i in 1..entries.len() {
-        if entries[i].last_seq < best_seq {
-            best_seq = entries[i].last_seq
-            best_idx = i
-        }
-    }
-    best_idx
 }
 
 fn monotonic_delta(prev: u64, cur: u64) -> u64 {
@@ -186,21 +237,17 @@ pub fn ResponseDedup.observe(mut d: ResponseDedup, u: NormalisedUsage) -> DedupO
     d.seq += 1u64
     let seq = d.seq
     if d.index.lookup(u.provider_response_id) is .Some(slot) {
-        let prev = d.entries[slot].clone()
-        let in_delta = monotonic_delta(prev.input_tokens, u.input_tokens)
-        let out_delta = monotonic_delta(prev.output_tokens, u.output_tokens)
-        let cache_delta = monotonic_delta(prev.cached_tokens, u.cached_tokens)
+        let in_delta = monotonic_delta(d.entries[slot].input_tokens, u.input_tokens)
+        let out_delta = monotonic_delta(d.entries[slot].output_tokens, u.output_tokens)
+        let cache_delta = monotonic_delta(d.entries[slot].cached_tokens, u.cached_tokens)
         let all_zero = in_delta == 0u64 && out_delta == 0u64 && cache_delta == 0u64
-        let updated = DedupEntry {
-            id: prev.id,
-            input_tokens: prev.input_tokens + in_delta,
-            output_tokens: prev.output_tokens + out_delta,
-            cached_tokens: prev.cached_tokens + cache_delta,
-            partial_usage: prev.partial_usage && u.partial_usage,
-            last_seq: seq,
-            seen_count: prev.seen_count + 1u64,
-        }
-        d.entries[slot] = updated
+        d.entries[slot].input_tokens += in_delta
+        d.entries[slot].output_tokens += out_delta
+        d.entries[slot].cached_tokens += cache_delta
+        d.entries[slot].partial_usage = d.entries[slot].partial_usage && u.partial_usage
+        d.entries[slot].last_seq = seq
+        d.entries[slot].seen_count += 1u64
+        d.lru.touch(slot)
         if all_zero {
             d.duplicates_dropped += 1u64
         } else {
@@ -229,12 +276,14 @@ pub fn ResponseDedup.observe(mut d: ResponseDedup, u: NormalisedUsage) -> DedupO
     if d.entries.len() < d.capacity {
         let slot = d.entries.len()
         d.entries.push(entry)
+        d.lru.push_front(slot)
         d.index.insert(u.provider_response_id.clone(), slot)
     } else {
-        let victim = find_lru_dedup_slot(d.entries)
+        let victim = d.lru.tail_slot()
         let old_id = d.entries[victim].id.clone()
         let _ = d.index.remove(old_id)
         d.entries[victim] = entry
+        d.lru.touch(victim)
         d.index.insert(u.provider_response_id.clone(), victim)
         d.evictions += 1u64
         evicted = true

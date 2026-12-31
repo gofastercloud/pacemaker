@@ -69,6 +69,7 @@ pub struct ActiveRunTable {
     pub capacity: u64,
     pub index: Map<str, u64>,
     pub entries: Vec<RunEntry>,
+    lru: LruOrder,
     pub seq: u64,
     pub total_runs_seen: u64,
     pub evicted_runs: u64,
@@ -108,10 +109,12 @@ fn clamp_run_str(raw: str, fallback: str) -> str {
 /// Creates a bounded `ActiveRunTable`.
 pub fn ActiveRunTable.new(capacity: u64) -> ActiveRunTable {
     let cap = clamp_run_capacity(capacity)
+    let init_cap = if cap > 128u64 { 128u64 } else { cap }
     ActiveRunTable {
         capacity: cap,
         index: Map.new<str, u64>(),
-        entries: Vec.with_capacity<RunEntry>(if cap > 128u64 { 128u64 } else { cap }),
+        entries: Vec.with_capacity<RunEntry>(init_cap),
+        lru: LruOrder.with_capacity(init_cap),
         seq: 0u64,
         total_runs_seen: 0u64,
         evicted_runs: 0u64,
@@ -137,33 +140,16 @@ pub fn ActiveRunTable.len(t: ActiveRunTable) -> u64 {
     t.entries.len()
 }
 
-fn find_lru_run_slot(entries: Vec<RunEntry>) -> u64 {
-    if entries.is_empty() {
-        return 0u64
-    }
-    let best_idx = 0u64
-    let best_seq = 0u64
-    for i in 0..entries.len() {
-        let seq = entries[i].last_seq
-        if i == 0u64 || seq < best_seq {
-            best_seq = seq
-            best_idx = i
-        }
-    }
-    best_idx
-}
-
 fn touch_or_insert_run(mut t: ActiveRunTable, raw_id: str, system: str, model: str, ts_ns: u64) -> u64 {
     let id = clamp_run_str(raw_id, RUN_DEFAULT_ID)
     t.seq += 1u64
     let seq = t.seq
     if t.index.lookup(id) is .Some(slot) {
-        let e = t.entries[slot].clone()
-        e.last_seq = seq
-        if ts_ns > e.last_ts_ns { e.last_ts_ns = ts_ns }
-        if !system.trim().is_empty() { e.system = clamp_run_str(system, "") }
-        if !model.trim().is_empty() { e.model = clamp_run_str(model, "") }
-        t.entries[slot] = e
+        t.entries[slot].last_seq = seq
+        if ts_ns > t.entries[slot].last_ts_ns { t.entries[slot].last_ts_ns = ts_ns }
+        if !system.trim().is_empty() { t.entries[slot].system = clamp_run_str(system, "") }
+        if !model.trim().is_empty() { t.entries[slot].model = clamp_run_str(model, "") }
+        t.lru.touch(slot)
         return slot
     }
     let fresh = RunEntry {
@@ -184,13 +170,15 @@ fn touch_or_insert_run(mut t: ActiveRunTable, raw_id: str, system: str, model: s
     if t.entries.len() < t.capacity {
         let slot = t.entries.len()
         t.entries.push(fresh)
+        t.lru.push_front(slot)
         t.index.insert(id, slot)
         return slot
     }
-    let victim = find_lru_run_slot(t.entries)
+    let victim = t.lru.tail_slot()
     let old_id = t.entries[victim].run_id.clone()
     let _ = t.index.remove(old_id)
     t.entries[victim] = fresh
+    t.lru.touch(victim)
     t.index.insert(id, victim)
     t.evicted_runs += 1u64
     victim
@@ -209,12 +197,10 @@ pub fn ActiveRunTable.record_tokens(
     ts_ns: u64,
 ) {
     let slot = touch_or_insert_run(mut t, run_id, system, model, ts_ns)
-    let e = t.entries[slot].clone()
-    e.input_tokens += input_delta
-    e.output_tokens += output_delta
-    e.cached_tokens += cached_delta
-    if partial_usage { e.partial_usage_count += 1u64 }
-    t.entries[slot] = e
+    t.entries[slot].input_tokens += input_delta
+    t.entries[slot].output_tokens += output_delta
+    t.entries[slot].cached_tokens += cached_delta
+    if partial_usage { t.entries[slot].partial_usage_count += 1u64 }
     t.total_input_tokens += input_delta
     t.total_output_tokens += output_delta
     t.total_cached_tokens += cached_delta
@@ -232,11 +218,9 @@ pub fn ActiveRunTable.record_duration(
     ts_ns: u64,
 ) {
     let slot = touch_or_insert_run(mut t, run_id, system, model, ts_ns)
-    let e = t.entries[slot].clone()
-    e.operation_count += 1u64
-    if is_error { e.error_count += 1u64 }
-    let _ = e.duration_hist.record(seconds)
-    t.entries[slot] = e
+    t.entries[slot].operation_count += 1u64
+    if is_error { t.entries[slot].error_count += 1u64 }
+    let _ = t.entries[slot].duration_hist.record(seconds)
     t.total_operations += 1u64
     if is_error { t.total_errors += 1u64 }
     let _ = t.duration_hist.record(seconds)
@@ -261,20 +245,10 @@ pub fn ActiveRunTable.get(t: ActiveRunTable, run_id: str) -> Option<RunEntry> {
     .Some(t.entries[slot].clone())
 }
 
-/// Returns active run IDs ordered most-recently-used first.
+/// Returns active run IDs ordered most-recently-used first in O(n) time.
 pub fn ActiveRunTable.active_ids_mru(t: ActiveRunTable) -> Vec<str> {
-    let idxs: Vec<u64> = []
-    for i in 0..t.entries.len() {
-        idxs.push(i)
-        let j = idxs.len() - 1u64
-        while j > 0u64 && t.entries[idxs[j - 1u64]].last_seq < t.entries[idxs[j]].last_seq {
-            let tmp = idxs[j]
-            idxs[j] = idxs[j - 1u64]
-            idxs[j - 1u64] = tmp
-            j -= 1u64
-        }
-    }
-    let out: Vec<str> = []
+    let idxs = t.lru.mru_slots()
+    let out: Vec<str> = Vec.with_capacity<str>(idxs.len())
     for i in 0..idxs.len() {
         out.push(t.entries[idxs[i]].run_id.clone())
     }
