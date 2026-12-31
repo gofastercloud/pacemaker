@@ -120,7 +120,7 @@ fn webui_script() -> str {
     s.push("var mn=pts[0][1],mx=pts[0][1];for(var i=1;i<pts.length;i++){var v=pts[i][1];if(v<mn)mn=v;if(v>mx)mx=v}")
     s.push("var lo=c.pct?Math.max(0,mn-4):Math.max(0,mn*0.9),hi=c.pct?Math.min(100,mx+4):mx*1.1;if(hi-lo<0.5){lo=Math.max(0,mn-0.5);hi=mx+0.5}")
     s.push("var d='',a='';for(var i=0;i<pts.length;i++){var x=pts.length===1?W:W*i/(pts.length-1),y=Hh-pad-(pts[i][1]-lo)/(hi-lo)*(Hh-2*pad);d+=(i?' L':'M')+x.toFixed(1)+' '+y.toFixed(1);a+=(i?' L':'M')+x.toFixed(1)+' '+y.toFixed(1)}")
-    s.push("var lx=pts.length===1?W:W;a+=' L'+lx+' '+(Hh-pad)+' L0 '+(Hh-pad)+' Z';")
+    s.push("var lx=W;a+=' L'+lx+' '+(Hh-pad)+' L0 '+(Hh-pad)+' Z';")
     s.push("svg.appendChild(se('path',{d:a,fill:c.col,'fill-opacity':'0.14'}));")
     s.push("svg.appendChild(se('path',{d:d,fill:'none',stroke:c.col,'stroke-width':'2.2','stroke-linejoin':'round','stroke-linecap':'round'}));")
     s.push("var last=pts[pts.length-1][1],ly=Hh-pad-(last-lo)/(hi-lo)*(Hh-2*pad);")

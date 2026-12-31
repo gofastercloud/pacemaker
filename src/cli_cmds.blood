@@ -139,8 +139,10 @@ pub fn verb_call(verb: str, o: VerbArgs) -> VerbCall fails { ToolError } {
     fail usage_error("unknown verb '${verb}'")
 }
 
-fn print_line(s: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of())? }
+fn print_line(s: str) needs { std.sys.Stdio } fails { ToolError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of()) catch {
+        e => fail ToolError { message: "stdout write failed: ${e}" }
+    }
 }
 
 /// Runs one CLI verb (`argv` excludes the program name; `argv[0]` is the verb) and returns the exit code.
@@ -173,6 +175,11 @@ pub fn cli_main(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.U
         std.sys.Stdio.eprintln("telltale: ${out.body}")
         return 1u8
     }
-    print_line(out.body)
+    print_line(out.body) catch {
+        e => {
+            std.sys.Stdio.eprintln("telltale: ${e.message}")
+            return 1u8
+        }
+    }
     0u8
 }

@@ -186,3 +186,57 @@ test "collect_claude_jsonl_bounded enforces max files, per-file byte cap, and to
         assert(r_total.ok && r_total.sessions == 1u64 && r_total.total_tokens == 15u64)
     }
 }
+
+test "clamp_unit maps +Inf to 1.0 and NaN/-Inf to 0.0 and guards non-finite cost" {
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    assert(clamp_unit(nan) == 0.0)
+    assert(clamp_unit(neg_inf) == 0.0)
+    assert(clamp_unit(-0.5) == 0.0)
+    assert(clamp_unit(0.0) == 0.0)
+    assert(clamp_unit(0.25) == 0.25)
+    assert(clamp_unit(1.0) == 1.0)
+    assert(clamp_unit(1.5) == 1.0)
+    assert(clamp_unit(pos_inf) == 1.0)
+
+    let ovf_cost = parse_opencode_stats_json("{\"sessions\":1,\"cost\":1e309}", 1000u64)
+    assert(ovf_cost.ok && ovf_cost.cost_usd == 0.0)
+
+    let prev = empty_harness_report(.Opencode, 1_000_000_000u64, true, .None)
+    let cur_nan = empty_harness_report(.Opencode, 61_000_000_000u64, true, .None)
+    cur_nan.cost_usd = nan
+    apply_burn_rate(prev, mut cur_nan)
+    assert(cur_nan.cost_burn_usd_per_hr == 0.0)
+
+    let cur_inf = empty_harness_report(.Opencode, 61_000_000_000u64, true, .None)
+    cur_inf.cost_usd = pos_inf
+    apply_burn_rate(prev, mut cur_inf)
+    assert(cur_inf.cost_burn_usd_per_hr == 0.0)
+}
+
+test "collect_claude_jsonl_bounded rejects symlink .jsonl files" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/telltale-claude-sym-${std.sys.Process.pid()}"
+        let secret = "${dir}-target.jsonl"
+        let link = "${dir}/evil.jsonl"
+        let real = "${dir}/real.jsonl"
+        let _ = std.sys.Fs.remove(link) catch { _ => () }
+        let _ = std.sys.Fs.remove(real) catch { _ => () }
+        let _ = std.sys.Fs.remove(secret) catch { _ => () }
+        std.sys.Fs.make_dir_all(dir) catch { _ => assert(false) }
+        std.sys.Fs.write(secret, std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":999,\"output_tokens\":1}}}\n")) catch { _ => assert(false) }
+        std.sys.Fs.write(real, std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n")) catch { _ => assert(false) }
+        std.sys.Fs.symlink(secret, link) catch { _ => assert(false) }
+
+        let rpt = collect_claude_jsonl_bounded(.Some(dir.clone()), 500u64, 16u64, 4096u64, 16384u64)
+        let _ = std.sys.Fs.remove(link) catch { _ => () }
+        let _ = std.sys.Fs.remove(real) catch { _ => () }
+        let _ = std.sys.Fs.remove(secret) catch { _ => () }
+        assert(rpt.ok)
+        assert(rpt.sessions == 1u64)
+        assert(rpt.input_tokens == 12u64)
+        assert(rpt.output_tokens == 3u64)
+        assert(rpt.total_tokens == 15u64)
+    }
+}

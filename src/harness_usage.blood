@@ -35,8 +35,8 @@ pub fn empty_harness_report(
     }
 }
 
-priv fn clamp_unit(v: f64) -> f64 {
-    if v < 0.0 {
+fn clamp_unit(v: f64) -> f64 {
+    if v != v || v <= 0.0 {
         0.0
     } else if v > 1.0 {
         1.0
@@ -122,7 +122,8 @@ pub fn parse_opencode_stats_json(raw: str, ts_ns: u64) -> HarnessUsageReport {
     let sessions = root.u64_or("sessions", 0u64) catch {
         _ => return empty_harness_report(.Opencode, ts_ns, false, .Some("invalid opencode stats JSON"))
     }
-    let cost = root.f64_or("cost", 0.0) catch { _ => 0.0 }
+    let cost_raw = root.f64_or("cost", 0.0) catch { _ => 0.0 }
+    let cost = if is_finite_f64(cost_raw) { cost_raw } else { 0.0 }
 
     let rpt = empty_harness_report(.Opencode, ts_ns, true, .None)
     rpt.sessions = sessions
@@ -213,9 +214,12 @@ pub fn apply_burn_rate(prev: HarnessUsageReport, mut cur: HarnessUsageReport) {
         let d_tok = (cur.total_tokens - prev.total_tokens).to_f64()
         cur.token_burn_per_min = (d_tok * 60.0) / dt_sec
     }
-    if cur.cost_usd >= prev.cost_usd {
+    if is_finite_f64(cur.cost_usd) && is_finite_f64(prev.cost_usd) && cur.cost_usd >= prev.cost_usd {
         let d_cost = cur.cost_usd - prev.cost_usd
-        cur.cost_burn_usd_per_hr = (d_cost * 3600.0) / dt_sec
+        let rate = (d_cost * 3600.0) / dt_sec
+        if is_finite_f64(rate) {
+            cur.cost_burn_usd_per_hr = rate
+        }
     }
     for i in 0..cur.buckets.len() {
         let id = cur.buckets[i].id
@@ -353,6 +357,10 @@ pub fn collect_claude_jsonl_bounded(
         }
         let e = entries[i]
         if e.is_dir || !e.path.ends_with(".jsonl") {
+            continue
+        }
+        let st = std.sys.Fs.lstat(e.path) catch { _ => continue }
+        if st.kind == .Symlink || st.kind != .File {
             continue
         }
         let rem_total = max_total_bytes - total_bytes
