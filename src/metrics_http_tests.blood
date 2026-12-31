@@ -399,3 +399,22 @@ test "MetricsServer.poll_once_into routes platform probes through PlatformProbeC
         srv.close()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn update_exporter_zero_alloc(mut exp: MetricsExporter, snap: SystemSnapshot) -> u64 {
+    let r = exp.update(snap)
+    r.series_count
+}
+
+test "MetricsExporter.update steady-state scalar tick performs zero heap allocations" {
+    let exp = MetricsExporter.new(4u64)
+    let snap = make_metrics_snap(1u64, [], [], [])
+    // Warm up both ping-pong buffers (`scratch` and `last_body`).
+    let _ = exp.update(snap)
+    let _ = exp.update(snap)
+    // Steady-state update must allocate zero bytes on the heap.
+    let n = update_exporter_zero_alloc(mut exp, snap)
+    assert(n == 11u64)
+    assert(exp.updates == 3u64)
+    assert(exp.last_body.contains("telltale_load_1m 1.5"))
+}

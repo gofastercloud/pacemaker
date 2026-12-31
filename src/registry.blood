@@ -33,34 +33,58 @@ pub fn MetricRegistry.series_count(reg: MetricRegistry) -> u64 {
     reg.keys.len()
 }
 
-/// Records one sample. Existing series take an O(1) map-lookup fast path; only a NEW key
-/// is inserted and passed to `record_series_discovery`.
+/// Records one sample. Label-less series take a zero-alloc `get_view_str` fast path;
+/// labelled hits also avoid cloning the key string. Only a NEW key updates `SchemaTable`.
 pub fn MetricRegistry.record(mut reg: MetricRegistry, name: str, labels: [MetricLabel], ts_ns: u64, value: f64) fails { MetricError } {
+    if labels.is_empty() {
+        if !validate_metric_name(name) {
+            fail .InvalidName { reason: "invalid metric name '${name}'" }
+        }
+        if reg.series_index.get_view_str(name) is .Some(slot) {
+            reg.rings[slot].push(ts_ns, value)
+            return
+        }
+        if reg.keys.len() >= reg.cfg.max_series {
+            fail .SeriesLimit { limit: reg.cfg.max_series }
+        }
+        let slot = reg.keys.len()
+        let ring = SeriesRing.new(reg.ring_cap)
+        ring.push(ts_ns, value)
+        reg.rings.push(ring)
+        reg.keys.push(name.clone())
+        reg.series_index.insert(name.clone(), slot)
+        record_series_discovery(mut reg.schema, name, [])
+        return
+    }
     let sorted = validate_series(name, labels)?
     let key = format_series_key(name, sorted)
-    match reg.series_index.lookup(key.clone()) {
-        .Some(slot) => {
-            reg.rings[slot].push(ts_ns, value)
-        }
-        .None => {
-            if reg.keys.len() >= reg.cfg.max_series {
-                fail .SeriesLimit { limit: reg.cfg.max_series }
-            }
-            let slot = reg.keys.len()
-            let ring = SeriesRing.new(reg.ring_cap)
-            ring.push(ts_ns, value)
-            reg.rings.push(ring)
-            reg.keys.push(key.clone())
-            reg.series_index.insert(key, slot)
-            record_series_discovery(mut reg.schema, name, sorted)
-        }
+    if reg.series_index.get_view_str(key) is .Some(slot) {
+        reg.rings[slot].push(ts_ns, value)
+        return
     }
+    if reg.keys.len() >= reg.cfg.max_series {
+        fail .SeriesLimit { limit: reg.cfg.max_series }
+    }
+    let slot = reg.keys.len()
+    let ring = SeriesRing.new(reg.ring_cap)
+    ring.push(ts_ns, value)
+    reg.rings.push(ring)
+    reg.keys.push(key.clone())
+    reg.series_index.insert(key, slot)
+    record_series_discovery(mut reg.schema, name, sorted)
 }
 
 /// Looks up the ring slot for a series; `.None` if unknown or invalid.
 pub fn MetricRegistry.slot_of(reg: MetricRegistry, name: str, labels: [MetricLabel]) -> Option<u64> {
+    if labels.is_empty() {
+        if !validate_metric_name(name) {
+            return .None
+        }
+        return if reg.series_index.get_view_str(name) is .Some(slot) { .Some(slot) } else { .None }
+    }
     let sorted = validate_series(name, labels) catch { _ => return .None }
-    reg.series_index.lookup(format_series_key(name, sorted))
+    let key = format_series_key(name, sorted)
+    if reg.series_index.get_view_str(key) is .Some(slot) { .Some(slot) } else { .None }
 }
 
 /// Most recent `max_n` points of a series, chronological.

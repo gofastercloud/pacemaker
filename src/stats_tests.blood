@@ -124,3 +124,22 @@ test "parse_macos_vm_stat handles G/K/M swap units and clamps swap_used <= swap_
     let direct_clamp = macos_mem_from_pages(10u64, 0u64, 0u64, 0u64, 16384u64, 1048576u64, 100.0, 250.0)
     assert(near(direct_clamp.swap_used_pct, 100.0))
 }
+
+test "sorted_copy, mad, and robust_z handle edge cases with single-sort std.Vec.sort" {
+    assert(sorted_copy([]).len() == 0u64)
+    assert(median([]) is .None)
+    assert(mad([]) is .None)
+    assert(robust_z([], 1.0) is .None)
+
+    let unsorted: [f64] = [100.0, 2.0, 4.0, 1.0, 3.0]
+    let sc = sorted_copy(unsorted)
+    assert(sc.len() == 5u64 && near(sc[0], 1.0) && near(sc[4], 100.0))
+    assert(near(median(unsorted) ?? 0.0, 3.0))
+    assert(near(mad(unsorted) ?? 0.0, 1.0))
+    assert(near(robust_z(unsorted, 3.0) ?? 1.0, 0.0))
+    assert((robust_z(unsorted, 100.0) ?? 0.0) > 50.0)
+
+    let constant: [f64] = [7.0, 7.0, 7.0, 7.0]
+    assert(near(mad(constant) ?? -1.0, 0.0))
+    assert(near(robust_z(constant, 7.0) ?? -1.0, 0.0))
+}

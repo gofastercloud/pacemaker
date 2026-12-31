@@ -23,11 +23,12 @@ priv fn is_digit(b: u8) -> bool {
 
 /// Validates a metric name against `[a-zA-Z_:][a-zA-Z0-9_:]*` (rejects `{ } , = "` and whitespace, max 128 bytes).
 pub fn validate_metric_name(name: str) -> bool {
-    if name.is_empty() || name.len() > MAX_METRIC_NAME_LEN {
+    let bs: [u8] = name
+    if bs.len() == 0u64 || bs.len() > MAX_METRIC_NAME_LEN {
         return false
     }
-    for i in 0..name.len() {
-        let b = name.byte(i)
+    for i in 0..bs.len() {
+        let b = bs[i]
         let ok = is_alpha_or_us(b) || b == 58u8 || (i > 0u64 && is_digit(b))
         if !ok {
             return false
@@ -38,11 +39,12 @@ pub fn validate_metric_name(name: str) -> bool {
 
 /// Validates a label key against `[a-zA-Z_][a-zA-Z0-9_]*` (max 64 bytes).
 pub fn validate_label_key(key: str) -> bool {
-    if key.is_empty() || key.len() > MAX_LABEL_KEY_LEN {
+    let bs: [u8] = key
+    if bs.len() == 0u64 || bs.len() > MAX_LABEL_KEY_LEN {
         return false
     }
-    for i in 0..key.len() {
-        let b = key.byte(i)
+    for i in 0..bs.len() {
+        let b = bs[i]
         if !(is_alpha_or_us(b) || (i > 0u64 && is_digit(b))) {
             return false
         }
@@ -50,42 +52,41 @@ pub fn validate_label_key(key: str) -> bool {
     true
 }
 
-/// Escapes a label value: `\` -> `\\`, `"` -> `\"`, newline -> `\n`, carriage return -> `\r`.
-pub fn escape_label_value(v: str) -> str {
-    let bs = std.bytes.of_str(v)
-    let out = std.bytes.Bytes.with_capacity(bs.len())
+/// Appends an escaped label value (`\` -> `\\`, `"` -> `\"`, `\n` -> `\n`, `\r` -> `\r`) into `out`.
+priv fn push_escaped_label_value(mut out: std.bytes.Bytes, v: str) {
+    let bs: [u8] = v
+    let start = 0u64
     for i in 0..bs.len() {
         let b = bs[i]
-        if b == 92u8 {
+        if b == 92u8 || b == 34u8 || b == 10u8 || b == 13u8 {
+            if i > start {
+                out.push_bytes(bs[start..i])
+            }
             out.push_byte(92u8)
-            out.push_byte(92u8)
-        } else if b == 34u8 {
-            out.push_byte(92u8)
-            out.push_byte(34u8)
-        } else if b == 10u8 {
-            out.push_byte(92u8)
-            out.push_byte(110u8)
-        } else if b == 13u8 {
-            out.push_byte(92u8)
-            out.push_byte(114u8)
-        } else {
-            out.push_byte(b)
+            out.push_byte(if b == 10u8 { 110u8 } else if b == 13u8 { 114u8 } else { b })
+            start = i + 1u64
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    if start < bs.len() {
+        out.push_bytes(bs[start..bs.len()])
+    }
 }
 
-/// Returns labels sorted by key (stable insertion sort).
+/// Escapes a label value: `\` -> `\\`, `"` -> `\"`, newline -> `\n`, carriage return -> `\r`.
+pub fn escape_label_value(v: str) -> str {
+    let bs: [u8] = v
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    push_escaped_label_value(mut out, v)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns labels sorted by key using first-party `std.Vec.sort_by` (zero key clones).
 pub fn sort_labels(labels: [MetricLabel]) -> Vec<MetricLabel> {
-    let out = Vec.new<MetricLabel>()
+    let out = Vec.with_capacity<MetricLabel>(labels.len())
     for i in 0..labels.len() {
         out.push(labels[i].clone())
-        let j = out.len() - 1u64
-        while j > 0u64 && out[j - 1u64].key > out[j].key {
-            out.swap(j - 1u64, j)
-            j -= 1u64
-        }
     }
+    out.sort_by(|a, b| std.text.cmp(a.key, b.key))
     out
 }
 
@@ -117,19 +118,20 @@ pub fn format_series_key(name: str, sorted: [MetricLabel]) -> str {
     if sorted.len() == 0u64 {
         return name.clone()
     }
-    let out = name.clone()
-    out.push("{")
+    let out = std.bytes.Bytes.with_capacity(name.len() + sorted.len() * 12u64)
+    out.push_str(name)
+    out.push_byte(123u8)
     for i in 0..sorted.len() {
         if i > 0u64 {
-            out.push(",")
+            out.push_byte(44u8)
         }
-        out.push(sorted[i].key.clone())
-        out.push("=\"")
-        out.push(escape_label_value(sorted[i].value))
-        out.push("\"")
+        out.push_str(sorted[i].key)
+        out.push_str("=\"")
+        push_escaped_label_value(mut out, sorted[i].value)
+        out.push_byte(34u8)
     }
-    out.push("}")
-    out
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Schema table: metric name -> discovered `MetricSchema`.

@@ -112,20 +112,32 @@ pub fn Ewma.stddev(e: Ewma) -> f64 {
     if e.var <= 0.0 { 0.0 } else { std.f64.sqrt(e.var) }
 }
 
-/// Returns an ascending-sorted copy (insertion sort; windows are small and bounded).
+/// Returns an ascending-sorted copy using first-party `std.Vec.sort`.
 pub fn sorted_copy(xs: [f64]) -> Vec<f64> {
-    let out = Vec.new<f64>()
+    let out = Vec.with_capacity<f64>(xs.len())
     for i in 0..xs.len() {
         out.push(xs[i])
-        let j = out.len() - 1u64
-        while j > 0u64 && out[j - 1u64] > out[j] {
-            let tmp = out[j]
-            out[j] = out[j - 1u64]
-            out[j - 1u64] = tmp
-            j -= 1u64
-        }
     }
+    out.sort()
     out
+}
+
+priv fn median_sorted(s: [f64]) -> f64 {
+    let n = s.len()
+    if n % 2u64 == 1u64 {
+        s[n / 2u64]
+    } else {
+        (s[n / 2u64 - 1u64] + s[n / 2u64]) * 0.5
+    }
+}
+
+priv fn mad_from_sorted(s: [f64], m: f64) -> f64 {
+    let devs = Vec.with_capacity<f64>(s.len())
+    for i in 0..s.len() {
+        devs.push(std.f64.abs(s[i] - m))
+    }
+    devs.sort()
+    median_sorted(devs.view_of())
 }
 
 /// Nearest-rank percentile (`p` clamped to 0..=100) over a non-empty ascending-sorted slice.
@@ -191,28 +203,28 @@ pub fn median(xs: [f64]) -> Option<f64> {
         return .None
     }
     let s = sorted_copy(xs)
-    let n = s.len()
-    if n % 2u64 == 1u64 {
-        .Some(s[n / 2u64])
-    } else {
-        .Some((s[n / 2u64 - 1u64] + s[n / 2u64]) * 0.5)
-    }
+    .Some(median_sorted(s.view_of()))
 }
 
-/// Median absolute deviation (raw, unscaled).
+/// Median absolute deviation (raw, unscaled); sorts `xs` once and `devs` once.
 pub fn mad(xs: [f64]) -> Option<f64> {
-    let m = median(xs) ?? return .None
-    let devs = Vec.new<f64>()
-    for i in 0..xs.len() {
-        devs.push(std.f64.abs(xs[i] - m))
+    if xs.len() == 0u64 {
+        return .None
     }
-    median(devs.view_of())
+    let s = sorted_copy(xs)
+    let sv = s.view_of()
+    .Some(mad_from_sorted(sv, median_sorted(sv)))
 }
 
-/// Robust z-score `0.6745 * (value - median) / MAD`; MAD floored at 1e-9 to avoid divide-by-zero.
+/// Robust z-score `0.6745 * (value - median) / MAD`; sorts `xs` once (MAD floored at 1e-9).
 pub fn robust_z(xs: [f64], value: f64) -> Option<f64> {
-    let m = median(xs) ?? return .None
-    let d = mad(xs) ?? return .None
+    if xs.len() == 0u64 {
+        return .None
+    }
+    let s = sorted_copy(xs)
+    let sv = s.view_of()
+    let m = median_sorted(sv)
+    let d = mad_from_sorted(sv, m)
     let denom = if d < 0.000000001 { 0.000000001 } else { d }
     .Some(0.6745 * (value - m) / denom)
 }

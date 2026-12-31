@@ -115,3 +115,24 @@ test "metric name, label key, label value, and label count bounds are enforced" 
     ok_labels.push(lbl("extra", "v"))
     assert(!rec_ok(mut reg, "m", ok_labels.view_of(), 4u64, 1.0))
 }
+
+@budget(max_heap_allocs: 0)
+priv fn record_existing_zero_alloc(mut reg: MetricRegistry, name: str, ts_ns: u64, value: f64) {
+    reg.record(name, [], ts_ns, value) catch { _ => assert(false) }
+}
+
+test "MetricRegistry.record steady-state label-less hit performs zero heap allocations" {
+    let cfg = RegistryConfig { retention_secs: 4u64, sample_interval_ms: 1000u64, max_series: 8u64 }
+    let reg = MetricRegistry.new(cfg)
+    // Warm up series insertion and ring buffer capacity.
+    for i in 0..8u64 {
+        reg.record("cpu_busy_pct", [], i, i.to_f64()) catch { _ => assert(false) }
+    }
+    // Steady-state hits on existing series must allocate zero bytes on the heap.
+    for i in 8..24u64 {
+        record_existing_zero_alloc(mut reg, "cpu_busy_pct", i, i.to_f64())
+    }
+    let pts = reg.recent("cpu_busy_pct", [], 4u64)
+    assert(pts.len() == 4u64 && pts[3].ts_ns == 23u64 && pts[3].value == 23.0)
+    assert(reg.schema.discoveries == 1u64)
+}

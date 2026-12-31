@@ -1,0 +1,199 @@
+/// HTTP/1.1 request routing and non-blocking `MetricsServer` split from `metrics_http.blood`.
+namespace telltale
+
+/// Formatted HTTP response metadata.
+@derive(Eq, Show)
+pub struct MetricsHttpResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+    pub is_metrics_scrape: bool,
+}
+
+/// Formats a `MetricsHttpResponse` as a complete HTTP/1.1 wire response.
+pub fn format_metrics_http_response(r: MetricsHttpResponse) -> str {
+    "HTTP/1.1 ${r.status} ${http_reason(r.status)}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"
+}
+
+/// Parses the request line of an HTTP/1.x header block into `(method, path)`.
+pub fn parse_metrics_request_line(head: str) -> Option<(str, str)> {
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3u64 || !parts[2].starts_with("HTTP/1.") { return .None }
+    let target_parts = parts[1].split("?")
+    .Some((parts[0].clone(), target_parts[0].clone()))
+}
+
+/// Routes a parsed HTTP header block to `/metrics`, `/healthz`, or an error response.
+pub fn route_metrics_request(head: str, exp: MetricsExporter, scrapes_total: u64, platform: str) -> MetricsHttpResponse {
+    let auth = MetricsAuthState.new()
+    route_metrics_request_authed(head, exp, scrapes_total, platform, mut auth)
+}
+
+/// Like `route_metrics_request`, enforcing AuthN/AuthZ and `?namespace=` filtering when grants exist.
+pub fn route_metrics_request_authed(head: str, exp: MetricsExporter, scrapes_total: u64, platform: str, mut auth: MetricsAuthState) -> MetricsHttpResponse {
+    let plain = "text/plain; charset=utf-8"
+    let .Some((method, path)) = parse_metrics_request_line(head) else {
+        return MetricsHttpResponse { status: 400u16, content_type: plain, body: "bad request\n", is_metrics_scrape: false }
+    }
+    let target = head.split("\r\n")[0].split(" ")[1].clone()
+    if path == "/metrics" {
+        if method != "GET" {
+            return MetricsHttpResponse { status: 405u16, content_type: plain, body: "method not allowed\n", is_metrics_scrape: false }
+        }
+        let (p_opt, st_code, err) = auth.authenticate_http(std.bytes.of_str(head).view_of())
+        let .Some(p) = p_opt else {
+            return MetricsHttpResponse { status: st_code, content_type: plain, body: "${err}\n", is_metrics_scrape: false }
+        }
+        let ns_f = target_query_param(target, "namespace")
+        let dec = authorize_read_ns(mut auth.denied, p, ns_f)
+        if !dec.ok {
+            return MetricsHttpResponse { status: dec.status, content_type: plain, body: "${dec.error}\n", is_metrics_scrape: false }
+        }
+        let raw_body = "${exp.render_for_scrape(platform, scrapes_total + 1u64)}${auth.denied.render_prometheus()}"
+        return MetricsHttpResponse {
+            status: 200u16,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: filter_prom_blocks(raw_body, p, ns_f),
+            is_metrics_scrape: true,
+        }
+    }
+    if path == "/healthz" {
+        if method == "GET" {
+            return MetricsHttpResponse { status: 200u16, content_type: plain, body: "ok\n", is_metrics_scrape: false }
+        }
+        return MetricsHttpResponse { status: 405u16, content_type: plain, body: "method not allowed\n", is_metrics_scrape: false }
+    }
+    MetricsHttpResponse { status: 404u16, content_type: plain, body: "not found\n", is_metrics_scrape: false }
+}
+
+/// Non-blocking Prometheus HTTP server (raw listener fd; -1 = closed).
+@derive(Eq, Show)
+pub struct MetricsServer {
+    pub listener_fd: i32,
+    pub bind_addr: str,
+    pub port: u16,
+    pub scrapes_total: u64,
+    pub errors_total: u64,
+    /// Platform series (GPU, cgroup, host pressure) rendered at the most recent accepted client.
+    pub platform: str,
+    /// Namespace/auth state for loopback `GET /metrics`.
+    pub auth: MetricsAuthState,
+    /// TTL cache for platform probes (cgroup, Apple GPU, thermal).
+    pub probe_cache: PlatformProbeCache,
+}
+
+fn close_metrics_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking TCP listener at `addr` (e.g. `127.0.0.1:9408` or `127.0.0.1:0`).
+pub fn MetricsServer.bind(addr: str) -> MetricsServer needs { std.sys.Net } fails { TelltaleError } {
+    let sock_addr = std.sys.SocketAddr.parse(addr) catch {
+        _ => fail .InvalidConfig { reason: "invalid TELLTALE_METRICS_ADDR '${addr}'" }
+    }
+    let fd = std.sys.Net.listen(sock_addr, std.sys.ListenOptions {}) catch {
+        e => fail .SinkFailed { reason: "metrics bind '${addr}': ${e}" }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => { close_metrics_fd(move fd); fail .SinkFailed { reason: "metrics nonblocking: ${e}" } }
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => { close_metrics_fd(move fd); fail .SinkFailed { reason: "metrics local_port '${addr}': ${e}" } }
+    }
+    if port == 0u16 {
+        close_metrics_fd(move fd)
+        fail .SinkFailed { reason: "metrics local_port '${addr}' returned port 0" }
+    }
+    MetricsServer {
+        listener_fd: std.os.into_raw(move fd),
+        bind_addr: addr.clone(),
+        port: port,
+        scrapes_total: 0u64,
+        errors_total: 0u64,
+        platform: "",
+        auth: MetricsAuthState.new(),
+        probe_cache: PlatformProbeCache.with_defaults(),
+    }
+}
+
+/// Reads `TELLTALE_METRICS_ADDR`; returns `.None` when unset/empty, or binds a `MetricsServer`.
+pub fn MetricsServer.from_env() -> Option<MetricsServer> needs { std.sys.Env, std.sys.Net } fails { TelltaleError } {
+    match std.sys.Env.var_non_empty(METRICS_ENV_ADDR) {
+        .None => .None,
+        .Some(addr) => .Some(MetricsServer.bind(addr)?),
+    }
+}
+
+/// Serves one already-accepted client fd; increments `srv.scrapes_total` ONLY on successful 200 OK `GET /metrics`.
+pub fn MetricsServer.serve_conn(
+    mut srv: MetricsServer,
+    exp: MetricsExporter,
+    move fd: std.os.Fd,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => {
+            srv.errors_total += 1u64
+            close_metrics_fd(move fd)
+            return false
+        }
+    }
+    let head_res = recv_http_head_fd(fd, METRICS_MAX_HEADER_BYTES, METRICS_READ_DEADLINE_NS, METRICS_READ_MAX_POLLS)
+    let resp = match head_res {
+        .Complete { head } => route_metrics_request_authed(head, exp, srv.scrapes_total, srv.platform, mut srv.auth),
+        .TooLarge => MetricsHttpResponse { status: 400u16, content_type: "text/plain; charset=utf-8", body: "request header too large\n", is_metrics_scrape: false },
+        .Timeout => { srv.errors_total += 1u64; close_metrics_fd(move fd); return false }
+        .Closed => { close_metrics_fd(move fd); return false }
+        .Error { reason: _ } => { srv.errors_total += 1u64; close_metrics_fd(move fd); return false }
+    }
+    let wire = format_metrics_http_response(resp)
+    let write_res = send_all_fd(fd, wire, METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+    close_metrics_fd(move fd)
+    match write_res {
+        .Complete { written: _ } => {
+            if resp.status == 200u16 && resp.is_metrics_scrape { srv.scrapes_total += 1u64 }
+            true
+        }
+        .Failed { reason: _, written: _ } => { srv.errors_total += 1u64; false }
+    }
+}
+
+/// Non-blocking accept pass serving up to 8 pending connections; platform series use a transient registry.
+pub fn MetricsServer.poll_once(mut srv: MetricsServer, exp: MetricsExporter) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
+    srv.poll_once_into(exp, mut reg)
+}
+
+/// Like `poll_once`, but records platform gauges into the caller's `MetricRegistry` and renders them from it.
+/// Platform probes (cgroup, Apple GPU, thermal) are refreshed once per pass that accepts a client, before
+/// serving, so every scrape reads fresh values without spawning probes on idle ticks.
+pub fn MetricsServer.poll_once_into(mut srv: MetricsServer, exp: MetricsExporter, mut reg: MetricRegistry) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if srv.listener_fd < 0 { return 0u64 }
+    let listener = std.os.from_raw(srv.listener_fd)
+    let served = 0u64
+    for _i in 0..8u64 {
+        let c = std.sys.Net.accept_nonblocking(listener) catch {
+            _ => { srv.listener_fd = std.os.into_raw(move listener); return served }
+        }
+        if served == 0u64 {
+            let ts = std.sys.Clock.now()
+            let _ = record_platform(mut reg, srv.probe_cache.get_or_refresh(ts), ts)
+            let (plat_body, _plat_n) = render_platform_prom(reg, ts)
+            srv.platform = plat_body
+        }
+        let _ = srv.serve_conn(exp, move c)
+        served += 1u64
+    }
+    srv.listener_fd = std.os.into_raw(move listener)
+    served
+}
+
+/// Closes the listening socket if open.
+pub fn MetricsServer.close(mut srv: MetricsServer) needs { std.sys.Net } {
+    if srv.listener_fd >= 0 {
+        let fd = std.os.from_raw(srv.listener_fd)
+        srv.listener_fd = -1
+        close_metrics_fd(move fd)
+    }
+}
