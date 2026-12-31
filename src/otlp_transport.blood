@@ -313,7 +313,8 @@ pub fn settle_spool_item(
         .Err(reason) => reason.clone(),
     }
     out.failed_total += 1u64
-    if next_attempts >= out.cfg.max_attempts || retry_reason.contains("tls transport unavailable") {
+    // `attempts` starts at 1 after the initial failed send; drop only after exceeding `max_attempts`.
+    if next_attempts > out.cfg.max_attempts || retry_reason.contains("tls transport unavailable") {
         out.dropped_total += 1u64; next_rep.dropped += 1u64
     } else {
         next_kept.push(OtlpSpooledBatch { body: item.body.clone(), attempts: next_attempts, reason: retry_reason })

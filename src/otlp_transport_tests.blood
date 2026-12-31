@@ -158,8 +158,9 @@ test "settle_spool_item keeps retryable batches, delivers on 2xx, and drops at m
     }
     let b1 = OtlpSpooledBatch { body: "{\"batch\":\"one\"}", attempts: 1u64, reason: "offline" }
     let b2 = OtlpSpooledBatch { body: "{\"batch\":\"two\"}", attempts: 1u64, reason: "offline" }
-    let b3 = OtlpSpooledBatch { body: "{\"batch\":\"three\"}", attempts: 2u64, reason: "offline" }
-    let rep0 = OtlpSpoolFlushReport { attempted: 0u64, delivered: 0u64, requeued: 0u64, dropped: 0u64, remaining: 3u64 }
+    let b3 = OtlpSpooledBatch { body: "{\"batch\":\"three\"}", attempts: 3u64, reason: "offline" }
+    let b_penult = OtlpSpooledBatch { body: "{\"batch\":\"penult\"}", attempts: 2u64, reason: "offline" }
+    let rep0 = OtlpSpoolFlushReport { attempted: 0u64, delivered: 0u64, requeued: 0u64, dropped: 0u64, remaining: 4u64 }
 
     // Retryable failure must keep item in kept queue with incremented attempts
     let (e1, k1, r1) = settle_spool_item(exp, b1, .Ok(502u16), [], rep0)
@@ -173,9 +174,13 @@ test "settle_spool_item keeps retryable batches, delivers on 2xx, and drops at m
     assert(r2.attempted == 2u64 && r2.delivered == 1u64)
     assert(e2.exported_total == 1u64 && e2.spool_delivered_total == 1u64)
 
-    // Item reaching max_attempts is dropped instead of looping forever
-    let (e3, k3, r3) = settle_spool_item(e2, b3, .Err("timeout"), k2, r2)
-    assert(k3.len() == 1u64 && r3.dropped == 1u64 && e3.dropped_total == 1u64)
+    // Item at attempts = 2 with max_attempts = 3 is requeued as attempts = 3 (no off-by-one drop)
+    let (e2b, k2b, r2b) = settle_spool_item(e2, b_penult, .Err("timeout"), k2, r2)
+    assert(k2b.len() == 2u64 && k2b[1].attempts == 3u64 && r2b.requeued == 2u64 && r2b.dropped == 0u64)
+
+    // Item exceeding max_attempts is dropped instead of looping forever
+    let (e3, k3, r3) = settle_spool_item(e2b, b3, .Err("timeout"), k2b, r2b)
+    assert(k3.len() == 2u64 && r3.dropped == 1u64 && e3.dropped_total == 1u64)
 
     // Previously spooled item delivered later succeeds and empties queue
     let (e4, k4, r4) = settle_spool_item(e3, k3[0].clone(), .Ok(200u16), [], r3)
@@ -213,10 +218,15 @@ test "export_rollup and export_from_receiver return updated counters and spool s
         assert(fr.attempted == 2u64 && fr.requeued == 2u64 && fr.delivered == 0u64 && fr.remaining == 2u64)
         assert(e3.spool.len() == 2u64 && e3.spool[0].attempts == 2u64 && e3.spool[1].attempts == 2u64)
 
-        // Once items reach max_attempts on another flush_spool, they are dropped cleanly
-        let (e4, dr) = e3.flush_spool(addr)
+        // Second flush_spool requeues items at attempts == max_attempts (3)
+        let (e4, fr2) = e3.flush_spool(addr)
+        assert(fr2.attempted == 2u64 && fr2.requeued == 2u64 && fr2.dropped == 0u64 && fr2.remaining == 2u64)
+        assert(e4.spool.len() == 2u64 && e4.spool[0].attempts == 3u64 && e4.spool[1].attempts == 3u64)
+
+        // Once items exceed max_attempts on another flush_spool, they are dropped cleanly
+        let (e5, dr) = e4.flush_spool(addr)
         assert(dr.attempted == 2u64 && dr.dropped == 2u64 && dr.requeued == 0u64 && dr.remaining == 0u64)
-        assert(e4.spool.is_empty() && e4.spool_bytes == 0u64)
+        assert(e5.spool.is_empty() && e5.spool_bytes == 0u64)
 
         let https_exp = ot_ok_exporter("https://127.0.0.1:${addr.port()}/v1/metrics")
         let (h1, ho1) = https_exp.export_rollup(addr, rx.runs.rollup(), 1700000000000000003u64)

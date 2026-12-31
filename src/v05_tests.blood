@@ -317,3 +317,64 @@ test "RollupWindow aggregates 60s window and emits valid OTLP JSON decodable by 
     assert(decoded is .Ok(_))
     assert(w.flushes_total == 1u64 && w.buckets.is_empty())
 }
+
+test "DiskFlightRing fails closed on corrupt >= 4 MiB file without wiping" {
+    provide { std.sys.Host } {
+        let path = v05_setup_ring_path("corrupt")
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => { assert(false); return } }
+        let tr = try { std.sys.Fs.truncate(fd, DISK_RING_MIN_BYTES)? }
+        let sentinel = std.bytes.of_str("CORRUPT_SENTINEL")
+        let wr = try { std.sys.Fs.write_at(fd, 0u64, sentinel.view_of())? }
+        let _ = std.sys.Fs.close(move fd) catch { _ => () }
+        assert(tr is .Ok(_) && wr is .Ok(_))
+
+        let open_res = try { DiskFlightRing.open(path, DISK_RING_MIN_BYTES, 256u64, true)? }
+        let rfd = std.sys.Fs.open(path, .Read) catch { _ => { let _ = std.sys.Fs.remove(path) catch { _ => () }; assert(false); return } }
+        let buf = std.bytes.Bytes.with_capacity(sentinel.len())
+        let n = std.sys.Fs.read_at(rfd, 0u64, sentinel.len(), mut buf) catch { _ => 0u64 }
+        let _ = std.sys.Fs.close(move rfd) catch { _ => () }
+        let _ = std.sys.Fs.remove(path) catch { _ => () }
+        assert(open_res is .Err(_))
+        assert(n == sentinel.len() && std.text.from_utf8_lossy(buf.view_of()) == "CORRUPT_SENTINEL")
+    }
+}
+
+test "RollupWindow guards due_ns overflow and preserves buckets on oversized drain" {
+    let huge_cfg = RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .EdgeUnreachable,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        node_id: "edge-ovf",
+        interval_s: 18_446_744_073_709_551_615u64,
+        max_series: ROLLUP_MAX_SERIES,
+    }
+    let w_ovf = RollupWindow.new(huge_cfg)
+    assert(w_ovf.record("app_ovf_metric", 1.0, 18_446_744_073_709_551_600u64))
+    assert(!w_ovf.should_flush(18_446_744_073_709_551_615u64))
+    let w_wrap = RollupWindow.new(RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .EdgeUnreachable,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        node_id: "edge-wrap",
+        interval_s: 60u64,
+        max_series: ROLLUP_MAX_SERIES,
+    })
+    assert(w_wrap.record("app_wrap_metric", 1.0, 18_446_744_073_709_551_600u64))
+    assert(!w_wrap.should_flush(18_446_744_073_709_551_615u64))
+    assert(!w_wrap.should_flush(100u64))
+
+    let big = RollupWindow.new(RollupPushConfig {
+        mode: .OtlpEdgePush,
+        reachability: .CiEphemeral,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        node_id: "ci-big",
+        interval_s: 60u64,
+        max_series: ROLLUP_MAX_SERIES,
+    })
+    for i in 0..ROLLUP_MAX_SERIES {
+        assert(big.record("app_rollup_overflow_test_series_name_${i}", 12345.5, 100u64 * V05_NS_S))
+    }
+    assert(big.drain_otlp_json(200u64 * V05_NS_S) is .None)
+    assert(big.flush_failures == 1u64 && big.flushes_total == 0u64)
+    assert(big.buckets.len() == ROLLUP_MAX_SERIES)
+}

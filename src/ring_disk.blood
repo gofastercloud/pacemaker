@@ -6,8 +6,6 @@ namespace telltale
 /// Minimum, maximum, default, and slot bounds for the circular disk flight-recorder ring.
 pub const DISK_RING_MIN_BYTES: u64 = 4_194_304u64
 pub const DISK_RING_MAX_BYTES: u64 = 16_777_216u64
-pub const DISK_RING_DEFAULT_BYTES: u64 = 4_194_304u64
-pub const DISK_RING_DEFAULT_SLOT_BYTES: u64 = 256u64
 pub const DISK_RING_MIN_SLOT_BYTES: u64 = 64u64
 pub const DISK_RING_MAX_SLOT_BYTES: u64 = 4096u64
 pub const DISK_RING_SUPERBLOCK_BYTES: u64 = 64u64
@@ -321,38 +319,48 @@ pub fn DiskFlightRing.open(
     let cur_size = std.sys.Fs.size(fd) catch {
         e => { close_ring_fd(move fd); fail .SinkFailed { reason: "disk ring size '${path}': ${e}" } }
     }
-    let sb_opt: Option<RingSuperblock> = if cur_size >= DISK_RING_MIN_BYTES { pick_superblock(fd) } else { .None }
     let rec_stats = RingRecoveryStats { recovered_records: 0u64, corrupt_skipped: 0u64, superblock_lag_recovered: 0u64 }
-    let sb = match sb_opt {
-        .Some(existing) => {
-            rec_stats = recover_forward_scan(fd, mut existing)
-            existing
+    let sb = if cur_size >= DISK_RING_MIN_BYTES {
+        match pick_superblock(fd) {
+            .Some(existing) => {
+                rec_stats = recover_forward_scan(fd, mut existing)
+                existing
+            }
+            .None => {
+                close_ring_fd(move fd)
+                fail .SinkFailed { reason: "disk ring '${path}': corrupt or invalid superblocks" }
+            }
         }
-        .None => {
-            std.sys.Fs.truncate(fd, file_bytes) catch {
-                e => { close_ring_fd(move fd); fail .SinkFailed { reason: "disk ring preallocate '${path}': ${e}" } }
+    } else {
+        std.sys.Fs.truncate(fd, file_bytes) catch {
+            e => { close_ring_fd(move fd); fail .SinkFailed { reason: "disk ring preallocate '${path}': ${e}" } }
+        }
+        let fresh = RingSuperblock {
+            version: DISK_RING_VERSION,
+            slot_bytes: slot_bytes.to_u32(),
+            file_bytes: file_bytes,
+            slot_count: disk_ring_slot_count(file_bytes, slot_bytes),
+            next_seq: 1u64,
+            wrapped_total: 0u64,
+        }
+        let wres = try {
+            let init_bytes = encode_superblock(fresh)
+            let _ = std.sys.Fs.write_at(fd, 0u64, init_bytes.view_of()) catch {
+                e => fail .SinkFailed { reason: "disk ring init superblock A: ${e}" }
             }
-            let fresh = RingSuperblock {
-                version: DISK_RING_VERSION,
-                slot_bytes: slot_bytes.to_u32(),
-                file_bytes: file_bytes,
-                slot_count: disk_ring_slot_count(file_bytes, slot_bytes),
-                next_seq: 1u64,
-                wrapped_total: 0u64,
+            let _ = std.sys.Fs.write_at(fd, DISK_RING_SUPERBLOCK_BYTES, init_bytes.view_of()) catch {
+                e => fail .SinkFailed { reason: "disk ring init superblock B: ${e}" }
             }
-            let wres = try {
-                let init_bytes = encode_superblock(fresh)
-                let _ = std.sys.Fs.write_at(fd, 0u64, init_bytes.view_of()) catch {
-                    e => fail .SinkFailed { reason: "disk ring init superblock A: ${e}" }
+            if sync_each_write {
+                std.sys.Fs.sync(fd, .Ordered) catch {
+                    e => fail .SinkFailed { reason: "disk ring init sync: ${e}" }
                 }
-                let _ = std.sys.Fs.write_at(fd, DISK_RING_SUPERBLOCK_BYTES, init_bytes.view_of()) catch {
-                    e => fail .SinkFailed { reason: "disk ring init superblock B: ${e}" }
-                }
+            } else {
                 std.sys.Fs.sync(fd, .Ordered) catch { _ => () }
             }
-            if wres is .Err(e) { close_ring_fd(move fd); fail e }
-            fresh
         }
+        if wres is .Err(e) { close_ring_fd(move fd); fail e }
+        fresh
     }
     DiskFlightRing { fd: std.os.into_raw(move fd), path: path.clone(), sb: sb, sync_each_write: sync_each_write, recovery: rec_stats }
 }
@@ -372,22 +380,39 @@ pub fn DiskFlightRing.append(
         .Ok(b) => b,
         .Err(msg) => fail .InvalidConfig { reason: msg },
     }
+    let next_sb = RingSuperblock {
+        version: ring.sb.version,
+        slot_bytes: ring.sb.slot_bytes,
+        file_bytes: ring.sb.file_bytes,
+        slot_count: ring.sb.slot_count,
+        next_seq: seq + 1u64,
+        wrapped_total: if seq > ring.sb.slot_count { ring.sb.wrapped_total + 1u64 } else { ring.sb.wrapped_total },
+    }
     let idx = disk_ring_slot_index(seq, ring.sb.slot_count)
     let off = DISK_RING_DATA_OFFSET + idx * slot_sz
     let fd = std.os.from_raw(ring.fd)
-    let res = try {
+    let sb_res = try {
         let _ = std.sys.Fs.write_at(fd, off, bytes.view_of()) catch {
             e => fail .SinkFailed { reason: "disk ring slot write: ${e}" }
         }
-        if seq > ring.sb.slot_count { ring.sb.wrapped_total += 1u64 }
-        ring.sb.next_seq = seq + 1u64
-        write_superblock_ab(fd, ring.sb)?
-        if ring.sync_each_write {
-            std.sys.Fs.sync(fd, .Ordered) catch { _ => () }
-        }
+        write_superblock_ab(fd, next_sb)?
     }
-    ring.fd = std.os.into_raw(move fd)
-    if res is .Err(e) { fail e }
+    if sb_res is .Err(e) {
+        ring.fd = std.os.into_raw(move fd)
+        fail e
+    }
+    ring.sb = next_sb
+    if ring.sync_each_write {
+        let sync_res = try {
+            std.sys.Fs.sync(fd, .Ordered) catch {
+                e => fail .SinkFailed { reason: "disk ring sync: ${e}" }
+            }
+        }
+        ring.fd = std.os.into_raw(move fd)
+        if sync_res is .Err(e) { fail e }
+    } else {
+        ring.fd = std.os.into_raw(move fd)
+    }
     seq
 }
 

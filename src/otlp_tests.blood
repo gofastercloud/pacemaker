@@ -213,3 +213,16 @@ test "otlp receiver ingests gen_ai metrics with dedup, normalisation, and histog
     let r6 = rx.handle_http("POST", "/v1/metrics", "application/json", bad_neg)
     assert(r6.status == 200u16 && r6.body.contains("partialSuccess"))
 }
+
+test "otlp receiver rejects negative token attributes instead of clamping to zero" {
+    let rx = OtlpReceiver.with_limits(16u64, 8u64)
+    let neg_str = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gen_ai.client.token.usage\",\"sum\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"-5\"}}]}]}}]}]}]}"
+    let r1 = rx.handle_http("POST", "/v1/metrics", "application/json", neg_str)
+    assert(r1.status == 200u16 && r1.body.contains("partialSuccess"))
+    assert(rx.rejected_points == 1u64 && rx.accepted_points == 0u64)
+
+    let neg_dbl = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"gen_ai.client.token.usage\",\"sum\":{\"dataPoints\":[{\"attributes\":[{\"key\":\"gen_ai.usage.output_tokens\",\"value\":{\"doubleValue\":-3.0}}]}]}}]}]}]}"
+    let r2 = rx.handle_http("POST", "/v1/metrics", "application/json", neg_dbl)
+    assert(r2.status == 200u16 && r2.body.contains("partialSuccess"))
+    assert(rx.rejected_points == 2u64 && rx.accepted_points == 0u64)
+}
