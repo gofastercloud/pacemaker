@@ -1,0 +1,270 @@
+/// Regression tests for W2B-1 API security, HTTP parsing, snooze, and SSE lifecycle fixes.
+namespace telltale
+
+fn send_http_req_hosts(
+    mut st: ApiState,
+    mut srv: ApiServer,
+    raw: str,
+    port: u16,
+    hosts: [str],
+    allow_ro: bool,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return "" } }
+    std.sys.Fs.write_all(c, std.bytes.of_str(raw).view_of()) catch { _ => assert(false) }
+    serve_http_conn_with_hosts(mut st, mut srv, s, .Some(port), hosts, allow_ro)
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = std.sys.Fs.read_some(c, mut buf) catch { _ => 0u64 }
+    let _ = std.sys.Fs.close(move c) catch { _ => () }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn new_tailnet_test_state() -> ApiState {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    st.registry.record("host_load_1m", [], 10u64, 1.5) catch { _ => assert(false) }
+    st.registry.record("alpha_secret", [], 10u64, 42.0) catch { _ => assert(false) }
+    st.ingest.extra_prom = "# HELP alpha_secret secret\n# TYPE alpha_secret gauge\nalpha_secret 42\n# HELP host_load_1m load\n# TYPE host_load_1m gauge\nhost_load_1m 1.5\n"
+    push_anomaly(mut st, "{\"type\":\"ingest_anomaly\",\"name\":\"alpha_secret\",\"ts\":10,\"value\":42}")
+    push_anomaly(mut st, "{\"type\":\"ingest_anomaly\",\"name\":\"host_load_1m\",\"ts\":10,\"value\":1.5}")
+    st.alarms.push(Alarm { id: 1u64, name: "alpha_secret", labels: [], gt: true, threshold: 10.0, firing: true })
+    st.alarms.push(Alarm { id: 2u64, name: "host_load_1m", labels: [], gt: true, threshold: 1.0, firing: true })
+    let _ = st.adv.add_rule(3u64, "secret_rule", [AdvCond { name: "alpha_secret", labels: [], op: "gt", threshold: 1.0, horizon_s: 0u64 }], true, 0u64)
+    let _ = st.adv.add_rule(4u64, "host_rule", [AdvCond { name: "host_load_1m", labels: [], op: "gt", threshold: 1.0, horizon_s: 0u64 }], true, 0u64)
+    st.ingest.auth.configure([NamespaceGrant { ns: "alpha", max_series: 4u64, can_read: true, can_write: true, uids: [], credential_hashes: [sha256_hex("tok_alpha")] }], .None)
+    st
+}
+
+test "tailnet readonly webui principal is scoped to built-in telemetry only" {
+    let p = tailnet_readonly_principal()
+    assert(p.authenticated && !p.all_access && p.can_read && !p.can_write && p.namespaces.is_empty())
+    assert(metric_visible_to("host_load_1m", p, .None))
+    assert(metric_visible_to("telltale_uptime_s", p, .None))
+    assert(!metric_visible_to("alpha_secret", p, .None))
+    assert(!metric_visible_to("cpu", p, .None))
+
+    provide { std.sys.Host } {
+        let st = new_tailnet_test_state()
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let hosts: Vec<str> = ["node.tail1234.ts.net:443"]
+        let hdr = "Host: node.tail1234.ts.net:443\r\n\r\n"
+
+        // Built-in metric readable; custom namespace metric denied with 403.
+        let r_host = send_http_req_hosts(mut st, mut srv, "GET /v1/query?name=host_load_1m HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_host.starts_with("HTTP/1.1 200 OK") && r_host.contains("host_load_1m"))
+        let r_alpha = send_http_req_hosts(mut st, mut srv, "GET /v1/query?name=alpha_secret HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_alpha.starts_with("HTTP/1.1 403 Forbidden"))
+        assert(send_http_req_hosts(mut st, mut srv, "GET /v1/metrics?namespace=alpha HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true).starts_with("HTTP/1.1 403 Forbidden"))
+        assert(send_http_req_hosts(mut st, mut srv, "GET /metrics?namespace=alpha HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true).starts_with("HTTP/1.1 403 Forbidden"))
+        assert(send_http_req_hosts(mut st, mut srv, "GET /v1/events?namespace=alpha HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true).starts_with("HTTP/1.1 403 Forbidden"))
+
+        // Collection routes return 200 OK with custom namespace entries stripped.
+        let r_m = send_http_req_hosts(mut st, mut srv, "GET /v1/metrics HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_m.starts_with("HTTP/1.1 200 OK") && r_m.contains("host_load_1m") && !r_m.contains("alpha_secret"))
+        let r_p = send_http_req_hosts(mut st, mut srv, "GET /metrics HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_p.starts_with("HTTP/1.1 200 OK") && r_p.contains("host_load_1m") && !r_p.contains("alpha_secret"))
+        let r_an = send_http_req_hosts(mut st, mut srv, "GET /v1/anomalies HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_an.starts_with("HTTP/1.1 200 OK") && r_an.contains("host_load_1m") && !r_an.contains("alpha_secret"))
+        let r_al = send_http_req_hosts(mut st, mut srv, "GET /v1/alarms HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_al.starts_with("HTTP/1.1 200 OK") && r_al.contains("host_load_1m") && !r_al.contains("alpha_secret"))
+        let r_rl = send_http_req_hosts(mut st, mut srv, "GET /v1/alarms/rules HTTP/1.1\r\n${hdr}", 9408u16, hosts.view_of(), true)
+        assert(r_rl.starts_with("HTTP/1.1 200 OK") && r_rl.contains("host_rule") && !r_rl.contains("secret_rule"))
+
+        // Direct handle_request_authed remains fail-closed (403) without all_access.
+        assert(handle_request_authed(mut st, "GET", "/v1/anomalies", "", p).status == 403u16)
+        assert(handle_request_authed(mut st, "GET", "/v1/alarms", "", p).status == 403u16)
+        assert(handle_request_authed(mut st, "GET", "/v1/alarms/rules", "", p).status == 403u16)
+    }
+}
+
+test "parse_head_meta rejects extra colon in Content-Length" {
+    assert(parse_head_meta(std.bytes.of_str("POST /v1/ingest HTTP/1.1\r\nContent-Length: 5:garbage").view_of()) is .None)
+    assert(parse_head_meta(std.bytes.of_str("POST /v1/ingest HTTP/1.1\r\nContent-Length: 5:").view_of()) is .None)
+    assert(parse_head_meta(std.bytes.of_str("POST /v1/ingest HTTP/1.1\r\nContent-Length: :5").view_of()) is .None)
+    // Extra colon in Host header remains valid.
+    assert(parse_head_meta(std.bytes.of_str("POST /v1/ingest HTTP/1.1\r\nHost: 127.0.0.1:9408\r\nContent-Length: 5").view_of()) is .Some(_))
+}
+
+test "ApiServer.start closes and unlinks uds when http listen fails" {
+    provide { std.sys.Host } {
+        let busy = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) catch { _ => { assert(false); return } }
+        let port = std.sys.Net.local_port(busy) catch { _ => { let _ = std.sys.Fs.close(move busy) catch { _ => () }; assert(false); return } }
+        let uds_path = "/tmp/telltale-w2b1-cleanup-${std.sys.Process.pid()}.sock"
+        let _ = std.sys.Fs.remove(uds_path) catch { _ => () }
+        let res = try { ApiServer.start(.Some(uds_path.clone()), .Some(port))? }
+        let _ = std.sys.Fs.close(move busy) catch { _ => () }
+        assert(res is .Err(_))
+        let st_res = try { std.sys.Fs.lstat(uds_path)? }
+        assert(st_res is .Err(_))
+    }
+}
+
+test "create_snooze gates caller-supplied now and DELETE /v1/snooze/:fp URL-decodes" {
+    let st = ApiState.new(MetricRegistry.with_defaults())
+    st.registry.record("cpu", [], 1000000000u64, 0.9) catch { _ => assert(false) }
+    let owner = AuthPrincipal.owner_all_access()
+
+    // Authenticated router always rejects caller-supplied now even when st.now_ns == 0.
+    assert(handle_request_authed(mut st, "POST", "/v1/snooze", "fingerprint=a%2Fb%3Ac&ttl_s=60&now=0", owner).status == 400u16)
+    // Pure router also rejects caller-supplied now once clock has been recorded.
+    st.record_clock(5000000000u64)
+    assert(handle_request(mut st, "POST", "/v1/snooze", "fingerprint=a%2Fb%3Ac&ttl_s=60&now=0").status == 400u16)
+    assert(handle_request_authed(mut st, "POST", "/v1/snooze", "fingerprint=a%2Fb%3Ac&ttl_s=60&now=0", owner).status == 400u16)
+
+    // Without now, uses max(st.now_ns, latest_ts) = 5s; until = 65s.
+    let ok = handle_request_authed(mut st, "POST", "/v1/snooze", "fingerprint=a%2Fb%3Ac&ttl_s=60", owner)
+    assert(ok.status == 201u16 && ok.body.contains("65000000000"))
+
+    // URL-decoded DELETE removes "a/b:c"; invalid encoding returns 400.
+    assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/a%2Fb%3A%ZZ", "", owner).status == 400u16)
+    assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/a%2Fb%3Ac", "", owner).status == 200u16)
+    assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/a%2Fb%3Ac", "", owner).status == 404u16)
+}
+
+test "dead SSE fds are pruned on idle pump and live idle SSE stays silent" {
+    provide { std.sys.Host } {
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let (c_live, s_live) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        let (c_dead, s_dead) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(c_live, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        std.sys.Fs.write_all(c_dead, std.bytes.of_str("GET /v1/events HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
+        serve_conn(mut st, mut srv, s_live)
+        serve_conn(mut st, mut srv, s_dead)
+        assert(srv.sse.len() == 2u64)
+        // Drain initial SSE headers on live client so we can confirm zero extra bytes on idle pump.
+        let hdr_buf = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Fs.read_some(c_live, mut hdr_buf) catch { _ => 0u64 }
+        // Close dead peer before idle pump.
+        let _ = std.sys.Fs.close(move c_dead) catch { _ => () }
+
+        srv.pump(mut st, current_uid())
+        assert(srv.sse.len() == 1u64)
+        assert(st.ingest.auth.sse_scopes.len() == 1u64)
+        // Confirm live SSE socket stayed non-blocking and received zero stray bytes.
+        std.sys.Net.set_nonblocking(c_live, true) catch { _ => () }
+        let probe = std.bytes.Bytes.with_capacity(64u64)
+        let pr = try { std.sys.Net.recv_upto(c_live, mut probe, 64u64)? }
+        assert(pr is .Err(e) && e.kind is .WouldBlock)
+
+        // Now close the live client and verify pump_daemon_api_with_hosts prunes it on an idle tick.
+        let _ = std.sys.Fs.close(move c_live) catch { _ => () }
+        let gate = DaemonLoopGate.new(st)
+        let empty: Vec<str> = []
+        assert(!pump_daemon_api_with_hosts(mut srv, mut st, mut gate, current_uid(), 100u64, empty.view_of(), false))
+        assert(srv.sse.len() == 0u64)
+        assert(st.ingest.auth.sse_scopes.len() == 0u64)
+    }
+}
+
+test "ApiServer.pump_with_hosts enforces allowlisted hosts and tailnet readonly flag" {
+    provide { std.sys.Host } {
+        let srv = ApiServer.start(.None, .Some(0u16)) catch { _ => { assert(false); return } }
+        let .Some(port) = listener_local_port(srv.http) else {
+            let _ = std.sys.Fs.close(std.os.from_raw(srv.http)) catch { _ => () }
+            assert(false)
+            return
+        }
+        let st = new_tailnet_test_state()
+        let hosts: Vec<str> = ["node.tail1234.ts.net:${port}"]
+
+        let cl_ok = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(cl_ok, std.bytes.of_str("GET /v1/query?name=host_load_1m HTTP/1.1\r\nHost: node.tail1234.ts.net:${port}\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump_with_hosts(mut st, current_uid(), hosts.view_of(), true)
+        let b1 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(cl_ok, mut b1) catch { _ => 0u64 }
+        let t1 = std.text.from_utf8_lossy(b1.view_of())
+        assert(t1.starts_with("HTTP/1.1 200 OK") && t1.contains("host_load_1m"))
+        let _ = std.sys.Fs.close(move cl_ok) catch { _ => () }
+
+        let cl_sec = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(cl_sec, std.bytes.of_str("GET /v1/query?name=alpha_secret HTTP/1.1\r\nHost: node.tail1234.ts.net:${port}\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump_with_hosts(mut st, current_uid(), hosts.view_of(), true)
+        let b2 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(cl_sec, mut b2) catch { _ => 0u64 }
+        assert(std.text.from_utf8_lossy(b2.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+        let _ = std.sys.Fs.close(move cl_sec) catch { _ => () }
+
+        let cl_bad = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => { assert(false); return } }
+        std.sys.Fs.write_all(cl_bad, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: evil.ts.net:${port}\r\n\r\n").view_of()) catch { _ => assert(false) }
+        srv.pump_with_hosts(mut st, current_uid(), hosts.view_of(), true)
+        let b3 = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Fs.read_some(cl_bad, mut b3) catch { _ => 0u64 }
+        assert(std.text.from_utf8_lossy(b3.view_of()).starts_with("HTTP/1.1 403 Forbidden"))
+        let _ = std.sys.Fs.close(move cl_bad) catch { _ => () }
+        let _ = std.sys.Fs.close(std.os.from_raw(srv.http)) catch { _ => () }
+    }
+}
+
+test "pump_daemon_api_with_hosts emits telltale.* metrics on private 0700 UDS when set and fails closed otherwise" {
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let sock = "/tmp/telltale-selfm-${pid}.sock"
+        let loose = "/tmp/telltale-selfm-${pid}-loose.sock"
+        let file_p = "/tmp/telltale-selfm-${pid}.file"
+        let link_p = "/tmp/telltale-selfm-${pid}.link"
+        let _ = std.sys.Fs.remove(sock) catch { _ => () }
+        let _ = std.sys.Fs.remove(loose) catch { _ => () }
+        let _ = std.sys.Fs.remove(file_p) catch { _ => () }
+        let _ = std.sys.Fs.remove(link_p) catch { _ => () }
+
+        let sample = DaemonSelfMetrics {
+            flushes: 1u64, skipped_ticks: 2u64, mutation_gen: 3u64,
+            sse_clients: 0u64, series_count: 1u64, samples_total: 4u64,
+            ingest_accepted_total: 0u64, ts_ns: 999u64,
+        }
+        let uid = current_uid()
+        assert((try { emit_self_metrics_uds_with_uid(sock, sample, uid)? }) is .Ok(false))
+        assert((try { emit_self_metrics_uds_with_uid(sock, sample, API_INVALID_UID)? }) is .Err(.SinkFailed { .. }))
+
+        std.sys.Fs.write(file_p, std.bytes.of_str("nope")) catch { _ => assert(false) }
+        assert((try { emit_self_metrics_uds_with_uid(file_p, sample, uid)? }) is .Err(.SinkFailed { .. }))
+        std.sys.Fs.symlink(file_p, link_p) catch { _ => assert(false) }
+        assert((try { emit_self_metrics_uds_with_uid(link_p, sample, uid)? }) is .Err(.SinkFailed { .. }))
+
+        let loose_fd = std.sys.Unix.listen_with_mode(loose, 4, 493u32) catch { _ => { assert(false); return } }
+        assert((try { emit_self_metrics_uds_with_uid(loose, sample, uid)? }) is .Err(.SinkFailed { .. }))
+        let _ = std.sys.Fs.close(move loose_fd) catch { _ => () }
+
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 448u32) catch { _ => { assert(false); return } }
+        assert((try { emit_self_metrics_uds_with_uid(sock, sample, uid + 1u32)? }) is .Err(.SinkFailed { .. }))
+        let c_rej = std.sys.Unix.accept(listener) catch { _ => { assert(false); return } }
+        let b_rej = std.bytes.Bytes.with_capacity(64u64)
+        assert((std.sys.Fs.read_some(c_rej, mut b_rej) catch { _ => 1u64 }) == 0u64)
+        let _ = std.sys.Fs.close(move c_rej) catch { _ => () }
+
+        let st = ApiState.new(MetricRegistry.with_defaults())
+        st.registry.record("host_load_1m", [], 100u64, 1.25) catch { _ => assert(false) }
+        let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
+        let gate = DaemonLoopGate.new(st)
+        let empty: Vec<str> = []
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set(SELF_METRICS_ENV_UDS, sock)
+            assert(!pump_daemon_api_with_hosts(mut srv, mut st, mut gate, uid, 1000u64, empty.view_of(), false))
+            let c1 = std.sys.Unix.accept(listener) catch { _ => { assert(false); return } }
+            let buf1 = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = std.sys.Fs.read_some(c1, mut buf1) catch { _ => 0u64 }
+            let t1 = std.text.from_utf8_lossy(buf1.view_of())
+            let _ = std.sys.Fs.close(move c1) catch { _ => () }
+            assert(t1.contains("\"name\":\"telltale.api.pump_skipped_ticks\",\"type\":\"counter\",\"value\":1,\"ts_ns\":1000"))
+            assert(t1.contains("\"name\":\"telltale.api.series_count\",\"type\":\"gauge\",\"value\":1,\"ts_ns\":1000"))
+            assert(t1.contains("\"name\":\"telltale.registry.samples_total\",\"type\":\"counter\",\"value\":1,\"ts_ns\":1000"))
+
+            gate.mark_dirty()
+            assert(pump_daemon_api_with_hosts(mut srv, mut st, mut gate, uid, 2000u64, empty.view_of(), false))
+            let c2 = std.sys.Unix.accept(listener) catch { _ => { assert(false); return } }
+            let buf2 = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = std.sys.Fs.read_some(c2, mut buf2) catch { _ => 0u64 }
+            let t2 = std.text.from_utf8_lossy(buf2.view_of())
+            let _ = std.sys.Fs.close(move c2) catch { _ => () }
+            assert(t2.contains("\"name\":\"telltale.api.pump_flushes\",\"type\":\"counter\",\"value\":1,\"ts_ns\":2000"))
+            assert(t2.contains("\"name\":\"telltale.api.mutation_gen\",\"type\":\"counter\",\"value\":0,\"ts_ns\":2000"))
+            assert(t2.contains("\"name\":\"telltale.ingest.accepted_total\",\"type\":\"counter\",\"value\":0,\"ts_ns\":2000"))
+        }
+
+        let _ = std.sys.Fs.close(move listener) catch { _ => () }
+        let _ = std.sys.Fs.remove(sock) catch { _ => () }
+        let _ = std.sys.Fs.remove(loose) catch { _ => () }
+        let _ = std.sys.Fs.remove(file_p) catch { _ => () }
+        let _ = std.sys.Fs.remove(link_p) catch { _ => () }
+    }
+}

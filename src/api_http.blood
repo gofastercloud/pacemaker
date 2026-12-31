@@ -110,11 +110,15 @@ pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServ
     }
     if http_port is .Some(port) {
         let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
-            e => fail .SinkFailed { reason: "api http listen: ${e}" }
+            e => {
+                cleanup_uds(mut srv)
+                fail .SinkFailed { reason: "api http listen: ${e}" }
+            }
         }
         std.sys.Net.set_nonblocking(fd, true) catch {
             e => {
                 close_quiet(move fd)
+                cleanup_uds(mut srv)
                 fail .SinkFailed { reason: "api http nonblocking: ${e}" }
             }
         }
@@ -139,6 +143,15 @@ fn is_webui_read_path(path: str) -> bool {
         || path == "/v1/events"
 }
 
+/// Built-in read-only principal for `TELLTALE_API_TAILNET_READONLY_WEBUI` (no `all_access` leak of custom namespaces).
+pub fn tailnet_readonly_principal() -> AuthPrincipal {
+    AuthPrincipal { authenticated: true, all_access: false, can_read: true, can_write: false, namespaces: [], is_owner_uds: false }
+}
+
+fn is_tailnet_filtered_route(path: str) -> bool {
+    path == "/v1/anomalies" || path == "/v1/alarms" || path == "/v1/alarms/rules"
+}
+
 fn resolve_conn_principal(
     mut st: ApiState,
     head_bytes: [u8],
@@ -157,7 +170,7 @@ fn resolve_conn_principal(
         if allow_tailnet_readonly_webui && !allow_default_read && method == "GET"
             && (is_webui_read_path(path) || path == "/metrics" || path == "/v1/anomalies" || path == "/v1/capsule")
             && parse_auth_header_digest(head_bytes) is .Missing {
-            return (.Some(AuthPrincipal.loopback_default_read()), 200u16, "")
+            return (.Some(tailnet_readonly_principal()), 200u16, "")
         }
         // Disable unauthenticated default-read fallback whenever remote/proxied hosts are allowlisted.
         let is_read = allow_default_read
@@ -253,7 +266,13 @@ fn serve_conn_with_guard(
                 return false
             }
             let body = std.text.from_utf8_lossy(raw.view_of()[head_end..(head_end + content_length)])
-            let api_resp = handle_request_authed(mut st, method, target, body, principal)
+            let api_resp = if is_http && allow_tailnet_readonly_webui && !allowed_hosts.is_empty()
+                && method == "GET" && is_tailnet_filtered_route(path)
+                && parse_auth_header_digest(head_bytes) is .Missing {
+                handle_tailnet_readonly_get(st, path, principal)
+            } else {
+                handle_request_authed(mut st, method, target, body, principal)
+            }
             mutated = is_mutating_response(method, api_resp.status)
             if method == "GET" && path == "/metrics" && api_resp.status == 200u16 {
                 format_http_response_with_type(api_resp, PROMETHEUS_CONTENT_TYPE)
@@ -360,44 +379,37 @@ pub fn accept_some(
     accept_some_with_hosts(mut st, mut srv, raw, check_uid, is_http, expected_port, empty.view_of(), false)
 }
 
-/// One non-blocking service cycle that accepts pending clients (same-UID only on UDS; CSRF-guarded on HTTP) then pushes SSE events.
-pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+/// One non-blocking service cycle that accepts pending clients (same-UID only on UDS;
+/// CSRF-guarded on HTTP with optional exact-match `allowed_hosts`), pushes SSE events,
+/// and prunes dead SSE streams even when idle.
+pub fn ApiServer.pump_with_hosts(
+    mut srv: ApiServer,
+    mut st: ApiState,
+    my_uid: u32,
+    allowed_hosts: [str],
+    allow_tailnet_readonly_webui: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     st.record_clock(std.sys.Clock.now())
+    let empty: Vec<str> = []
     if srv.uds >= 0 {
-        let _ = accept_some(mut st, mut srv, srv.uds, .Some(my_uid), false, .None)
+        let _ = accept_some_with_hosts(mut st, mut srv, srv.uds, .Some(my_uid), false, .None, empty.view_of(), false)
     }
     if srv.http >= 0 {
         let expected_port = listener_local_port(srv.http)
-        let _ = accept_some(mut st, mut srv, srv.http, .None, true, expected_port)
+        let _ = accept_some_with_hosts(mut st, mut srv, srv.http, .None, true, expected_port, allowed_hosts, allow_tailnet_readonly_webui)
     }
     let evs = collect_events(mut st)
     if evs.is_empty() {
+        prune_idle_sse(mut srv, mut st)
         return
     }
-    let alive: Vec<i32> = []
-    for i in 0..srv.sse.len() {
-        let raw_fd = srv.sse[i]
-        let scope = st.ingest.auth.sse_scope_of(raw_fd)
-        let fd = std.os.from_raw(raw_fd)
-        let ok = for j in 0..evs.len() {
-            if !event_visible_to(evs[j], scope.principal, scope.ns_filter) {
-                continue
-            }
-            let wr = send_all_fd(fd, sse_frame(evs[j]), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
-            if !(wr is .Complete { written: _ }) {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok {
-            alive.push(std.os.into_raw(move fd))
-        } else {
-            close_quiet(move fd)
-        }
-    }
-    st.ingest.auth.prune_sse(alive.clone())
-    srv.sse = alive
+    flush_sse_events(mut srv, mut st, evs)
+}
+
+/// One non-blocking service cycle that accepts pending clients (same-UID only on UDS; CSRF-guarded on HTTP) then pushes SSE events.
+pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let empty: Vec<str> = []
+    srv.pump_with_hosts(mut st, my_uid, empty.view_of(), false)
 }
 
 /// Legacy wrapper returning `current_uid_checked()` or `API_INVALID_UID` (never `0u32`/root) on failure.

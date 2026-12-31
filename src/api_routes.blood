@@ -197,7 +197,60 @@ pub fn handle_request_authed(mut st: ApiState, method: str, target: str, body: s
         let dec = authorize_all_access_route(mut st.ingest.auth.denied, p, method == "GET")
         if !dec.ok { return err_reply(dec.status, dec.error) }
     }
+    if method == "POST" && path == "/v1/snooze" && param(ps, "now") is .Some(_) {
+        return err_reply(400u16, "now parameter not allowed")
+    }
     handle_request(mut st, method, target, body)
+}
+
+/// Serves opt-in tailnet read-only WebUI collection routes strictly filtered to built-in telemetry.
+pub fn handle_tailnet_readonly_get(st: ApiState, path: str, p: AuthPrincipal) -> ApiResponse {
+    if path == "/v1/anomalies" {
+        let s = "{\"anomalies\":["
+        let first = true
+        for i in 0..st.anomalies.len() {
+            if !event_visible_to(st.anomalies[i], p, .None) { continue }
+            if !first { s.push(",") }
+            first = false
+            s.push(st.anomalies[i])
+        }
+        s.push("]}")
+        return reply(200u16, s)
+    }
+    if path == "/v1/alarms" {
+        let s = "{\"alarms\":["
+        let first = true
+        for i in 0..st.alarms.len() {
+            let a = st.alarms[i]
+            if !metric_visible_to(a.name, p, .None) { continue }
+            if !first { s.push(",") }
+            first = false
+            let op = if a.gt { "gt" } else { "lt" }
+            s.push("{\"id\":${a.id},\"name\":${std.json.encode(a.name)},\"labels\":${labels_json(a.labels)},\"op\":\"${op}\",\"threshold\":${a.threshold},\"firing\":${a.firing}}")
+        }
+        s.push("]}")
+        return reply(200u16, s)
+    }
+    if path == "/v1/alarms/rules" {
+        let now = st.adv.latest_ts(st.registry)
+        let s = "{\"rules\":["
+        let first = true
+        for i in 0..st.adv.rules.len() {
+            let r = st.adv.rules[i]
+            let vis = for j in 0..r.conds.len() {
+                if !metric_visible_to(r.conds[j].name, p, .None) { break false }
+            } else {
+                true
+            }
+            if !vis { continue }
+            if !first { s.push(",") }
+            first = false
+            s.push(rule_json(r, st.adv.is_snoozed(r.fingerprint, now)))
+        }
+        s.push("]}")
+        return reply(200u16, s)
+    }
+    err_reply(403u16, "all-access scope required")
 }
 
 fn parse_cond(raw: str) -> Option<AdvCond> {
@@ -307,8 +360,12 @@ fn create_snooze(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
         return err_reply(400u16, "missing fingerprint or id")
     }
     if fp.len() == 0u64 || fp.len() > 256u64 { return err_reply(400u16, "fingerprint must be 1..256 bytes") }
-    let now = st.adv.latest_ts(st.registry)
+    let latest = st.adv.latest_ts(st.registry)
+    let now = if st.now_ns > latest { st.now_ns } else { latest }
     if param(ps, "now") is .Some(raw) {
+        if st.now_ns > 0u64 {
+            return err_reply(400u16, "now parameter not allowed")
+        }
         now = std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid now") }
     }
     match st.adv.snooze(fp, ttl, now) {
@@ -370,7 +427,13 @@ fn adv_route(mut st: ApiState, method: str, path: str, ps: Vec<(str, str)>) -> O
         return .Some(err_reply(404u16, "no such id"))
     }
     if method == "DELETE" && path.starts_with("/v1/snooze/") {
-        if st.adv.unsnooze(path[11u64..path.len()].clone()) { return .Some(reply(200u16, "{\"deleted\":1}")) }
+        let .Some(fp) = decode_param(path[11u64..path.len()].clone()) else {
+            return .Some(err_reply(400u16, "invalid percent-encoding"))
+        }
+        if fp.len() == 0u64 || fp.len() > 256u64 {
+            return .Some(err_reply(400u16, "fingerprint must be 1..256 bytes"))
+        }
+        if st.adv.unsnooze(fp) { return .Some(reply(200u16, "{\"deleted\":1}")) }
         return .Some(err_reply(404u16, "no such snooze"))
     }
     .None

@@ -260,19 +260,42 @@ pub fn ApiServer.accept_all_with_hosts(
     mutated
 }
 
-/// Flushes pending events and SSE streams via `ApiServer.pump` without running `accept_some` a second time.
+/// Flushes pending events and SSE streams via `ApiServer.pump_with_hosts` without running `accept_some` a second time.
 fn flush_sse_via_pump(
     mut srv: ApiServer,
     mut st: ApiState,
     my_uid: u32,
+    allowed_hosts: [str],
+    allow_tailnet_readonly_webui: bool,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let saved_uds = srv.uds
     let saved_http = srv.http
     srv.uds = -1
     srv.http = -1
-    srv.pump(mut st, my_uid)
+    srv.pump_with_hosts(mut st, my_uid, allowed_hosts, allow_tailnet_readonly_webui)
     srv.uds = saved_uds
     srv.http = saved_http
+}
+
+fn emit_daemon_self_metrics(
+    srv: ApiServer,
+    st: ApiState,
+    gate: DaemonLoopGate,
+    my_uid: u32,
+    sample_gen: u64,
+    now_ns: u64,
+) needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let m = DaemonSelfMetrics {
+        flushes: gate.flushes,
+        skipped_ticks: gate.skipped_ticks,
+        mutation_gen: gate.mutation_gen,
+        sse_clients: srv.sse.len(),
+        series_count: st.registry.series_count(),
+        samples_total: sample_gen,
+        ingest_accepted_total: st.ingest.accepted_total,
+        ts_ns: now_ns,
+    }
+    let _ = emit_self_metrics_uds_from_env(m, my_uid)
 }
 
 /// Non-blocking daemon API pump with optional exact-match `allowed_hosts` allowlist for HTTP CSRF checks.
@@ -284,7 +307,7 @@ pub fn pump_daemon_api_with_hosts(
     now_ns: u64,
     allowed_hosts: [str],
     allow_tailnet_readonly_webui: bool,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     st.record_clock(now_ns)
     st.ingest.default_ts_ns = now_ns
     if srv.accept_all_with_hosts(mut st, my_uid, allowed_hosts, allow_tailnet_readonly_webui) {
@@ -293,14 +316,18 @@ pub fn pump_daemon_api_with_hosts(
     let sample_gen = registry_sample_gen(st.registry)
     if !should_flush_events(gate, st, sample_gen) {
         gate.skipped_ticks += 1u64
+        prune_idle_sse(mut srv, mut st)
+        emit_daemon_self_metrics(srv, st, gate, my_uid, sample_gen, now_ns)
         return false
     }
     gate.dirty = false
     gate.last_mutation_gen = gate.mutation_gen
     gate.flushes += 1u64
-    flush_sse_via_pump(mut srv, mut st, my_uid)
-    gate.last_sample_gen = registry_sample_gen(st.registry)
+    flush_sse_via_pump(mut srv, mut st, my_uid, allowed_hosts, allow_tailnet_readonly_webui)
+    let after_gen = registry_sample_gen(st.registry)
+    gate.last_sample_gen = after_gen
     gate.last_accepted_total = st.ingest.accepted_total
+    emit_daemon_self_metrics(srv, st, gate, my_uid, after_gen, now_ns)
     true
 }
 
@@ -313,7 +340,7 @@ pub fn pump_daemon_api(
     mut gate: DaemonLoopGate,
     my_uid: u32,
     now_ns: u64,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let empty: Vec<str> = []
     pump_daemon_api_with_hosts(mut srv, mut st, mut gate, my_uid, now_ns, empty.view_of(), false)
 }

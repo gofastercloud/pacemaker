@@ -368,6 +368,7 @@ pub fn parse_head_meta(head: [u8]) -> Option<(str, str, u64)> {
         let key = kv[0].trim().lower()
         if key == "transfer-encoding" { return .None }
         if key == "content-length" {
+            if kv.len() != 2u64 { return .None }
             let vraw = kv[1].trim()
             let bs = std.bytes.of_str(vraw)
             if bs.is_empty() { return .None }

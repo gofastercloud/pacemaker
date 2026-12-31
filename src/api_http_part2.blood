@@ -1,0 +1,156 @@
+/// SSE lifecycle and UDS cleanup helpers split from `api_http.blood`.
+namespace telltale
+
+fn cleanup_uds(mut srv: ApiServer) needs { std.sys.Fs } {
+    if srv.uds >= 0 {
+        close_quiet(std.os.from_raw(srv.uds))
+        srv.uds = -1
+    }
+    if !srv.uds_path.is_empty() {
+        let _ = std.sys.Fs.remove(srv.uds_path) catch { _ => () }
+        srv.uds_path = ""
+    }
+}
+
+/// Non-blockingly probes connected SSE sockets and closes/prunes any disconnected peers on idle ticks.
+pub fn prune_idle_sse(mut srv: ApiServer, mut st: ApiState) needs { std.sys.Fs, std.sys.Net } {
+    if srv.sse.is_empty() {
+        return
+    }
+    let alive: Vec<i32> = []
+    let dropped = false
+    let probe = std.bytes.Bytes.with_capacity(1u64)
+    for i in 0..srv.sse.len() {
+        let fd = std.os.from_raw(srv.sse[i])
+        probe.clear()
+        let res = try { std.sys.Net.recv_upto(fd, mut probe, 1u64)? }
+        let is_alive = match res {
+            .Ok(0u64) => false,
+            .Ok(_) => true,
+            .Err(e) => e.kind is .WouldBlock,
+        }
+        if is_alive {
+            alive.push(std.os.into_raw(move fd))
+        } else {
+            dropped = true
+            close_quiet(move fd)
+        }
+    }
+    if dropped {
+        st.ingest.auth.prune_sse(alive.clone())
+    }
+    srv.sse = alive
+}
+
+fn flush_sse_events(mut srv: ApiServer, mut st: ApiState, evs: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let alive: Vec<i32> = []
+    for i in 0..srv.sse.len() {
+        let raw_fd = srv.sse[i]
+        let scope = st.ingest.auth.sse_scope_of(raw_fd)
+        let fd = std.os.from_raw(raw_fd)
+        let ok = for j in 0..evs.len() {
+            if !event_visible_to(evs[j], scope.principal, scope.ns_filter) {
+                continue
+            }
+            let wr = send_all_fd(fd, sse_frame(evs[j]), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+            if !(wr is .Complete { written: _ }) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            alive.push(std.os.into_raw(move fd))
+        } else {
+            close_quiet(move fd)
+        }
+    }
+    st.ingest.auth.prune_sse(alive.clone())
+    srv.sse = alive
+}
+
+/// Optional env var pointing to a private mode-0700 UDS receiving `telltale.*` self-metrics JSONL.
+pub const SELF_METRICS_ENV_UDS: str = "TELLTALE_SELF_METRICS_UDS"
+
+/// Snapshot of real daemon API/registry/ingest metrics emitted by `pump_daemon_api_with_hosts`.
+@derive(Eq, Show)
+pub struct DaemonSelfMetrics {
+    pub flushes: u64,
+    pub skipped_ticks: u64,
+    pub mutation_gen: u64,
+    pub sse_clients: u64,
+    pub series_count: u64,
+    pub samples_total: u64,
+    pub ingest_accepted_total: u64,
+    pub ts_ns: u64,
+}
+
+/// Renders real `telltale.*` metrics as newline-delimited JSON records.
+pub fn format_self_metrics_jsonl(m: DaemonSelfMetrics) -> str {
+    let s = ""
+    s.push("{\"name\":\"telltale.api.pump_flushes\",\"type\":\"counter\",\"value\":${m.flushes},\"ts_ns\":${m.ts_ns}}\n")
+    s.push("{\"name\":\"telltale.api.pump_skipped_ticks\",\"type\":\"counter\",\"value\":${m.skipped_ticks},\"ts_ns\":${m.ts_ns}}\n")
+    s.push("{\"name\":\"telltale.api.mutation_gen\",\"type\":\"counter\",\"value\":${m.mutation_gen},\"ts_ns\":${m.ts_ns}}\n")
+    s.push("{\"name\":\"telltale.api.sse_clients\",\"type\":\"gauge\",\"value\":${m.sse_clients},\"ts_ns\":${m.ts_ns}}\n")
+    s.push("{\"name\":\"telltale.api.series_count\",\"type\":\"gauge\",\"value\":${m.series_count},\"ts_ns\":${m.ts_ns}}\n")
+    s.push("{\"name\":\"telltale.registry.samples_total\",\"type\":\"counter\",\"value\":${m.samples_total},\"ts_ns\":${m.ts_ns}}\n")
+    s.push("{\"name\":\"telltale.ingest.accepted_total\",\"type\":\"counter\",\"value\":${m.ingest_accepted_total},\"ts_ns\":${m.ts_ns}}\n")
+    s
+}
+
+/// Emits `telltale.*` metrics to a verified non-symlink mode-0700 UDS owned by `expected_uid`.
+/// Returns `false` when the socket is absent or not listening; fails closed on mode/symlink/UID violations.
+pub fn emit_self_metrics_uds_with_uid(
+    sock: str,
+    m: DaemonSelfMetrics,
+    expected_uid: u32,
+) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { TelltaleError } {
+    if expected_uid == API_INVALID_UID {
+        fail .SinkFailed { reason: "self metrics invalid expected uid" }
+    }
+    let st = std.sys.Fs.lstat(sock) catch {
+        e => {
+            if e.kind == .NotFound {
+                return false
+            }
+            fail .SinkFailed { reason: "self metrics lstat '${sock}': ${e}" }
+        }
+    }
+    check_uds_mode(st.kind, st.mode, sock)?
+    let fd = std.sys.Unix.connect(sock) catch {
+        _ => return false
+    }
+    let peer = std.sys.Unix.peer(fd) catch {
+        e => {
+            close_quiet(move fd)
+            fail .SinkFailed { reason: "self metrics peer check '${sock}': ${e}" }
+        }
+    }
+    if peer.uid() != expected_uid {
+        close_quiet(move fd)
+        fail .SinkFailed { reason: "self metrics peer uid mismatch for '${sock}'" }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    let wr = send_all_fd(fd, format_self_metrics_jsonl(m), METRICS_WRITE_DEADLINE_NS, METRICS_WRITE_MAX_RETRIES)
+    close_quiet(move fd)
+    wr is .Complete { written: _ }
+}
+
+/// Emits `telltale.*` metrics when `TELLTALE_SELF_METRICS_UDS` is set (fail-closed, non-fatal).
+pub fn emit_self_metrics_uds_from_env(
+    m: DaemonSelfMetrics,
+    expected_uid: u32,
+) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let .Some(sock) = std.sys.Env.var_non_empty(SELF_METRICS_ENV_UDS) else {
+        return false
+    }
+    let trimmed = sock.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let res = try { emit_self_metrics_uds_with_uid(trimmed, m, expected_uid)? }
+    match res {
+        .Ok(sent) => sent,
+        .Err(_) => false,
+    }
+}
