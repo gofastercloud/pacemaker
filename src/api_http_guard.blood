@@ -14,17 +14,12 @@ pub fn current_uid_checked() -> u32 needs { std.sys.Unix, std.sys.Fs } fails { T
     let (a, b) = std.sys.Unix.pair() catch {
         e => fail .SinkFailed { reason: "current_uid socketpair failed: ${e}" }
     }
+    defer std.sys.Fs.close_quiet(move a)
+    defer std.sys.Fs.close_quiet(move b)
     let peer = std.sys.Unix.peer(a) catch {
-        e => {
-            let _ = std.sys.Fs.close(move a) catch { _ => () }
-            let _ = std.sys.Fs.close(move b) catch { _ => () }
-            fail .SinkFailed { reason: "current_uid peer lookup failed: ${e}" }
-        }
+        e => fail .SinkFailed { reason: "current_uid peer lookup failed: ${e}" }
     }
-    let uid = peer.uid()
-    let _ = std.sys.Fs.close(move a) catch { _ => () }
-    let _ = std.sys.Fs.close(move b) catch { _ => () }
-    uid
+    peer.uid()
 }
 
 /// Validates UDS inode kind, POSIX socket type (`S_IFSOCK`), and exact mode `0700`.
@@ -50,15 +45,12 @@ pub fn verify_existing_uds_ok(path: str, expected_uid: u32) -> bool needs { std.
     }
     match (try { std.sys.Unix.connect(path)? }) {
         .Ok(fd) => {
-            let pr = try { std.sys.Unix.peer(fd)? }
-            let _ = std.sys.Fs.close(move fd) catch { _ => () }
-            match pr {
-                .Ok(peer) => {
-                    check_uds_stat(skind, smode, peer.uid(), expected_uid, path)?
-                    fail .SinkFailed { reason: "api uds path '${path}' already in use" }
-                }
-                .Err(e) => fail .SinkFailed { reason: "api uds peer check '${path}': ${e}" },
+            defer std.sys.Fs.close_quiet(move fd)
+            let peer = std.sys.Unix.peer(fd) catch {
+                e => fail .SinkFailed { reason: "api uds peer check '${path}': ${e}" }
             }
+            check_uds_stat(skind, smode, peer.uid(), expected_uid, path)?
+            fail .SinkFailed { reason: "api uds path '${path}' already in use" }
         }
         .Err(e) => match e.kind {
             .Other { code } => if code == std.os.ECONNREFUSED { true } else { fail .SinkFailed { reason: "api uds probe '${path}': ${e}" } },
@@ -71,8 +63,8 @@ pub fn verify_existing_uds_ok(path: str, expected_uid: u32) -> bool needs { std.
 /// Verifies a newly bound UDS path is a `S_IFSOCK` inode with mode `0700` (unlinks on failure).
 pub fn verify_created_uds(path: str) needs { std.sys.Fs } fails { TelltaleError } {
     let s = std.sys.Fs.lstat(path) catch { e => fail .SinkFailed { reason: "api uds post-bind lstat '${path}': ${e}" } }
-    let chk = try { check_uds_mode(s.kind, s.mode, path)? }
-    if chk is .Err(e) { let _ = std.sys.Fs.remove(path) catch { _ => () }; fail e }
+    errdefer { let _ = try { std.sys.Fs.remove(path)? } }
+    check_uds_mode(s.kind, s.mode, path)?
 }
 
 /// Returns the bound TCP port of `raw_http_fd`, or `.None` on failure (never falls back to `0`).
@@ -82,17 +74,6 @@ pub fn listener_local_port(raw_http_fd: i32) -> Option<u16> needs { std.sys.Net 
     let res = try { std.sys.Net.local_port(listener)? }
     let _ = std.os.into_raw(move listener)
     match res { .Ok(port) => if port > 0u16 { .Some(port) } else { .None }, .Err(_) => .None }
-}
-
-priv fn parse_strict_port(raw: str) -> Option<u16> {
-    let bs = std.bytes.of_str(raw)
-    if bs.is_empty() || bs.len() > 5u64 || bs[0] == 48u8 { return .None }
-    let acc = 0u64
-    for i in 0..bs.len() {
-        if bs[i] < 48u8 || bs[i] > 57u8 { return .None }
-        acc = acc * 10u64 + (bs[i] - 48u8).to_u64()
-    }
-    if acc == 0u64 || acc > 65535u64 { .None } else { .Some(acc.to_u16()) }
 }
 
 priv fn bad_authority_char(s: str) -> bool {
@@ -214,12 +195,10 @@ pub fn parse_allowed_hosts(raw: str) -> Vec<str> fails { TelltaleError } {
         let .Some(canon) = parse_allowed_host_entry(item) else {
             fail .InvalidConfig { reason: "invalid TELLTALE_API_ALLOWED_HOSTS entry '${item}': expected exact host:port" }
         }
-        let seen = false
-        for j in 0..out.len() {
-            if out[j] == canon {
-                seen = true
-                break
-            }
+        let seen = for j in 0..out.len() {
+            if out[j] == canon { break true }
+        } else {
+            false
         }
         if !seen {
             out.push(canon)
@@ -383,16 +362,15 @@ pub fn parse_head_meta(head: [u8]) -> Option<(str, str, u64)> {
 
 /// Reads one HTTP/1.x request from non-blocking `fd`, tracking raw byte lengths without lossy UTF-8 truncation.
 pub fn api_read_request(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64, max_polls: u64) -> ApiReadResult needs { std.sys.Net, std.sys.Clock } {
-    let raw: Vec<u8> = []
+    let buf_cap = if max_bytes < METRICS_MAX_HEADER_BYTES { max_bytes } else { METRICS_MAX_HEADER_BYTES }
+    let raw = std.bytes.Bytes.with_capacity(buf_cap)
+    let buf = std.bytes.Bytes.with_capacity(buf_cap)
     let head_end: Option<u64> = .None
     let content_len = 0u64
     let polls = 0u64
-    let buf_cap = if max_bytes < METRICS_MAX_HEADER_BYTES { max_bytes } else { METRICS_MAX_HEADER_BYTES }
-    let buf = std.bytes.Bytes.with_capacity(buf_cap)
     let start_ns = std.sys.Clock.now()
     while true {
-        let now_ns = std.sys.Clock.now()
-        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        let elapsed_ns = elapsed_since(start_ns)
         if elapsed_ns >= deadline_ns { return .Timeout }
         if raw.len() >= max_bytes { return .TooLarge }
         let rem = max_bytes - raw.len()
@@ -401,10 +379,10 @@ pub fn api_read_request(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64, max_pol
         let res = try { std.sys.Net.recv_upto(fd, mut buf, want)? }
         match res {
             .Ok(0u64) => return if head_end is .Some(he) && raw.len() >= he && (raw.len() - he) >= content_len {
-                .Complete { raw: raw, head_end: he, content_length: content_len }
-            } else if raw.is_empty() { .Closed } else { .BadRequest },
+                .Complete { raw: std.bytes.Bytes.into_vec(move raw), head_end: he, content_length: content_len }
+            } else if raw.len() == 0u64 { .Closed } else { .BadRequest },
             .Ok(n) => {
-                for i in 0..n { raw.push(buf.byte(i)) }
+                raw.push_bytes(buf.view_range(0u64, n))
                 if head_end is .None && find_header_end(raw.view_of()) is .Some(he) {
                     if he > METRICS_MAX_HEADER_BYTES { return .TooLarge }
                     let .Some((_m, _t, cl)) = parse_head_meta(raw.view_of()[0u64..(he - 4u64)]) else { return .BadRequest }
@@ -413,15 +391,13 @@ pub fn api_read_request(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64, max_pol
                     content_len = cl
                 }
                 if head_end is .Some(he) && (raw.len() - he) >= content_len {
-                    return .Complete { raw: raw, head_end: he, content_length: content_len }
+                    return .Complete { raw: std.bytes.Bytes.into_vec(move raw), head_end: he, content_length: content_len }
                 }
             }
             .Err(e) => if e.kind is .WouldBlock {
                 polls += 1u64
                 if polls >= max_polls { return .Timeout }
-                let rem_ns = if deadline_ns > elapsed_ns { deadline_ns - elapsed_ns } else { 0u64 }
-                let step_ns = if rem_ns < METRICS_POLL_BACKOFF_NS { rem_ns } else { METRICS_POLL_BACKOFF_NS }
-                if step_ns > 0u64 { std.sys.Clock.sleep(std.time.nanos(step_ns)) }
+                backoff_for_deadline(elapsed_ns, deadline_ns)
             } else { return .Closed },
         }
     }

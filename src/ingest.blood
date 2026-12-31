@@ -226,11 +226,10 @@ fn format_anomaly_event(a: IngestAnomaly) -> str {
 }
 
 fn update_series_stats(mut eng: IngestEngine, slot: u64, value: f64, ts_ns: u64) -> Option<IngestAnomaly> {
-    let st = eng.states[slot].clone()
-    let wz = st.welford.observe(value, eng.warmup, eng.z_threshold, eng.cooldown, true)
+    let wz = eng.states[slot].welford.observe(value, eng.warmup, eng.z_threshold, eng.cooldown, true)
     let mz: Option<f64> = .None
-    if st.window.len() >= eng.warmup && st.window.len() >= 3u64 {
-        let win = st.window.view_of()
+    if eng.states[slot].window.len() >= eng.warmup && eng.states[slot].window.len() >= 3u64 {
+        let win = eng.states[slot].window.view_of()
         if median(win) is .Some(med) {
             if mad(win) is .Some(d) {
                 let floor_d = if d < 0.25 { 0.25 } else { d }
@@ -238,34 +237,32 @@ fn update_series_stats(mut eng: IngestEngine, slot: u64, value: f64, ts_ns: u64)
             }
         }
     }
-    st.ewma.update(value)
-    push_mad_window(mut st, value)
-    st.last_value = value
-    st.last_ts = ts_ns
+    eng.states[slot].ewma.update(value)
+    push_mad_window(mut eng.states[slot], value)
+    eng.states[slot].last_value = value
+    eng.states[slot].last_ts = ts_ns
 
     let mad_hit = match mz {
         .Some(z) => abs_f64(z) >= eng.z_threshold,
         .None => false,
     }
-    let anom: Option<IngestAnomaly> = .None
     if wz is .Some(_) || mad_hit {
         let a = IngestAnomaly {
-            name: st.name.clone(),
-            labels: st.labels.clone(),
+            name: eng.states[slot].name.clone(),
+            labels: eng.states[slot].labels.clone(),
             ts_ns: ts_ns,
             value: value,
             welford_z: wz,
-            ewma_mean: st.ewma.mean,
+            ewma_mean: eng.states[slot].ewma.mean,
             mad_z: mz,
         }
         eng.anomalies_total += 1u64
         if eng.pending_events.len() < INGEST_MAX_EVENTS {
-            eng.pending_events.push(format_anomaly_event(a.clone()))
+            eng.pending_events.push(format_anomaly_event(a))
         }
-        anom = .Some(a)
+        return .Some(a)
     }
-    eng.states[slot] = st
-    anom
+    .None
 }
 
 /// Validates and ingests one external metric sample into `reg` and `eng`.
@@ -375,9 +372,7 @@ pub fn IngestEngine.ingest_with_clock(
 
 /// Drains and clears queued ingest anomaly SSE event payloads.
 pub fn IngestEngine.drain_events(mut eng: IngestEngine) -> Vec<str> {
-    let out = eng.pending_events.clone()
-    eng.pending_events = []
-    out
+    std.mem.take(mut eng.pending_events)
 }
 
 /// Renders all ingested external gauges/counters plus ingest self-metrics in

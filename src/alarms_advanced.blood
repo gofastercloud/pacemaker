@@ -129,7 +129,7 @@ fn rule_hit(reg: MetricRegistry, r: AdvRule) -> bool {
         return false
     }
     for i in 0..r.conds.len() {
-        let h = eval_cond(reg, r.conds[i].clone())
+        let h = eval_cond(reg, r.conds[i])
         if r.combine_and && !h { return false }
         if !r.combine_and && h { return true }
     }
@@ -157,8 +157,7 @@ pub fn AdvEngine.latest_ts(e: AdvEngine, reg: MetricRegistry) -> u64 {
     let best = e.now_ns
     for i in 0..e.rules.len() {
         for j in 0..e.rules[i].conds.len() {
-            let c = e.rules[i].conds[j].clone()
-            let pts = reg.recent(c.name, c.labels, 1u64)
+            let pts = reg.recent(e.rules[i].conds[j].name, e.rules[i].conds[j].labels, 1u64)
             if pts.len() > 0u64 && pts[0].ts_ns > best {
                 best = pts[0].ts_ns
             }
@@ -173,9 +172,8 @@ pub fn AdvEngine.add_rule(mut e: AdvEngine, id: u64, name: str, conds: Vec<AdvCo
         return .None
     }
     for i in 0..conds.len() {
-        let c = conds[i].clone()
-        let runway = c.op == "runway" || c.op == "runway_lt"
-        if !valid_adv_op(c.op) || (runway && c.horizon_s == 0u64) {
+        let runway = conds[i].op == "runway" || conds[i].op == "runway_lt"
+        if !valid_adv_op(conds[i].op) || (runway && conds[i].horizon_s == 0u64) {
             return .None
         }
     }
@@ -254,23 +252,21 @@ pub fn AdvEngine.evaluate(mut e: AdvEngine, reg: MetricRegistry, now_ns: u64) ->
         e.now_ns = now_ns
     }
     for i in 0..e.rules.len() {
-        let r = e.rules[i].clone()
-        let hit = rule_hit(reg, r.clone())
-        if !hit {
+        if !rule_hit(reg, e.rules[i]) {
             e.rules[i].pending = false
-            if r.firing {
+            if e.rules[i].firing {
                 e.rules[i].firing = false
-                out.push(adv_event("cleared", r, now_ns))
+                out.push(adv_event("cleared", e.rules[i], now_ns))
             }
             continue
         }
-        let since = if r.pending { r.pending_since_ns } else { now_ns }
+        let since = if e.rules[i].pending { e.rules[i].pending_since_ns } else { now_ns }
         e.rules[i].pending = true
         e.rules[i].pending_since_ns = since
-        let sustained = now_ns >= since && (now_ns - since) >= r.for_s * NS_PER_S
-        if !r.firing && sustained && !e.is_snoozed(r.fingerprint, now_ns) {
+        let sustained = now_ns >= since && (now_ns - since) >= e.rules[i].for_s * NS_PER_S
+        if !e.rules[i].firing && sustained && !e.is_snoozed(e.rules[i].fingerprint, now_ns) {
             e.rules[i].firing = true
-            out.push(adv_event("fired", r, now_ns))
+            out.push(adv_event("fired", e.rules[i], now_ns))
         }
     }
     out

@@ -93,9 +93,22 @@ pub fn backoff_for_deadline(elapsed_ns: u64, deadline_ns: u64) needs { std.sys.C
     }
 }
 
-priv fn elapsed_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+/// Returns elapsed nanoseconds since `start_ns`, clamped at `0` on clock rollback.
+pub fn elapsed_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+}
+
+/// Strictly parses a decimal TCP/UDP port in `1..=65535` (rejects empty and leading zeros).
+pub fn parse_strict_port(raw: str) -> Option<u16> {
+    let bs = std.bytes.of_str(raw)
+    if bs.is_empty() || bs.len() > 5u64 || bs[0] == 48u8 { return .None }
+    let acc = 0u64
+    for i in 0..bs.len() {
+        if bs[i] < 48u8 || bs[i] > 57u8 { return .None }
+        acc = acc * 10u64 + (bs[i] - 48u8).to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 { .None } else { .Some(acc.to_u16()) }
 }
 
 /// Reads an HTTP request header block from non-blocking `fd` until `\r\n\r\n`, size cap, or deadline.
@@ -144,7 +157,7 @@ pub enum WriteOutcome {
 }
 
 /// State machine for bounded partial/`WouldBlock` HTTP response writes (fails closed on error).
-@derive(Eq, Show)
+@derive(Eq, Show, Copy)
 pub struct WriteLoopState {
     pub offset: u64,
     pub total: u64,
