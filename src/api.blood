@@ -85,21 +85,63 @@ pub fn ApiState.record_clock(mut st: ApiState, now_ns: u64) {
 /// Buffers one anomaly event (pre-encoded JSON), dropping the oldest beyond `API_MAX_ANOMALIES`.
 pub fn push_anomaly(mut st: ApiState, move json: str) {
     if st.anomalies.len() >= API_MAX_ANOMALIES {
-        let kept: Vec<str> = []
-        for i in 1..st.anomalies.len() {
-            kept.push(st.anomalies[i].clone())
-        }
-        st.anomalies = kept
+        let _ = st.anomalies.try_remove(0u64)
     }
     st.anomalies.push(json)
 }
+
+@derive(std.Json)
+struct ErrorJson { pub error: str }
+
+@derive(std.Json)
+@std.Json(transparent)
+struct RawJsonItem { @std.Json(raw) pub raw: str }
+
+@derive(std.Json)
+struct AnomaliesListJson { pub anomalies: Vec<RawJsonItem> }
+
+@derive(std.Json)
+struct MetricEntryJson {
+    pub name: str,
+    @std.Json(rename: "namespace", omit_empty) pub ns: Option<str>,
+    @std.Json(omit_empty) pub source: Option<str>,
+    pub series: u64,
+    pub label_keys: Vec<str>,
+}
+
+@derive(std.Json)
+struct MetricsListJson { pub metrics: Vec<MetricEntryJson> }
+
+@derive(std.Json)
+struct SubJson { pub id: u64, pub name: str, pub labels: Map<str, str> }
+
+@derive(std.Json)
+struct SubsListJson { pub subscriptions: Vec<SubJson> }
+
+@derive(std.Json)
+struct AlarmJson { pub id: u64, pub name: str, pub labels: Map<str, str>, pub op: str, pub threshold: f64, pub firing: bool }
+
+@derive(std.Json)
+struct AlarmsListJson { pub alarms: Vec<AlarmJson> }
+
+@derive(std.Json)
+struct StatusJson { pub metrics: u64, pub subscriptions: u64, pub alarms: u64, pub rules: u64, pub anomalies: u64, pub learning: LearningStatus }
+
+@derive(std.Json)
+struct HealthzJson { pub status: str, pub uptime_s: u64, pub series: u64, pub samples: u64, pub alarms_firing: u64, pub learning: LearningStatus }
+
+@derive(std.Json)
+struct SampleEventJson { @std.Json(rename: "type") pub kind: str, pub sub: u64, pub name: str, pub ts: u64, pub value: f64 }
+
+@derive(std.Json)
+struct AlarmEventJson { @std.Json(rename: "type") pub kind: str, pub alarm: u64, pub name: str, pub value: f64, pub threshold: f64 }
 
 fn reply(status: u16, move body: str) -> ApiResponse {
     ApiResponse { status: status, body: body }
 }
 
 fn err_reply(status: u16, msg: str) -> ApiResponse {
-    reply(status, "{\"error\":${std.json.encode(msg)}}")
+    reply(status, std.json.encode(ErrorJson { error: msg.clone() }))
 }
 
 fn decode_param(raw: str) -> Option<str> {
@@ -179,44 +221,51 @@ fn labels_of(ps: Vec<(str, str)>) -> Vec<MetricLabel> {
 }
 
 fn labels_json(ls: Vec<MetricLabel>) -> str {
-    let s = "{"
-    for i in 0..ls.len() {
-        if i > 0u64 { s.push(",") }
-        s.push("${std.json.encode(ls[i].key)}:${std.json.encode(ls[i].value)}")
-    }
-    s.push("}")
-    s
+    std.json.encode(labels_map(ls.view_of()))
 }
 
-fn points_json(pts: Vec<SeriesPoint>) -> str {
-    let s = "["
-    for i in 0..pts.len() {
-        if i > 0u64 { s.push(",") }
-        s.push("[${pts[i].ts_ns},${pts[i].value}]")
+fn labels_map(ls: [MetricLabel]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0..ls.len() {
+        m.insert(ls[i].key.clone(), ls[i].value.clone())
     }
-    s.push("]")
-    s
+    m
+}
+
+fn alarm_to_json(a: Alarm) -> AlarmJson {
+    AlarmJson {
+        id: a.id,
+        name: a.name.clone(),
+        labels: labels_map(a.labels.view_of()),
+        op: if a.gt { "gt" } else { "lt" },
+        threshold: a.threshold,
+        firing: a.firing,
+    }
+}
+
+fn metric_entry_of(reg: MetricRegistry, name: str, with_meta: bool) -> MetricEntryJson {
+    let keys: Vec<str> = []
+    let series = 0u64
+    if reg.schema_of(name) is .Some(sc) {
+        series = sc.series_count
+        keys = sc.label_keys.clone()
+    }
+    MetricEntryJson {
+        name: name.clone(),
+        ns: if with_meta { .Some(metric_namespace(name)) } else { .None },
+        source: if with_meta { .Some(metric_source(name).clone()) } else { .None },
+        series: series,
+        label_keys: keys,
+    }
 }
 
 fn metrics_json(reg: MetricRegistry) -> str {
     let names = reg.metric_names()
-    let s = "{\"metrics\":["
+    let entries: Vec<MetricEntryJson> = []
     for i in 0..names.len() {
-        if i > 0u64 { s.push(",") }
-        let keys = "["
-        let series = 0u64
-        if reg.schema_of(names[i]) is .Some(sc) {
-            series = sc.series_count
-            for j in 0..sc.label_keys.len() {
-                if j > 0u64 { keys.push(",") }
-                keys.push(std.json.encode(sc.label_keys[j]))
-            }
-        }
-        keys.push("]")
-        s.push("{\"name\":${std.json.encode(names[i])},\"series\":${series},\"label_keys\":${keys}}")
+        entries.push(metric_entry_of(reg, names[i], false))
     }
-    s.push("]}")
-    s
+    std.json.encode(MetricsListJson { metrics: entries })
 }
 
 fn parse_id(raw: str) -> Option<u64> {
@@ -225,32 +274,32 @@ fn parse_id(raw: str) -> Option<u64> {
 }
 
 fn subs_json(st: ApiState) -> str {
-    let s = "{\"subscriptions\":["
+    let entries: Vec<SubJson> = []
     for i in 0..st.subs.len() {
-        if i > 0u64 { s.push(",") }
         let x = st.subs[i]
-        s.push("{\"id\":${x.id},\"name\":${std.json.encode(x.name)},\"labels\":${labels_json(x.labels)}}")
+        entries.push(SubJson { id: x.id, name: x.name.clone(), labels: labels_map(x.labels.view_of()) })
     }
-    s.push("]}")
-    s
+    std.json.encode(SubsListJson { subscriptions: entries })
 }
 
 fn alarms_json(st: ApiState) -> str {
-    let s = "{\"alarms\":["
+    let entries: Vec<AlarmJson> = []
     for i in 0..st.alarms.len() {
-        if i > 0u64 { s.push(",") }
-        let a = st.alarms[i]
-        let op = if a.gt { "gt" } else { "lt" }
-        s.push("{\"id\":${a.id},\"name\":${std.json.encode(a.name)},\"labels\":${labels_json(a.labels)},\"op\":\"${op}\",\"threshold\":${a.threshold},\"firing\":${a.firing}}")
+        entries.push(alarm_to_json(st.alarms[i]))
     }
-    s.push("]}")
-    s
+    std.json.encode(AlarmsListJson { alarms: entries })
 }
 
 /// Summary counts plus the current Learning Mode status (`GET /v1/status`).
 fn status_json(st: ApiState) -> str {
-    let metrics = st.registry.metric_names().len()
-    "{\"metrics\":${metrics},\"subscriptions\":${st.subs.len()},\"alarms\":${st.alarms.len()},\"rules\":${st.adv.rules.len()},\"anomalies\":${st.anomalies.len()},\"learning\":${std.json.encode(st.learn)}}"
+    std.json.encode(StatusJson {
+        metrics: st.registry.metric_names().len(),
+        subscriptions: st.subs.len(),
+        alarms: st.alarms.len(),
+        rules: st.adv.rules.len(),
+        anomalies: st.anomalies.len(),
+        learning: st.learn.clone(),
+    })
 }
 
 /// Counts currently firing threshold alarms and composite/runway rules.
@@ -267,7 +316,6 @@ pub fn count_firing_alarms(st: ApiState) -> u64 {
 
 /// Liveness and telemetry summary (`GET /healthz`) for both UDS and loopback HTTP.
 fn healthz_json(st: ApiState) -> str {
-    let series = st.registry.series_count()
     let samples = 0u64
     for i in 0..st.registry.rings.len() {
         samples += st.registry.rings[i].total_pushed
@@ -277,40 +325,43 @@ fn healthz_json(st: ApiState) -> str {
     } else {
         0u64
     }
-    let alarms_firing = count_firing_alarms(st)
-    "{\"status\":\"ok\",\"uptime_s\":${uptime_s},\"series\":${series},\"samples\":${samples},\"alarms_firing\":${alarms_firing},\"learning\":${std.json.encode(st.learn)}}"
+    std.json.encode(HealthzJson {
+        status: "ok",
+        uptime_s: uptime_s,
+        series: st.registry.series_count(),
+        samples: samples,
+        alarms_firing: count_firing_alarms(st),
+        learning: st.learn.clone(),
+    })
 }
 
 /// Buffered anomaly events, oldest first (`GET /v1/anomalies`).
 fn anomalies_json(st: ApiState) -> str {
-    let s = "{\"anomalies\":["
+    let items: Vec<RawJsonItem> = []
     for i in 0..st.anomalies.len() {
-        if i > 0u64 { s.push(",") }
-        s.push(st.anomalies[i])
+        items.push(RawJsonItem { raw: st.anomalies[i].clone() })
     }
-    s.push("]}")
-    s
+    std.json.encode(AnomaliesListJson { anomalies: items })
 }
 
 /// Removes entry `id` from subs (`is_sub`) or alarms; returns whether it existed.
 fn delete_entry(mut st: ApiState, is_sub: bool, id: u64) -> bool {
     if is_sub {
-        let kept: Vec<Subscription> = []
-        let found = false
         for i in 0..st.subs.len() {
-            if st.subs[i].id == id { found = true } else { kept.push(st.subs[i].clone()) }
+            if st.subs[i].id == id {
+                let _ = st.subs.try_remove(i)
+                return true
+            }
         }
-        st.subs = kept
-        found
     } else {
-        let kept: Vec<Alarm> = []
-        let found = false
         for i in 0..st.alarms.len() {
-            if st.alarms[i].id == id { found = true } else { kept.push(st.alarms[i].clone()) }
+            if st.alarms[i].id == id {
+                let _ = st.alarms.try_remove(i)
+                return true
+            }
         }
-        st.alarms = kept
-        found
     }
+    false
 }
 
 /// Routes `method path?query` + form-encoded `body` to a response (pure; no Clock/IO effects).
@@ -359,7 +410,13 @@ pub fn collect_events(mut st: ApiState) -> Vec<str> {
         let pts = st.registry.recent(sub.name, sub.labels, API_MAX_POINTS)
         for j in 0..pts.len() {
             if pts[j].ts_ns > sub.last_ts {
-                out.push("{\"type\":\"sample\",\"sub\":${sub.id},\"name\":${std.json.encode(sub.name)},\"ts\":${pts[j].ts_ns},\"value\":${pts[j].value}}")
+                out.push(std.json.encode(SampleEventJson {
+                    kind: "sample",
+                    sub: sub.id,
+                    name: sub.name.clone(),
+                    ts: pts[j].ts_ns,
+                    value: pts[j].value,
+                }))
                 st.subs[i].last_ts = pts[j].ts_ns
             }
         }
@@ -372,8 +429,13 @@ pub fn collect_events(mut st: ApiState) -> Vec<str> {
         let hit = if a.gt { v > a.threshold } else { v < a.threshold }
         if hit != a.firing {
             st.alarms[i].firing = hit
-            let kind = if hit { "alarm_fired" } else { "alarm_cleared" }
-            out.push("{\"type\":\"${kind}\",\"alarm\":${a.id},\"name\":${std.json.encode(a.name)},\"value\":${v},\"threshold\":${a.threshold}}")
+            out.push(std.json.encode(AlarmEventJson {
+                kind: if hit { "alarm_fired" } else { "alarm_cleared" },
+                alarm: a.id,
+                name: a.name.clone(),
+                value: v,
+                threshold: a.threshold,
+            }))
         }
     }
     let latest = st.adv.latest_ts(st.registry)

@@ -117,6 +117,11 @@ test "create_snooze gates caller-supplied now and DELETE /v1/snooze/:fp URL-deco
     assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/a%2Fb%3A%ZZ", "", owner).status == 400u16)
     assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/a%2Fb%3Ac", "", owner).status == 200u16)
     assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/a%2Fb%3Ac", "", owner).status == 404u16)
+
+    // Path-segment decoding keeps literal '+' intact (unlike form/query decoding).
+    assert(handle_request_authed(mut st, "POST", "/v1/snooze", "fingerprint=x%2By&ttl_s=60", owner).status == 201u16)
+    assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/x+y", "", owner).status == 200u16)
+    assert(handle_request_authed(mut st, "DELETE", "/v1/snooze/x+y", "", owner).status == 404u16)
 }
 
 test "dead SSE fds are pruned on idle pump and live idle SSE stays silent" {

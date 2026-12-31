@@ -16,8 +16,6 @@ pub const DISK_RING_VERSION: u32 = 1u32
 const RING_MAGIC_HI: u64 = 0x54544652u64 // "TTFR"
 const RING_MAGIC_LO: u64 = 0x30303031u64 // "0001"
 const RING_SLOT_MAGIC: u64 = 0x54545231u64 // "TTR1"
-const RING_U32_MASK: u64 = 4294967295u64
-const RING_CRC_POLY: u64 = 0xEDB88320u64
 
 /// Classification tag stored in each flight-recorder slot header.
 @derive(Eq, Show, Copy)
@@ -78,25 +76,16 @@ pub fn disk_ring_slot_count(file_bytes: u64, slot_bytes: u64) -> u64 {
 }
 
 /// Computes the circular slot index (`0..slot_count`) for 1-based sequence number `seq`.
-pub fn disk_ring_slot_index(seq: u64, slot_count: u64) -> u64 {
+pub fn disk_ring_slot_index(seq: u64, slot_count: u64) -> u64
+    ensures { r => slot_count == 0u64 || r < slot_count }
+{
     if seq == 0u64 || slot_count == 0u64 { return 0u64 }
     (seq - 1u64) % slot_count
 }
 
-/// Computes IEEE 802.3 CRC-32 over `data` (zero dependencies).
+/// Computes IEEE 802.3 CRC-32 over `data` using hardware-accelerated `std.hash.crc32`.
 pub fn crc32_bytes(data: [u8]) -> u32 {
-    let crc = RING_U32_MASK
-    for i in 0..data.len() {
-        crc = (crc ^ data[i].to_u64()) & RING_U32_MASK
-        for _b in 0..8u64 {
-            if (crc & 1u64) != 0u64 {
-                crc = ((crc >> 1u64) ^ RING_CRC_POLY) & RING_U32_MASK
-            } else {
-                crc = (crc >> 1u64) & RING_U32_MASK
-            }
-        }
-    }
-    ((crc ^ RING_U32_MASK) & RING_U32_MASK).to_u32()
+    std.hash.crc32(data)
 }
 
 priv fn ring_u32(buf: [u8], off: u64) -> u32 { read_u32_le(buf, off) ?? 0u32 }
@@ -168,12 +157,11 @@ pub struct FlightRecord {
 }
 
 priv fn slot_crc(buf: [u8], payload_len: u64) -> u32 {
-    let work = std.bytes.Bytes.with_capacity(28u64 + payload_len)
-    work.push_bytes(buf[0u64..28u64])
+    let crc = std.hash.crc32(buf[0u64..28u64])
     if payload_len > 0u64 {
-        work.push_bytes(buf[DISK_RING_SLOT_HDR_BYTES..(DISK_RING_SLOT_HDR_BYTES + payload_len)])
+        return std.hash.crc32_from(crc, buf[DISK_RING_SLOT_HDR_BYTES..(DISK_RING_SLOT_HDR_BYTES + payload_len)])
     }
-    crc32_bytes(work.view_of())
+    crc
 }
 
 /// Encodes one record into a zero-padded fixed `slot_bytes` buffer with CRC-32 checksum.
@@ -181,24 +169,20 @@ pub fn encode_ring_slot(rec: FlightRecord, slot_bytes: u64) -> Result<Vec<u8>, s
     validate_disk_ring_slot_size(slot_bytes)?
     if rec.seq == 0u64 { return .Err("slot sequence must be >= 1") }
     let payload_vec = std.bytes.of_str(rec.payload)
-    let max_payload = slot_bytes - DISK_RING_SLOT_HDR_BYTES
-    if payload_vec.len() > max_payload { return .Err("flight record payload exceeds slot capacity") }
+    if payload_vec.len() > slot_bytes - DISK_RING_SLOT_HDR_BYTES {
+        return .Err("flight record payload exceeds slot capacity")
+    }
     let b = std.bytes.Bytes.with_capacity(slot_bytes)
     b.push_u32_le(RING_SLOT_MAGIC.to_u32())
     b.push_u64_le(rec.seq)
     b.push_u64_le(rec.ts_ns)
     b.push_u32_le(rec.kind.tag())
     b.push_u32_le(payload_vec.len().to_u32())
-    b.push_u32_le(0u32)
+    let crc = std.hash.crc32_from(std.hash.crc32(b.view_of()), payload_vec.view_of())
+    b.push_u32_le(crc)
     b.push_bytes(payload_vec.view_of())
     while b.len() < slot_bytes { b.push_byte(0u8) }
-    let crc = slot_crc(b.view_of(), payload_vec.len())
-    let out = std.bytes.Bytes.into_vec(move b)
-    out[28u64] = (crc.to_u64() & 255u64).to_u8()
-    out[29u64] = ((crc.to_u64() >> 8u64) & 255u64).to_u8()
-    out[30u64] = ((crc.to_u64() >> 16u64) & 255u64).to_u8()
-    out[31u64] = ((crc.to_u64() >> 24u64) & 255u64).to_u8()
-    .Ok(out)
+    .Ok(std.bytes.Bytes.into_vec(move b))
 }
 
 /// Decodes and CRC-verifies a single fixed-size slot; `.None` when empty, torn, or corrupted.
@@ -305,14 +289,8 @@ pub fn DiskFlightRing.open(
     slot_bytes: u64,
     sync_each_write: bool,
 ) -> DiskFlightRing needs { std.sys.Fs } fails { TelltaleError } {
-    match validate_disk_ring_size(file_bytes) {
-        .Ok(_) => (),
-        .Err(msg) => fail .InvalidConfig { reason: msg },
-    }
-    match validate_disk_ring_slot_size(slot_bytes) {
-        .Ok(_) => (),
-        .Err(msg) => fail .InvalidConfig { reason: msg },
-    }
+    if validate_disk_ring_size(file_bytes) is .Err(msg) { fail .InvalidConfig { reason: msg } }
+    if validate_disk_ring_slot_size(slot_bytes) is .Err(msg) { fail .InvalidConfig { reason: msg } }
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch {
         e => fail .SinkFailed { reason: "disk ring open '${path}': ${e}" }
     }

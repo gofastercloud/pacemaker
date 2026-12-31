@@ -16,118 +16,127 @@ pub fn estimate_capsule_tokens(s: str) -> u64 {
     (s.len() + 3u64) / 4u64
 }
 
-fn fmt_1dp(v: f64) -> str {
-    if !is_finite_f64(v) {
-        return "0"
-    }
+@derive(std.Json)
+struct CapsulePayload {
+    pub state: str,
+    pub runway_s: Option<u64>,
+    pub bottleneck: str,
+    pub reason: str,
+    @std.Json(omit_empty) pub cpu: Option<f64>,
+    @std.Json(omit_empty) pub mem_free: Option<f64>,
+    @std.Json(omit_empty) pub swap: Option<f64>,
+    @std.Json(omit_empty) pub load: Option<f64>,
+    pub alarms: u64,
+    pub anoms: u64,
+    pub series: u64,
+    pub learn: bool,
+    pub top: Vec<str>,
+}
+
+@derive(std.Json)
+struct CapsuleMinimal {
+    pub state: str,
+    pub runway_s: Option<u64>,
+    pub alarms: u64,
+    pub anoms: u64,
+    pub series: u64,
+    pub learn: bool,
+    pub top: Vec<str>,
+}
+
+@derive(std.Json)
+struct CapsuleTiny {
+    pub state: str,
+    pub top: Vec<str>,
+}
+
+fn round_1dp(v: f64) -> f64 {
+    if !is_finite_f64(v) { return 0.0 }
     let neg = v < 0.0
     let mag = if neg { 0.0 - v } else { v }
     let clamped = if mag > 999999.0 { 999999.0 } else { mag }
     let tenths = (clamped * 10.0 + 0.5).to_u64()
-    let whole = tenths / 10u64
-    let frac = tenths % 10u64
-    let sign = if neg && tenths > 0u64 { "-" } else { "" }
-    if frac == 0u64 {
-        return "${sign}${whole}"
-    }
-    "${sign}${whole}.${frac}"
+    if tenths == 0u64 { return 0.0 }
+    let out = tenths.to_f64() / 10.0
+    if neg { 0.0 - out } else { out }
 }
 
-fn short_metric_name(name: str) -> str {
-    if name.len() <= CAPSULE_NAME_MAX {
-        return name.clone()
-    }
-    name[0u64..CAPSULE_NAME_MAX].clone()
+fn opt_vital(reg: MetricRegistry, metric: str) -> Option<f64> {
+    let pts = reg.recent(metric, [], 1u64)
+    if pts.len() > 0u64 { .Some(round_1dp(pts[0].value)) } else { .None }
 }
 
 fn push_top_unique(mut out: Vec<str>, name: str) {
-    if out.len() >= CAPSULE_MAX_TOP {
-        return
-    }
-    let short = short_metric_name(name)
-    if !out.contains(short) {
-        out.push(short)
-    }
+    if out.len() >= CAPSULE_MAX_TOP { return }
+    let short = if name.len() <= CAPSULE_NAME_MAX { name.clone() } else { name[0u64..CAPSULE_NAME_MAX].clone() }
+    if !out.contains(short) { out.push(short) }
 }
 
 fn collect_top_series(st: ApiState, p: AuthPrincipal) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..st.alarms.len() {
-        if st.alarms[i].firing && metric_visible_to(st.alarms[i].name, p, .None) {
-            push_top_unique(mut out, st.alarms[i].name)
-        }
+        if st.alarms[i].firing && metric_visible_to(st.alarms[i].name, p, .None) { push_top_unique(mut out, st.alarms[i].name) }
     }
     for i in 0..st.adv.rules.len() {
-        if st.adv.rules[i].firing && metric_visible_to(st.adv.rules[i].name, p, .None) {
-            push_top_unique(mut out, st.adv.rules[i].name)
-        }
+        if st.adv.rules[i].firing && metric_visible_to(st.adv.rules[i].name, p, .None) { push_top_unique(mut out, st.adv.rules[i].name) }
     }
     let fallback = ["host_mem_free_pct", "host_cpu_busy_pct", "host_swap_used_pct", "host_load_1m"]
     for i in 0..fallback.len() {
-        if out.len() >= CAPSULE_MAX_TOP {
-            break
-        }
-        if st.registry.recent(fallback[i], [], 1u64).len() > 0u64 {
-            push_top_unique(mut out, fallback[i])
-        }
+        if out.len() >= CAPSULE_MAX_TOP { break }
+        if st.registry.recent(fallback[i], [], 1u64).len() > 0u64 { push_top_unique(mut out, fallback[i]) }
     }
     out
 }
 
-fn opt_vital_json(key: str, reg: MetricRegistry, metric: str) -> str {
-    let pts = reg.recent(metric, [], 1u64)
-    if pts.len() > 0u64 {
-        ",\"${key}\":${fmt_1dp(pts[0].value)}"
-    } else {
-        ""
-    }
-}
-
 /// Builds the compact JSON situational digest filtered to metrics visible to `p`.
-pub fn build_capsule_for(st: ApiState, p: AuthPrincipal) -> str {
+pub fn build_capsule_for(st: ApiState, p: AuthPrincipal) -> str
+    ensures { r => r.len() <= CAPSULE_MAX_BYTES }
+{
     let firing = count_firing_alarms(st)
     let snap = st.pressure.inspect(st.registry, firing, st.now_ns)
-    let runway = match snap.runway_s {
-        .Some(rs) => "${rs}",
-        .None => "null",
-    }
-    let s = "{\"state\":\"${snap.state.as_str()}\",\"runway_s\":${runway},\"bottleneck\":${std.json.encode(snap.bottleneck)},\"reason\":${std.json.encode(snap.reason_code)}"
-    s.push(opt_vital_json("cpu", st.registry, "host_cpu_busy_pct"))
     let mem_metric = if st.registry.recent("host_mem_free_pct", [], 1u64).len() > 0u64 {
         "host_mem_free_pct"
     } else {
         "telltale_memory_free_pct"
     }
-    s.push(opt_vital_json("mem_free", st.registry, mem_metric))
-    s.push(opt_vital_json("swap", st.registry, "host_swap_used_pct"))
-    s.push(opt_vital_json("load", st.registry, "host_load_1m"))
-    let series = st.registry.series_count()
-    s.push(",\"alarms\":${firing},\"anoms\":${st.anomalies.len()},\"series\":${series},\"learn\":${st.learn.learning_enabled},\"top\":[")
-    if s.len() + 2u64 <= CAPSULE_MAX_BYTES {
-        let top = collect_top_series(st, p)
-        let added = 0u64
-        for i in 0..top.len() {
-            let enc = std.json.encode(top[i])
-            let sep = if added > 0u64 { "," } else { "" }
-            // Reserve 2 bytes for the closing `]}` so the capsule always stays valid JSON and <= CAPSULE_MAX_BYTES.
-            if s.len() + sep.len() + enc.len() + 2u64 <= CAPSULE_MAX_BYTES {
-                s.push(sep)
-                s.push(enc)
-                added += 1u64
-            }
-        }
-        s.push("]}")
-        return s
+    let payload = CapsulePayload {
+        state: snap.state.as_str().clone(),
+        runway_s: snap.runway_s,
+        bottleneck: snap.bottleneck.clone(),
+        reason: snap.reason_code.clone(),
+        cpu: opt_vital(st.registry, "host_cpu_busy_pct"),
+        mem_free: opt_vital(st.registry, mem_metric),
+        swap: opt_vital(st.registry, "host_swap_used_pct"),
+        load: opt_vital(st.registry, "host_load_1m"),
+        alarms: firing,
+        anoms: st.anomalies.len(),
+        series: st.registry.series_count(),
+        learn: st.learn.learning_enabled,
+        top: collect_top_series(st, p),
     }
-    let minimal = "{\"state\":\"${snap.state.as_str()}\",\"runway_s\":${runway},\"alarms\":${firing},\"anoms\":${st.anomalies.len()},\"series\":${series},\"learn\":${st.learn.learning_enabled},\"top\":[]}"
-    if minimal.len() <= CAPSULE_MAX_BYTES {
-        minimal
-    } else {
-        "{\"state\":\"${snap.state.as_str()}\",\"top\":[]}"
+    let encoded = std.json.encode(payload)
+    while encoded.len() > CAPSULE_MAX_BYTES && payload.top.len() > 0u64 {
+        let _ = payload.top.try_pop()
+        encoded = std.json.encode(payload)
     }
+    if encoded.len() <= CAPSULE_MAX_BYTES { return encoded }
+    let minimal = std.json.encode(CapsuleMinimal {
+        state: snap.state.as_str().clone(),
+        runway_s: snap.runway_s,
+        alarms: firing,
+        anoms: payload.anoms,
+        series: payload.series,
+        learn: payload.learn,
+        top: [],
+    })
+    if minimal.len() <= CAPSULE_MAX_BYTES { return minimal }
+    let tiny = std.json.encode(CapsuleTiny { state: snap.state.as_str().clone(), top: [] })
+    if tiny.len() <= CAPSULE_MAX_BYTES { tiny } else { "{}" }
 }
 
 /// Builds the compact JSON situational digest using the state's owner principal.
-pub fn build_capsule(st: ApiState) -> str {
+pub fn build_capsule(st: ApiState) -> str
+    ensures { r => r.len() <= CAPSULE_MAX_BYTES }
+{
     build_capsule_for(st, st.ingest.auth.owner_principal())
 }

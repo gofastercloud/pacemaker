@@ -1,6 +1,48 @@
 /// Local API route handlers split from `api.blood`.
 namespace telltale
 
+@derive(std.Json)
+struct IdJson { pub id: u64 }
+@derive(std.Json)
+struct DeletedJson { pub deleted: u64 }
+@derive(std.Json)
+struct QueryJson { pub name: str, @std.Json(rename: "namespace") pub ns: str, pub source: str, pub labels: Map<str, str>, @std.Json(raw) pub points: str }
+@derive(std.Json)
+struct IngestAnomalyJson { @std.Json(rename: "type") pub kind: str, pub name: str, pub labels: Map<str, str>, pub ts: u64, pub value: f64 }
+@derive(std.Json)
+struct IngestReplyJson { pub accepted: bool, pub name: str, @std.Json(rename: "namespace") pub ns: str, pub source: str, @std.Json(rename: "type") pub kind: str, pub value: f64, pub ts: u64, pub anomaly: bool }
+@derive(std.Json)
+struct AdvCondJson { pub name: str, pub labels: Map<str, str>, pub op: str, pub threshold: f64, pub horizon_s: u64 }
+@derive(std.Json)
+struct AdvRuleJson { pub id: u64, pub name: str, pub combine: str, pub for_s: u64, pub conditions: Vec<AdvCondJson>, pub fingerprint: str, pub firing: bool, pub snoozed: bool }
+@derive(std.Json)
+struct RulesListJson { pub rules: Vec<AdvRuleJson> }
+@derive(std.Json)
+struct SnoozeEntryJson { pub fingerprint: str, pub until: u64 }
+@derive(std.Json)
+struct SnoozesListJson { pub snoozes: Vec<SnoozeEntryJson> }
+@derive(std.Json)
+struct LearningAcceptedJson { pub accepted: bool, pub secs: u64 }
+
+fn points_array_json(pts: [SeriesPoint]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..pts.len() {
+        w.begin_array()
+        w.u64(pts[i].ts_ns)
+        w.f64(pts[i].value)
+        w.end_array()
+    }
+    w.end_array()
+    std.json.Writer.finish(move w)
+}
+
+fn decode_path_segment(raw: str) -> Option<str> {
+    let out = ""
+    std.enc.push_percent_decode(mut out, raw) catch { _ => return .None }
+    .Some(out)
+}
+
 fn series_err(name: str, labels: Vec<MetricLabel>) -> Option<str> {
     let _ = validate_series(name, labels.view_of()) catch {
         e => {
@@ -36,7 +78,7 @@ fn create_sub(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
     let id = st.next_id
     st.next_id += 1u64
     st.subs.push(Subscription { id: id, name: name.clone(), labels: labels, last_ts: last })
-    reply(201u16, "{\"id\":${id}}")
+    reply(201u16, std.json.encode(IdJson { id: id }))
 }
 
 fn create_alarm(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
@@ -60,7 +102,7 @@ fn create_alarm(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
     let id = st.next_id
     st.next_id += 1u64
     st.alarms.push(Alarm { id: id, name: name.clone(), labels: labels, gt: op == "gt", threshold: th, firing: false })
-    reply(201u16, "{\"id\":${id}}")
+    reply(201u16, std.json.encode(IdJson { id: id }))
 }
 
 fn query(st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
@@ -87,11 +129,15 @@ fn query_inner(st: ApiState, ps: Vec<(str, str)>, name: str, labels: Vec<MetricL
     if n > API_MAX_POINTS {
         n = API_MAX_POINTS
     }
-    let ns = metric_namespace(name)
-    let src = metric_source(name)
     match st.registry.slot_of(name, labels) {
         .None => err_reply(404u16, "unknown series"),
-        .Some(_) => reply(200u16, "{\"name\":${std.json.encode(name)},\"namespace\":${std.json.encode(ns)},\"source\":\"${src}\",\"labels\":${labels_json(labels)},\"points\":${points_json(st.registry.recent(name, labels, n))}}")
+        .Some(_) => {
+            let pts = st.registry.recent(name, labels, n)
+            reply(200u16, std.json.encode(QueryJson {
+                name: name.clone(), ns: metric_namespace(name), source: metric_source(name).clone(),
+                labels: labels_map(labels.view_of()), points: points_array_json(pts.view_of()),
+            }))
+        }
     }
 }
 
@@ -117,7 +163,7 @@ fn ingest_request_for(mut st: ApiState, ps: Vec<(str, str)>, p: AuthPrincipal, e
         .Some(raw) => std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid ts") },
     }
     let labels = labels_of(ps)
-    let ls = labels_json(labels)
+    let lmap = labels_map(labels.view_of())
     let sample = IngestSample { name: name.clone(), labels: labels, kind: kind, value: val, ts_ns: ts_ns }
     let res = st.ingest.ingest_with_auth(mut st.registry, sample, p, enforce_ns)
     if !res.accepted {
@@ -125,32 +171,22 @@ fn ingest_request_for(mut st: ApiState, ps: Vec<(str, str)>, p: AuthPrincipal, e
     }
     let has_anomaly = res.anomaly is .Some(_)
     if has_anomaly {
-        push_anomaly(mut st, "{\"type\":\"ingest_anomaly\",\"name\":${std.json.encode(name)},\"labels\":${ls},\"ts\":${ts_ns},\"value\":${val}}")
+        push_anomaly(mut st, std.json.encode(IngestAnomalyJson { kind: "ingest_anomaly", name: name.clone(), labels: lmap, ts: ts_ns, value: val }))
     }
-    let ns = metric_namespace(name)
-    reply(res.status, "{\"accepted\":true,\"name\":${std.json.encode(name)},\"namespace\":${std.json.encode(ns)},\"source\":\"custom\",\"type\":\"${kind.as_str()}\",\"value\":${val},\"ts\":${ts_ns},\"anomaly\":${has_anomaly}}")
-}
-
-fn metric_entry_json(reg: MetricRegistry, name: str) -> str {
-    let (series, keys) = match reg.schema_of(name) {
-        .Some(sc) => (sc.series_count, std.json.encode(sc.label_keys)),
-        .None => (0u64, "[]"),
-    }
-    "{\"name\":${std.json.encode(name)},\"namespace\":${std.json.encode(metric_namespace(name))},\"source\":\"${metric_source(name)}\",\"series\":${series},\"label_keys\":${keys}}"
+    reply(res.status, std.json.encode(IngestReplyJson {
+        accepted: true, name: name.clone(), ns: metric_namespace(name), source: "custom",
+        kind: kind.as_str().clone(), value: val, ts: ts_ns, anomaly: has_anomaly,
+    }))
 }
 
 fn metrics_json_for(reg: MetricRegistry, p: AuthPrincipal, ns_filter: Option<str>) -> str {
     let names = reg.metric_names()
-    let s = "{\"metrics\":["
-    let first = true
+    let entries: Vec<MetricEntryJson> = []
     for i in 0..names.len() {
         if !metric_visible_to(names[i], p, ns_filter) { continue }
-        if !first { s.push(",") }
-        first = false
-        s.push(metric_entry_json(reg, names[i]))
+        entries.push(metric_entry_of(reg, names[i], true))
     }
-    s.push("]}")
-    s
+    std.json.encode(MetricsListJson { metrics: entries })
 }
 
 fn authorize_all_access_route(mut denied: AuthDeniedCounters, p: AuthPrincipal, is_read: bool) -> AuthDecision {
@@ -206,35 +242,24 @@ pub fn handle_request_authed(mut st: ApiState, method: str, target: str, body: s
 /// Serves opt-in tailnet read-only WebUI collection routes strictly filtered to built-in telemetry.
 pub fn handle_tailnet_readonly_get(st: ApiState, path: str, p: AuthPrincipal) -> ApiResponse {
     if path == "/v1/anomalies" {
-        let s = "{\"anomalies\":["
-        let first = true
+        let items: Vec<RawJsonItem> = []
         for i in 0..st.anomalies.len() {
             if !event_visible_to(st.anomalies[i], p, .None) { continue }
-            if !first { s.push(",") }
-            first = false
-            s.push(st.anomalies[i])
+            items.push(RawJsonItem { raw: st.anomalies[i].clone() })
         }
-        s.push("]}")
-        return reply(200u16, s)
+        return reply(200u16, std.json.encode(AnomaliesListJson { anomalies: items }))
     }
     if path == "/v1/alarms" {
-        let s = "{\"alarms\":["
-        let first = true
+        let entries: Vec<AlarmJson> = []
         for i in 0..st.alarms.len() {
-            let a = st.alarms[i]
-            if !metric_visible_to(a.name, p, .None) { continue }
-            if !first { s.push(",") }
-            first = false
-            let op = if a.gt { "gt" } else { "lt" }
-            s.push("{\"id\":${a.id},\"name\":${std.json.encode(a.name)},\"labels\":${labels_json(a.labels)},\"op\":\"${op}\",\"threshold\":${a.threshold},\"firing\":${a.firing}}")
+            if !metric_visible_to(st.alarms[i].name, p, .None) { continue }
+            entries.push(alarm_to_json(st.alarms[i]))
         }
-        s.push("]}")
-        return reply(200u16, s)
+        return reply(200u16, std.json.encode(AlarmsListJson { alarms: entries }))
     }
     if path == "/v1/alarms/rules" {
         let now = st.adv.latest_ts(st.registry)
-        let s = "{\"rules\":["
-        let first = true
+        let entries: Vec<AdvRuleJson> = []
         for i in 0..st.adv.rules.len() {
             let r = st.adv.rules[i]
             let vis = for j in 0..r.conds.len() {
@@ -243,12 +268,9 @@ pub fn handle_tailnet_readonly_get(st: ApiState, path: str, p: AuthPrincipal) ->
                 true
             }
             if !vis { continue }
-            if !first { s.push(",") }
-            first = false
-            s.push(rule_json(r, st.adv.is_snoozed(r.fingerprint, now)))
+            entries.push(rule_to_json(r, st.adv.is_snoozed(r.fingerprint, now)))
         }
-        s.push("]}")
-        return reply(200u16, s)
+        return reply(200u16, std.json.encode(RulesListJson { rules: entries }))
     }
     err_reply(403u16, "all-access scope required")
 }
@@ -269,27 +291,26 @@ fn parse_cond(raw: str) -> Option<AdvCond> {
     .Some(AdvCond { name: f[0].trim().clone(), labels: [], op: f[1].trim().clone(), threshold: th, horizon_s: h })
 }
 
-fn rule_json(r: AdvRule, snoozed: bool) -> str {
-    let cs = "["
+fn rule_to_json(r: AdvRule, snoozed: bool) -> AdvRuleJson {
+    let cs: Vec<AdvCondJson> = []
     for i in 0..r.conds.len() {
-        if i > 0u64 { cs.push(",") }
         let c = r.conds[i]
-        cs.push("{\"name\":${std.json.encode(c.name)},\"labels\":${labels_json(c.labels)},\"op\":\"${c.op}\",\"threshold\":${c.threshold},\"horizon_s\":${c.horizon_s}}")
+        cs.push(AdvCondJson { name: c.name.clone(), labels: labels_map(c.labels.view_of()), op: c.op.clone(), threshold: c.threshold, horizon_s: c.horizon_s })
     }
-    cs.push("]")
-    let comb = if r.combine_and { "and" } else { "or" }
-    "{\"id\":${r.id},\"name\":${std.json.encode(r.name)},\"combine\":\"${comb}\",\"for_s\":${r.for_s},\"conditions\":${cs},\"fingerprint\":${std.json.encode(r.fingerprint)},\"firing\":${r.firing},\"snoozed\":${snoozed}}"
+    AdvRuleJson {
+        id: r.id, name: r.name.clone(), combine: if r.combine_and { "and" } else { "or" },
+        for_s: r.for_s, conditions: cs, fingerprint: r.fingerprint.clone(), firing: r.firing, snoozed: snoozed,
+    }
 }
 
 fn rules_json(st: ApiState) -> str {
     let now = st.adv.latest_ts(st.registry)
-    let s = "{\"rules\":["
+    let entries: Vec<AdvRuleJson> = []
     for i in 0..st.adv.rules.len() {
-        if i > 0u64 { s.push(",") }
-        s.push(rule_json(st.adv.rules[i], st.adv.is_snoozed(st.adv.rules[i].fingerprint, now)))
+        let r = st.adv.rules[i]
+        entries.push(rule_to_json(r, st.adv.is_snoozed(r.fingerprint, now)))
     }
-    s.push("]}")
-    s
+    std.json.encode(RulesListJson { rules: entries })
 }
 
 fn create_rule(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
@@ -326,24 +347,20 @@ fn create_rule(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
         return err_reply(400u16, "invalid rule (runway needs horizon_s > 0)")
     }
     st.next_id += 1u64
-    reply(201u16, "{\"id\":${id}}")
+    reply(201u16, std.json.encode(IdJson { id: id }))
 }
 
 fn snoozes_json(st: ApiState) -> str {
     let now = st.adv.latest_ts(st.registry)
-    let s = "{\"snoozes\":["
-    let first = true
+    let entries: Vec<SnoozeEntryJson> = []
     let keys = st.adv.snoozes.keys()
     for i in 0..keys.len() {
         let fp = keys[i].clone()
         let until = st.adv.snoozes.lookup(fp.clone()) ?? 0u64
         if until <= now { continue }
-        if !first { s.push(",") }
-        first = false
-        s.push("{\"fingerprint\":${std.json.encode(fp)},\"until\":${until}}")
+        entries.push(SnoozeEntryJson { fingerprint: fp, until: until })
     }
-    s.push("]}")
-    s
+    std.json.encode(SnoozesListJson { snoozes: entries })
 }
 
 fn create_snooze(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
@@ -369,7 +386,7 @@ fn create_snooze(mut st: ApiState, ps: Vec<(str, str)>) -> ApiResponse {
         now = std.num.parse_u64(raw) catch { _ => return err_reply(400u16, "invalid now") }
     }
     match st.adv.snooze(fp, ttl, now) {
-        .Some(until) => reply(201u16, "{\"fingerprint\":${std.json.encode(fp)},\"until\":${until}}"),
+        .Some(until) => reply(201u16, std.json.encode(SnoozeEntryJson { fingerprint: fp.clone(), until: until })),
         .None => err_reply(400u16, "ttl_s must be 1..2592000, now <= 2^63-1, and snooze table not full"),
     }
 }
@@ -384,7 +401,7 @@ fn learning_route(mut st: ApiState, method: str, ps: Vec<(str, str)>) -> Option<
         return .Some(err_reply(400u16, "secs must be 1..2592000"))
     }
     st.learn_req_secs = secs
-    .Some(reply(202u16, "{\"accepted\":true,\"secs\":${secs}}"))
+    .Some(reply(202u16, std.json.encode(LearningAcceptedJson { accepted: true, secs: secs })))
 }
 
 /// Public liveness, WebUI, and Prometheus scrape routes (`/healthz`, `/`, `/ui`, `/metrics`).
@@ -423,17 +440,17 @@ fn adv_route(mut st: ApiState, method: str, path: str, ps: Vec<(str, str)>) -> O
     }
     if method == "DELETE" && path.starts_with("/v1/alarms/rules/") {
         let .Some(id) = parse_id(path[17u64..path.len()].clone()) else { return .Some(err_reply(400u16, "invalid id")) }
-        if st.adv.remove_rule(id) { return .Some(reply(200u16, "{\"deleted\":${id}}")) }
+        if st.adv.remove_rule(id) { return .Some(reply(200u16, std.json.encode(DeletedJson { deleted: id }))) }
         return .Some(err_reply(404u16, "no such id"))
     }
     if method == "DELETE" && path.starts_with("/v1/snooze/") {
-        let .Some(fp) = decode_param(path[11u64..path.len()].clone()) else {
+        let .Some(fp) = decode_path_segment(path[11u64..path.len()].clone()) else {
             return .Some(err_reply(400u16, "invalid percent-encoding"))
         }
         if fp.len() == 0u64 || fp.len() > 256u64 {
             return .Some(err_reply(400u16, "fingerprint must be 1..256 bytes"))
         }
-        if st.adv.unsnooze(fp) { return .Some(reply(200u16, "{\"deleted\":1}")) }
+        if st.adv.unsnooze(fp) { return .Some(reply(200u16, std.json.encode(DeletedJson { deleted: 1u64 }))) }
         return .Some(err_reply(404u16, "no such snooze"))
     }
     .None
@@ -444,7 +461,7 @@ fn delete_request(mut st: ApiState, path: str, is_sub: bool) -> ApiResponse {
     let raw = path[prefix_len..path.len()].clone()
     let .Some(id) = parse_id(raw) else { return err_reply(400u16, "invalid id") }
     if delete_entry(mut st, is_sub, id) {
-        return reply(200u16, "{\"deleted\":${id}}")
+        return reply(200u16, std.json.encode(DeletedJson { deleted: id }))
     }
     err_reply(404u16, "no such id")
 }
