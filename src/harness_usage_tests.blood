@@ -128,8 +128,8 @@ test "CLI parser handles opt-in harness flags and rejects unknown harness" {
     assert(bad is .Err(_))
 }
 
-test "collect_claude_jsonl walks local JSONL files under SimHost without touching credentials" {
-    provide { std.sys.SimFs, std.sim.SimDisk(), std.sys.Env.Empty } {
+test "collect_claude_jsonl walks local JSONL files under MemFs without touching credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all("/claude-logs/proj-a")?
         std.sys.Fs.write(
             "/claude-logs/.credentials.json",
@@ -166,7 +166,7 @@ test "format_compact_harness_event and usage_text render expected summaries" {
 }
 
 test "collect_claude_jsonl_bounded enforces max files, per-file byte cap, and total byte cap" {
-    provide { std.sys.SimFs, std.sim.SimDisk(), std.sys.Env.Empty } {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all("/claude-bounds")?
         let rec = "{\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n"
         std.sys.Fs.write("/claude-bounds/a.jsonl", std.bytes.of_str(rec))?
@@ -217,22 +217,18 @@ test "clamp_unit maps +Inf to 1.0 and NaN/-Inf to 0.0 and guards non-finite cost
 
 test "collect_claude_jsonl_bounded rejects symlink .jsonl files" {
     provide { std.sys.Host } {
-        let dir = "/tmp/telltale-claude-sym-${std.sys.Process.pid()}"
-        let secret = "${dir}-target.jsonl"
+        let td = std.r#test.TempDir.with_prefix("telltale-claude-sym-")?
+        defer td.close_quiet()
+        let dir = td.join("logs")?
+        let secret = td.join("target.jsonl")?
         let link = "${dir}/evil.jsonl"
         let real = "${dir}/real.jsonl"
-        let _ = std.sys.Fs.remove(link) catch { _ => () }
-        let _ = std.sys.Fs.remove(real) catch { _ => () }
-        let _ = std.sys.Fs.remove(secret) catch { _ => () }
-        std.sys.Fs.make_dir_all(dir) catch { _ => assert(false) }
-        std.sys.Fs.write(secret, std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":999,\"output_tokens\":1}}}\n")) catch { _ => assert(false) }
-        std.sys.Fs.write(real, std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n")) catch { _ => assert(false) }
-        std.sys.Fs.symlink(secret, link) catch { _ => assert(false) }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(secret, std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":999,\"output_tokens\":1}}}\n"))?
+        std.sys.Fs.write(real, std.bytes.of_str("{\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n"))?
+        std.sys.Fs.symlink(secret, link)?
 
-        let rpt = collect_claude_jsonl_bounded(.Some(dir.clone()), 500u64, 16u64, 4096u64, 16384u64)
-        let _ = std.sys.Fs.remove(link) catch { _ => () }
-        let _ = std.sys.Fs.remove(real) catch { _ => () }
-        let _ = std.sys.Fs.remove(secret) catch { _ => () }
+        let rpt = collect_claude_jsonl_bounded(.Some(dir), 500u64, 16u64, 4096u64, 16384u64)
         assert(rpt.ok)
         assert(rpt.sessions == 1u64)
         assert(rpt.input_tokens == 12u64)

@@ -115,8 +115,9 @@ test "baseline circular ring wraps in O(1) and preserves chronological encode ro
 
 test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes across restart" {
     provide { std.sys.Host } {
-        let dir = "/tmp/telltale-learn-${std.sys.Process.pid()}"
-        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
+        let td = std.r#test.TempDir.with_prefix("telltale-learn-")?
+        defer td.close_quiet()
+        let dir = td.join("state")?
         let st = LearningState.new(100u64, 3u64, false)
         for t in 1u64..8u64 {
             let _ = st.observe(lsnap(t, 55.0, 12.0))
@@ -124,9 +125,9 @@ test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes
         st.save(dir)?
         let leftovers = std.sys.Fs.list(dir) catch { _ => Vec.new<std.sys.DirEntry>() }
         assert(leftovers.len() == 1u64)
-        let stat = std.sys.Fs.stat(dir) catch { _ => { assert(false); return } }
+        let stat = std.sys.Fs.stat(dir)?
         assert(stat.mode & 511u16 == 448u16)
-        let fstat = std.sys.Fs.stat(learning_state_path(dir)) catch { _ => { assert(false); return } }
+        let fstat = std.sys.Fs.stat(learning_state_path(dir))?
         assert(fstat.mode & 511u16 == 384u16)
         // "Restart": fresh state loads progress and keeps counting from the persisted start time.
         let st2 = LearningState.new(100u64, 3u64, false)
@@ -139,9 +140,8 @@ test "baseline persists atomically with 0600 in non-symlink 0700 dir and resumes
         st3.load(dir)?
         assert(st3.ready)
         let st4 = LearningState.new(100u64, 3u64, false)
-        st4.load("/tmp/telltale-learn-missing-${std.sys.Process.pid()}")?
+        st4.load(td.join("missing")?)?
         assert(st4.samples == 0u64)
-        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
     }
 }
 
@@ -160,13 +160,14 @@ layer LearnSink: EventSink {
 
 test "engine step: silent during learning, auto-activates when mature, persists state" {
     provide { std.sys.Host, LearnProbe, LearnSink } {
+        let td = std.r#test.TempDir.with_prefix("telltale-learn-eng-")?
+        defer td.close_quiet()
+        let dir = td.join("state")?
         provide { std.sys.Env.Empty } {
-            let dir = "/tmp/telltale-learn-eng-${std.sys.Process.pid()}"
-            let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
             let cfg = lcfg()
             cfg.anomalies_only = true
             cfg.learn_secs = 40u64
-            cfg.state_dir = .Some(dir.clone())
+            cfg.state_dir = .Some(dir)
             let engine = TelltaleEngine.new(cfg)
             for t in 1u64..31u64 {
                 let r = engine.step(t * SEC)?
@@ -184,7 +185,6 @@ test "engine step: silent during learning, auto-activates when mature, persists 
             let fresh = TelltaleEngine.new(cfg)
             fresh.init_learning()?
             assert(fresh.learning.ready && fresh.learning.samples >= 30u64)
-            let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
         }
     }
 }

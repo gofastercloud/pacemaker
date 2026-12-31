@@ -88,13 +88,11 @@ test "declarative apply is idempotent; runtime entries round-trip and exclude de
 
 test "runtime state persists 0600 atomically in verified non-symlink 0700 dir across restart" {
     provide { std.sys.Host } {
-        let pid = std.sys.Process.pid()
-        let dir = "/tmp/telltale-rt-${pid}"
-        let bad_dir = "/tmp/telltale-rt-bad-${pid}"
-        let sym_dir = "/tmp/telltale-rt-sym-${pid}"
-        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
-        let _ = std.sys.Fs.remove_tree(bad_dir) catch { _ => () }
-        let _ = std.sys.Fs.remove(sym_dir) catch { _ => () }
+        let td = std.r#test.TempDir.with_prefix("telltale-rt-")?
+        defer td.close_quiet()
+        let dir = td.join("rt")?
+        let bad_dir = td.join("bad")?
+        let sym_dir = td.join("sym")?
         let fc = parse_file_config("")?
         let st = ApiState.new(MetricRegistry.with_defaults())
         let _ = handle_request(mut st, "POST", "/v1/alarms", "name=host_load_1m&op=gt&threshold=3")
@@ -104,9 +102,9 @@ test "runtime state persists 0600 atomically in verified non-symlink 0700 dir ac
         runtime_save(dir, enc)?
         let files = std.sys.Fs.list(dir) catch { _ => Vec.new<std.sys.DirEntry>() }
         assert(files.len() == 1u64)
-        let stat = std.sys.Fs.stat(dir) catch { _ => { assert(false); return } }
+        let stat = std.sys.Fs.stat(dir)?
         assert(stat.mode & 511u16 == 448u16)
-        let fstat = std.sys.Fs.stat(runtime_state_path(dir)) catch { _ => { assert(false); return } }
+        let fstat = std.sys.Fs.stat(runtime_state_path(dir))?
         assert(fstat.mode & 511u16 == 384u16)
         let st2 = ApiState.new(MetricRegistry.with_defaults())
         runtime_load(mut st2, dir)?
@@ -125,31 +123,25 @@ test "runtime state persists 0600 atomically in verified non-symlink 0700 dir ac
         }
         assert(st_bad.alarms.is_empty())
         // Symlink dir and non-0700 dir rejected on save and load.
-        std.sys.Fs.symlink(dir, sym_dir) catch { _ => { assert(false); return } }
+        std.sys.Fs.symlink(dir, sym_dir)?
         assert((try { runtime_save(sym_dir, enc)? }) is .Err(_))
         assert((try { runtime_load(mut st2, sym_dir)? }) is .Err(_))
-        std.sys.Fs.create_dir_mode(bad_dir, 493u32) catch { _ => { assert(false); return } }
+        std.sys.Fs.create_dir_mode(bad_dir, 493u32)?
         assert((try { runtime_save(bad_dir, enc)? }) is .Err(_))
         assert((try { runtime_load(mut st2, bad_dir)? }) is .Err(_))
         // Mode 0000 dir must fail closed (no exemption for mode 0).
-        let zero_dir = "/tmp/telltale-rt-zero-${pid}"
-        let _ = std.sys.Fs.remove(zero_dir) catch { _ => () }
-        std.sys.Fs.create_dir_mode(zero_dir, 0u32) catch { _ => { assert(false); return } }
+        let zero_dir = td.join("zero")?
+        std.sys.Fs.create_dir_mode(zero_dir, 0u32)?
         assert((try { runtime_save(zero_dir, enc)? }) is .Err(_))
         assert((try { runtime_load(mut st2, zero_dir)? }) is .Err(_))
         let _ = std.sys.Fs.remove(zero_dir) catch { _ => () }
         // Symlink state file rejected on load.
-        let sym_file_dir = "/tmp/telltale-rt-sf-${pid}"
-        let _ = std.sys.Fs.remove_tree(sym_file_dir) catch { _ => () }
-        std.sys.Fs.create_dir_mode(sym_file_dir, 448u32) catch { _ => { assert(false); return } }
-        std.sys.Fs.symlink(runtime_state_path(dir), runtime_state_path(sym_file_dir)) catch { _ => { assert(false); return } }
+        let sym_file_dir = td.join("sf")?
+        std.sys.Fs.create_dir_mode(sym_file_dir, 448u32)?
+        std.sys.Fs.symlink(runtime_state_path(dir), runtime_state_path(sym_file_dir))?
         assert((try { runtime_load(mut st2, sym_file_dir)? }) is .Err(_))
         let st3 = ApiState.new(MetricRegistry.with_defaults())
-        runtime_load(mut st3, "/tmp/telltale-rt-missing-${pid}")?
+        runtime_load(mut st3, td.join("missing")?)?
         assert(st3.alarms.is_empty())
-        let _ = std.sys.Fs.remove(sym_dir) catch { _ => () }
-        let _ = std.sys.Fs.remove_tree(bad_dir) catch { _ => () }
-        let _ = std.sys.Fs.remove_tree(sym_file_dir) catch { _ => () }
-        let _ = std.sys.Fs.remove_tree(dir) catch { _ => () }
     }
 }

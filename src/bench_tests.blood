@@ -158,3 +158,91 @@ test "run_host_step_scrape_e2e and sample_peak_rss_kib succeed deterministically
         assert(r.attempted == 2u64 && r.ok == 2u64 && !bench_incomplete(r))
     }
 }
+
+fn bench_payload(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(((i * 31u64 + 17u64) % 256u64).to_u8())
+    }
+    out
+}
+
+/// First-party `blood bench` microbenchmark for `HistoryRing.push` wrap-around.
+pub fn bench_micro_ring_push(mut b: std.perf.Bencher) -> u64 {
+    let ring = HistoryRing.new(256u64)
+    let snap = bench_snap(1u64, 1.0)
+    let acc = 0u64
+    let i = 1u64
+    while b.step() {
+        snap.ts_ns = i
+        ring.push(snap)
+        acc = acc.wrapping_add(ring.len())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// First-party `blood bench` microbenchmark for `OnlineSeries.observe` + `Ewma.update`.
+pub fn bench_micro_welford_ewma(mut b: std.perf.Bencher) -> u64 {
+    let w = OnlineSeries.new()
+    let e = Ewma.new(INGEST_EWMA_ALPHA)
+    let acc = 0u64
+    let i = 0u64
+    while b.step() {
+        let v = 10.0 + (i % 7u64).to_f64() * 0.1
+        let _ = w.observe(v, INGEST_WARMUP_SAMPLES, INGEST_Z_THRESHOLD, INGEST_COOLDOWN_SAMPLES, true)
+        e.update(v)
+        acc = acc.wrapping_add(w.count)
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// First-party `blood bench` microbenchmark for steady-state `MetricRegistry.record`.
+pub fn bench_micro_registry_record(mut b: std.perf.Bencher) -> u64 {
+    let series = 256u64
+    let reg = MetricRegistry.new(bench_reg_cfg(series))
+    let label_pool: Vec<Vec<MetricLabel>> = []
+    for k in 0..series {
+        let ls = bench_series_labels(k)
+        if (try { reg.record("bench_metric", ls.view_of(), 1u64, 10.0)? }) is .Err(_) {
+            return 0u64
+        }
+        label_pool.push(ls)
+    }
+    let acc = 0u64
+    let i = 0u64
+    while b.step() {
+        let slot = i % series
+        let val = 10.0 + (i % 5u64).to_f64() * 0.1
+        let res = try { reg.record("bench_metric", label_pool[slot].view_of(), i.wrapping_add(2u64), val)? }
+        if res is .Ok(_) {
+            acc = acc.wrapping_add(1u64)
+        }
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// First-party `blood bench` microbenchmark for `crc32_bytes`.
+pub fn bench_crc32(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(256u64)
+    let view = data.view_of()
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(crc32_bytes(view).to_u64())
+    }
+    acc
+}
+
+/// First-party `blood bench` microbenchmark for `sha256_bytes`.
+pub fn bench_sha256(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(256u64)
+    let view = data.view_of()
+    let acc = 0u64
+    while b.step() {
+        let digest = sha256_bytes(view)
+        acc = acc.wrapping_add(digest[0].to_u64())
+    }
+    acc
+}
