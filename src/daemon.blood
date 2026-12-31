@@ -133,13 +133,11 @@ pub fn TelltaleEngine.step_with_registry(
     let snap = ProbeBackend.collect(engine.cfg, now_ns)?
     engine.ring.push(snap.clone())
     let _ = engine.metrics_exporter.update(snap.clone())
-    match engine.metrics_server {
-        .Some(ms_val) => {
-            let ms = ms_val.clone()
-            let _ = ms.poll_once_into(engine.metrics_exporter, mut reg)
-            engine.metrics_server = .Some(ms)
-        }
-        .None => ()
+    let ms_opt: Option<MetricsServer> = .None
+    std.mem.swap(mut engine.metrics_server, mut ms_opt)
+    if ms_opt is .Some(ms) {
+        let _ = ms.poll_once_into(engine.metrics_exporter, mut reg)
+        engine.metrics_server = .Some(ms)
     }
     let was_learning = engine.learning.learning_active()
     let anomalies = engine.detector.evaluate_gated(

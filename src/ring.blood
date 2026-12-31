@@ -10,12 +10,12 @@ pub struct HistoryRing {
     pub total_pushed: u64,
 }
 
-/// Creates a new `HistoryRing` with at least 1 slot (defaults to `3600` when `0` is passed).
+/// Creates a new `HistoryRing` with at least 1 slot (defaults to `3600` when `0` is passed); storage grows lazily.
 pub fn HistoryRing.new(capacity: u64) -> HistoryRing {
     let cap = if capacity == 0u64 { 3600u64 } else { capacity }
     HistoryRing {
         capacity: cap,
-        items: Vec.with_capacity<SystemSnapshot>(if cap > 4096u64 { 4096u64 } else { cap }),
+        items: Vec.with_capacity<SystemSnapshot>(if cap > 64u64 { 64u64 } else { cap }),
         write_idx: 0u64,
         total_pushed: 0u64,
     }

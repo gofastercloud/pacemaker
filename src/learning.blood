@@ -16,12 +16,12 @@ pub struct Baseline {
     pub write_idx: u64,
 }
 
-/// Creates an empty `Baseline`.
+/// Creates an empty `Baseline`; the MAD window allocates lazily on the first sample.
 pub fn Baseline.new() -> Baseline {
     Baseline {
         welford: OnlineSeries.new(),
         ewma: Ewma.new(0.1),
-        window: Vec.with_capacity<f64>(LEARN_WINDOW_CAP),
+        window: [],
         write_idx: 0u64,
     }
 }
@@ -31,6 +31,9 @@ pub fn Baseline.update(mut b: Baseline, value: f64) {
     b.welford.update(value)
     b.ewma.update(value)
     if b.window.len() < LEARN_WINDOW_CAP {
+        if b.window.is_empty() {
+            b.window = Vec.with_capacity<f64>(LEARN_WINDOW_CAP)
+        }
         b.window.push(value)
         b.write_idx = b.window.len() % LEARN_WINDOW_CAP
     } else {
@@ -197,6 +200,7 @@ priv fn decode_baseline(v: str) -> Baseline fails { TelltaleError } {
     if !f[6].is_empty() {
         let ws = f[6].split(",")
         let start = if ws.len() > LEARN_WINDOW_CAP { ws.len() - LEARN_WINDOW_CAP } else { 0u64 }
+        b.window = Vec.with_capacity<f64>(ws.len() - start)
         for i in start..ws.len() {
             b.window.push(pf(ws[i])?)
         }

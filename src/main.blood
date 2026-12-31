@@ -11,8 +11,7 @@ pub fn main() -> u8 {
     }
     let fcfg = FileConfig { cfg: TelltaleConfig.defaults(), metrics_bind: .None, alarms: [], subs: [], ingest_namespaces: [] }
     let parsed = provide { std.sys.Host } {
-        let raw_args = std.os.args()
-        if find_config_path(raw_args.view_of()) is .Some(path) {
+        if find_config_path(argv.view_of()) is .Some(path) {
             fcfg = load_file_config(path) catch {
                 e => {
                     std.sys.Stdio.eprintln("telltale config error: ${e}")
@@ -20,7 +19,7 @@ pub fn main() -> u8 {
                 }
             }
         }
-        parse_cli_args_with(raw_args.view_of(), fcfg.cfg.clone()) catch {
+        parse_cli_args_with(argv.view_of(), fcfg.cfg) catch {
             e => {
                 std.sys.Stdio.eprintln("telltale error: ${e}")
                 return 2u8
