@@ -208,7 +208,7 @@ test "parse_cli_args rejects non-finite and non-positive --z-threshold" {
 }
 
 test "new_once_engine skips init_metrics even with invalid TELLTALE_METRICS_ADDR" {
-    provide { std.sys.Host, SilentProbe, NoopEventSink } {
+    provide { std.sys.Host, std.os.Libc, SilentProbe, NoopEventSink } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set(METRICS_ENV_ADDR, "not-an-ip-addr")
             let cfg = TelltaleConfig.defaults()

@@ -63,7 +63,7 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let loose_listener = std.sys.Unix.listen_with_mode(loose_path, 4, 493u32) catch {
             _ => {
                 assert(false)
-                std.os.from_raw(-1)
+                return
             }
         }
         let loose_res = try { notify_uds_line(loose_path, "{\"ping\":0}\n")? }
@@ -75,7 +75,7 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 448u32) catch {
             _ => {
                 assert(false)
-                std.os.from_raw(-1)
+                return
             }
         }
         let send_res = try { notify_uds_line(sock_path, "{\"ping\":4}\n")? }
@@ -84,7 +84,7 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let conn = std.sys.Unix.accept(listener) catch {
             _ => {
                 assert(false)
-                std.os.from_raw(-1)
+                return
             }
         }
         let buf = std.bytes.Bytes.with_capacity(64u64)
@@ -99,7 +99,7 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let (pa, pb) = std.sys.Unix.pair() catch {
             _ => {
                 assert(false)
-                (std.os.from_raw(-1), std.os.from_raw(-1))
+                return
             }
         }
         let peer_res = try { std.sys.Unix.peer(pa)? }
@@ -117,7 +117,7 @@ test "notify_uds_line sends over native Unix socket with same-UID peer check and
         let conn2 = std.sys.Unix.accept(listener) catch {
             _ => {
                 assert(false)
-                std.os.from_raw(-1)
+                return
             }
         }
         let buf2 = std.bytes.Bytes.with_capacity(64u64)

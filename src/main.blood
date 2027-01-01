@@ -4,7 +4,7 @@ namespace telltale
 pub fn main() -> u8 {
     let argv = provide { std.sys.Host } { std.os.args() }
     if argv.len() > 0u64 && argv[0] == "bench" {
-        return provide { std.sys.Host, SystemProbe } { bench_main(argv) }
+        return provide { std.sys.Host, std.os.Libc, SystemProbe } { bench_main(argv) }
     }
     if argv.len() > 0u64 && is_cli_verb(argv[0]) {
         return provide { std.sys.Host } { cli_main(argv) }
@@ -40,7 +40,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         .Once => {
-            provide { std.sys.Host, NativeOsCalls, NativeSystemProbe, SystemEventSink } {
+            provide { std.sys.Host, std.os.Libc, NativeOsCalls, NativeSystemProbe, SystemEventSink } {
                 let engine = new_once_engine(parsed.cfg)
                 let _ = engine.step(std.sys.Clock.now()) catch {
                     e => {
@@ -52,7 +52,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         .Watch => {
-            provide { std.sys.Host, NativeOsCalls, NativeSystemProbe, SystemEventSink } {
+            provide { std.sys.Host, std.os.Libc, NativeOsCalls, NativeSystemProbe, SystemEventSink } {
                 let engine = TelltaleEngine.new(parsed.cfg)
                 engine.metrics_bind = fcfg.metrics_bind.clone()
                 let (api, allowed_hosts) = api_setup_with_hosts(!fcfg.ingest_namespaces.is_empty()) catch {
@@ -130,7 +130,7 @@ fn api_tailnet_readonly_webui() -> bool needs { std.sys.Env } {
 
 /// Reads optional API endpoints and exact-match `TELLTALE_API_ALLOWED_HOSTS` allowlist, failing closed
 /// on malformed entries or when remote hosts are allowlisted without any `[[ingest.namespaces]]` grants.
-fn api_setup_with_hosts(has_grants: bool) -> (ApiServer, Vec<str>) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
+fn api_setup_with_hosts(has_grants: bool) -> (ApiServer, Vec<str>) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc } fails { TelltaleError } {
     let uds = std.sys.Env.var_non_empty("TELLTALE_API_UDS")
     let port: Option<u16> = .None
     if std.sys.Env.var_non_empty("TELLTALE_API_HTTP_PORT") is .Some(raw) {
@@ -158,7 +158,7 @@ fn new_once_engine(cfg: TelltaleConfig) -> TelltaleEngine {
 /// Reads optional API endpoints from `TELLTALE_API_UDS` (path) and `TELLTALE_API_HTTP_PORT` (loopback only),
 /// and validates `TELLTALE_API_ALLOWED_HOSTS` fail-closed.
 /// Retained pending migration of `src/pacemaker_tests.blood` (outside task #63 owned_files).
-fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
+fn api_setup() -> ApiServer needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc } fails { TelltaleError } {
     let (srv, _hosts) = api_setup_with_hosts(false)?
     srv
 }
@@ -242,7 +242,7 @@ pub fn ApiServer.accept_all_with_hosts(
     my_uid: u32,
     allowed_hosts: [str],
     allow_tailnet_readonly_webui: bool,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let mutated = false
     let empty: Vec<str> = []
     if srv.uds >= 0 {
@@ -266,7 +266,7 @@ fn flush_sse_via_pump(
     my_uid: u32,
     allowed_hosts: [str],
     allow_tailnet_readonly_webui: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let saved_uds = srv.uds
     let saved_http = srv.http
     srv.uds = -1
@@ -306,7 +306,7 @@ pub fn pump_daemon_api_with_hosts(
     now_ns: u64,
     allowed_hosts: [str],
     allow_tailnet_readonly_webui: bool,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     st.record_clock(now_ns)
     st.ingest.default_ts_ns = now_ns
     if srv.accept_all_with_hosts(mut st, my_uid, allowed_hosts, allow_tailnet_readonly_webui) {
@@ -339,7 +339,7 @@ pub fn pump_daemon_api(
     mut gate: DaemonLoopGate,
     my_uid: u32,
     now_ns: u64,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let empty: Vec<str> = []
     pump_daemon_api_with_hosts(mut srv, mut st, mut gate, my_uid, now_ns, empty.view_of(), false)
 }

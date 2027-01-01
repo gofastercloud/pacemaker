@@ -349,7 +349,7 @@ pub fn DiskFlightRing.append(
     kind: FlightRecordKind,
     ts_ns: u64,
     payload: str,
-) -> u64 needs { std.sys.Fs } fails { TelltaleError } {
+) -> u64 needs { std.sys.Fs, std.os.Libc } fails { TelltaleError } {
     if ring.fd < 0 { fail .SinkFailed { reason: "disk ring is closed" } }
     let seq = if ring.sb.next_seq == 0u64 { 1u64 } else { ring.sb.next_seq }
     let slot_sz = ring.sb.slot_bytes.to_u64()
@@ -395,7 +395,7 @@ pub fn DiskFlightRing.append(
 }
 
 /// Flushes buffered data blocks and metadata (`Ordered` or `Stable`) to durable storage.
-pub fn DiskFlightRing.sync(mut ring: DiskFlightRing, mode: std.os.SyncMode) needs { std.sys.Fs } fails { TelltaleError } {
+pub fn DiskFlightRing.sync(mut ring: DiskFlightRing, mode: std.os.SyncMode) needs { std.sys.Fs, std.os.Libc } fails { TelltaleError } {
     if ring.fd < 0 { fail .SinkFailed { reason: "disk ring is closed" } }
     let fd = std.os.from_raw(ring.fd)
     let res = try { std.sys.Fs.sync(fd, mode) catch { e => fail .SinkFailed { reason: "disk ring sync: ${e}" } } }
@@ -405,7 +405,7 @@ pub fn DiskFlightRing.sync(mut ring: DiskFlightRing, mode: std.os.SyncMode) need
 
 /// Reads up to `max_n` most recent valid records in chronological order (oldest -> newest),
 /// skipping any torn or CRC-corrupted slots and updating `ring.recovery.corrupt_skipped`.
-pub fn DiskFlightRing.read_recent(mut ring: DiskFlightRing, max_n: u64) -> Vec<FlightRecord> needs { std.sys.Fs } {
+pub fn DiskFlightRing.read_recent(mut ring: DiskFlightRing, max_n: u64) -> Vec<FlightRecord> needs { std.sys.Fs, std.os.Libc } {
     let out: Vec<FlightRecord> = []
     if ring.fd < 0 || max_n == 0u64 || ring.sb.next_seq <= 1u64 { return out }
     let last_seq = ring.sb.next_seq - 1u64
@@ -437,7 +437,7 @@ pub fn DiskFlightRing.read_recent(mut ring: DiskFlightRing, max_n: u64) -> Vec<F
 }
 
 /// Closes the underlying file descriptor.
-pub fn DiskFlightRing.close(mut ring: DiskFlightRing) needs { std.sys.Fs } {
+pub fn DiskFlightRing.close(mut ring: DiskFlightRing) needs { std.sys.Fs, std.os.Libc } {
     if ring.fd >= 0 {
         close_ring_fd(std.os.from_raw(ring.fd))
         ring.fd = -1

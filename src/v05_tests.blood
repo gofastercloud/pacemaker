@@ -77,7 +77,7 @@ test "ingest socket mode checks and sandbox profile helpers are write-only" {
 }
 
 test "read_ingest_frame_bounded times out on silent non-blocking peer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pair = try { std.sys.Unix.pair()? }
         assert(pair is .Ok(_))
         let .Ok((writer, reader)) = pair else { return }
@@ -89,7 +89,7 @@ test "read_ingest_frame_bounded times out on silent non-blocking peer" {
 }
 
 test "IngestSocketServer.pump_once survives silent peer and ingests subsequent valid frame" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-v05-ingest-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
@@ -154,7 +154,7 @@ test "disk ring size validation, CRC32, superblock, and slot codec detect corrup
 }
 
 test "DiskFlightRing persists across reopen, recovers stale superblock, and skips corrupt slot" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let path = v05_setup_ring_path("recover")
         let ring_res = try { DiskFlightRing.open(path, DISK_RING_MIN_BYTES, 256u64, false)? }
         assert(ring_res is .Ok(_))
@@ -197,7 +197,7 @@ test "DiskFlightRing persists across reopen, recovers stale superblock, and skip
 }
 
 test "DiskFlightRing refuses symlink paths fail-closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let target = v05_setup_ring_path("symtarget")
         let link = v05_setup_ring_path("symlink")
         let wr = try { std.sys.Fs.write(target, std.bytes.of_str("sentinel"))? }
@@ -211,7 +211,7 @@ test "DiskFlightRing refuses symlink paths fail-closed" {
 }
 
 test "DiskFlightRing wraps circularly without exceeding fixed file size" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let path = v05_setup_ring_path("wrap")
         let slot_sz = 4096u64
         let count = disk_ring_slot_count(DISK_RING_MIN_BYTES, slot_sz)
@@ -319,7 +319,7 @@ test "RollupWindow aggregates 60s window and emits valid OTLP JSON decodable by 
 }
 
 test "DiskFlightRing fails closed on corrupt >= 4 MiB file without wiping" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let path = v05_setup_ring_path("corrupt")
         let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => { assert(false); return } }
         let tr = try { std.sys.Fs.truncate(fd, DISK_RING_MIN_BYTES)? }

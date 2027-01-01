@@ -238,7 +238,7 @@ test "loopback HTTP auth and SSE /v1/events namespace filtering work over socket
     let r1_status = ""
     let r2_status = ""
     let s3_txt = ""
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let st = ApiState.new(MetricRegistry.with_defaults())
         let cred_a = mk_cred("httpa")
         let cred_b = mk_cred("httpb")

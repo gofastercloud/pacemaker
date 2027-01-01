@@ -156,7 +156,7 @@ test "webui custom metrics panel is BDS-styled, read-only, and aligns SSE anomal
     let script_body = extract_webui_script(html)
     assert(script_body.len() > 500u64)
     let js = build_sse_badge_check_js(script_body, evs[0], evs_ul[0])
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let js_path = "/tmp/telltale-webui-sse-${std.sys.Process.pid()}.js"
         let _ = std.sys.Fs.remove(js_path) catch { _ => () }
         std.sys.Fs.write(js_path, std.bytes.of_str(js)) catch { _ => assert(false) }
@@ -280,7 +280,7 @@ fn read_all_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } {
     out
 }
 
-fn tcp_roundtrip(port: u16, req: str, mut st: ApiState, mut srv: ApiServer, uid: u32) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+fn tcp_roundtrip(port: u16, req: str, mut st: ApiState, mut srv: ApiServer, uid: u32) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let cl = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return "" }
     std.sys.Fs.write_all(cl, std.bytes.of_str(req).view_of()) catch { _ => () }
     srv.pump(mut st, uid)
@@ -290,7 +290,7 @@ fn tcp_roundtrip(port: u16, req: str, mut st: ApiState, mut srv: ApiServer, uid:
 }
 
 test "healthz and webui are served over both UDS and loopback HTTP" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-webui-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }

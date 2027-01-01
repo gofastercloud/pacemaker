@@ -68,7 +68,7 @@ pub fn verify_created_uds(path: str) needs { std.sys.Fs } fails { TelltaleError 
 }
 
 /// Returns the bound TCP port of `raw_http_fd`, or `.None` on failure (never falls back to `0`).
-pub fn listener_local_port(raw_http_fd: i32) -> Option<u16> needs { std.sys.Net } {
+pub fn listener_local_port(raw_http_fd: i32) -> Option<u16> needs { std.sys.Net, std.os.Libc } {
     if raw_http_fd < 0 { return .None }
     let listener = std.os.from_raw(raw_http_fd)
     let res = try { std.sys.Net.local_port(listener)? }

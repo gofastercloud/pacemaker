@@ -66,7 +66,7 @@ test "http parsing and formatting" {
 }
 
 test "serve_conn answers over a socketpair and retains SSE streams" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let st = new_state(); let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
         std.sys.Fs.write_all(c, std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
@@ -90,7 +90,7 @@ test "serve_conn answers over a socketpair and retains SSE streams" {
 }
 
 test "uds listener is 0700 and same-uid clients are served" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-api-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
@@ -152,18 +152,32 @@ layer FailPairUnix: std.sys.Unix {
     fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
 }
 
-layer FailPeerUnix: std.sys.Unix {
+layer FailPeerUnix: std.sys.Unix needs { std.sys.Fs } {
     fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
     fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
     fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, path) }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPERM, "") }
-    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { (std.os.from_raw(-1), std.os.from_raw(-1)) }
-    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { (std.os.from_raw(-1), std.os.from_raw(-1)) }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        let .Some(a) = std.os.Fd.virtual(0u32) else { fail std.sys.io_of(std.os.EPERM, "") }
+        let .Some(b) = std.os.Fd.virtual(1u32) else {
+            let _ = std.sys.Fs.close(move a) catch { _ => () }
+            fail std.sys.io_of(std.os.EPERM, "")
+        }
+        (move a, move b)
+    }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        let .Some(a) = std.os.Fd.virtual(0u32) else { fail std.sys.io_of(std.os.EPERM, "") }
+        let .Some(b) = std.os.Fd.virtual(1u32) else {
+            let _ = std.sys.Fs.close(move a) catch { _ => () }
+            fail std.sys.io_of(std.os.EPERM, "")
+        }
+        (move a, move b)
+    }
     fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.EACCES, "") }
 }
 
 test "current_uid_checked fails closed and legacy current_uid never returns root 0" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let u = current_uid_checked() catch { _ => { assert(false); 0u32 } }
         assert(u != API_INVALID_UID)
         assert(current_uid() == u)
@@ -176,7 +190,7 @@ test "current_uid_checked fails closed and legacy current_uid never returns root
         assert((try { current_uid_checked()? }) is .Err(_))
         assert(current_uid() == API_INVALID_UID)
     }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-invalid-uid-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
@@ -200,7 +214,7 @@ test "uds owner/mode guard rejects symlinks, non-sockets, wrong mode, wrong uid,
     assert((try { check_uds_stat(.Other, 32768u16 + 448u16, 501u32, 501u32, "/s")? }) is .Err(_))
     assert((try { check_uds_stat(.Other, 49152u16 + 493u16, 501u32, 501u32, "/s")? }) is .Err(_))
     assert((try { check_uds_stat(.Other, 49152u16 + 448u16, 502u32, 501u32, "/s")? }) is .Err(_))
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let base = "/tmp/telltale-uds-guard-${pid}"
         let bad_file = "${base}.file"
@@ -253,7 +267,7 @@ test "loopback Host/Origin/Sec-Fetch-Site CSRF guard fails closed" {
     assert(check_loopback_csrf(std.bytes.of_str("GET /v1/metrics HTTP/1.1").view_of(), "GET", "/v1/metrics", .Some(9408u16)) is .Some(_))
     assert(check_loopback_csrf(std.bytes.of_str("GET /healthz HTTP/1.1").view_of(), "GET", "/healthz", .Some(9408u16)) is .None)
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         assert(listener_local_port(-1) is .None)
         let st = new_state(); let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         assert(http_roundtrip(mut st, mut srv, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9408\r\n\r\n", .None).starts_with("HTTP/1.1 403 Forbidden"))
@@ -287,7 +301,7 @@ test "api_read_request tracks raw byte lengths for non-UTF-8 bodies and enforces
     assert(parse_head_meta(std.bytes.of_str("POST / HTTP/1.1\r\nTransfer-Encoding: chunked").view_of()) is .None)
     assert(parse_head_meta(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3").view_of()) is .None)
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
         std.sys.Net.set_nonblocking(s, true) catch { _ => () }
         std.sys.Fs.write_all(c, pkt.view_of()) catch { _ => assert(false) }
@@ -340,7 +354,7 @@ test "GET /metrics serves Prometheus 0.0.4 exposition Content-Type header" {
     assert(err_wire.starts_with("HTTP/1.1 404 Not Found\r\n"))
     assert(err_wire.contains("Content-Type: application/json\r\n"))
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         let (c1, s1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
         std.sys.Fs.write_all(c1, std.bytes.of_str("GET /metrics HTTP/1.1\r\n\r\n").view_of()) catch { _ => assert(false) }
@@ -440,7 +454,7 @@ test "read_ingest_frame_bounded backs off on WouldBlock bounded by deadline" {
 
 test "pump_daemon_api bumps mutation_gen on mutating POST only and reuses accept_some" {
     assert(is_mutating_response("POST", 201u16) && is_mutating_response("DELETE", 200u16) && is_mutating_response("POST", 202u16) && !is_mutating_response("GET", 200u16) && !is_mutating_response("HEAD", 200u16) && !is_mutating_response("POST", 400u16))
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let path = "/tmp/telltale-mutgen-${std.sys.Process.pid()}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
         let srv = ApiServer.start(.Some(path.clone()), .None) catch { _ => { assert(false); return } }
@@ -453,7 +467,7 @@ test "pump_daemon_api bumps mutation_gen on mutating POST only and reuses accept
 }
 
 test "webui read-only loopback GET routes work without grants and fail closed with grants or bad CSRF" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let st = new_state()
         let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         let ok_hdr = "Host: 127.0.0.1:9408\r\n\r\n"

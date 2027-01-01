@@ -41,7 +41,7 @@ test "tailnet readonly webui principal is scoped to built-in telemetry only" {
     assert(!metric_visible_to("alpha_secret", p, .None))
     assert(!metric_visible_to("cpu", p, .None))
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let st = new_tailnet_test_state()
         let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         let hosts: Vec<str> = ["node.tail1234.ts.net:443"]
@@ -84,7 +84,7 @@ test "parse_head_meta rejects extra colon in Content-Length" {
 }
 
 test "ApiServer.start closes and unlinks uds when http listen fails" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let busy = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) catch { _ => { assert(false); return } }
         let port = std.sys.Net.local_port(busy) catch { _ => { let _ = std.sys.Fs.close(move busy) catch { _ => () }; assert(false); return } }
         let uds_path = "/tmp/telltale-w2b1-cleanup-${std.sys.Process.pid()}.sock"
@@ -125,7 +125,7 @@ test "create_snooze gates caller-supplied now and DELETE /v1/snooze/:fp URL-deco
 }
 
 test "dead SSE fds are pruned on idle pump and live idle SSE stays silent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let st = ApiState.new(MetricRegistry.with_defaults())
         let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         let (c_live, s_live) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
@@ -161,7 +161,7 @@ test "dead SSE fds are pruned on idle pump and live idle SSE stays silent" {
 }
 
 test "ApiServer.pump_with_hosts enforces allowlisted hosts and tailnet readonly flag" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let srv = ApiServer.start(.None, .Some(0u16)) catch { _ => { assert(false); return } }
         let .Some(port) = listener_local_port(srv.http) else {
             let _ = std.sys.Fs.close(std.os.from_raw(srv.http)) catch { _ => () }
@@ -200,7 +200,7 @@ test "ApiServer.pump_with_hosts enforces allowlisted hosts and tailnet readonly 
 }
 
 test "pump_daemon_api_with_hosts emits telltale.* metrics on private 0700 UDS when set and fails closed otherwise" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let sock = "/tmp/telltale-selfm-${pid}.sock"
         let loose = "/tmp/telltale-selfm-${pid}-loose.sock"

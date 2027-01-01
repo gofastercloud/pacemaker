@@ -160,7 +160,7 @@ pub fn MetricsServer.serve_conn(
 }
 
 /// Non-blocking accept pass serving up to 8 pending connections; platform series use a transient registry.
-pub fn MetricsServer.poll_once(mut srv: MetricsServer, exp: MetricsExporter) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn MetricsServer.poll_once(mut srv: MetricsServer, exp: MetricsExporter) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
     srv.poll_once_into(exp, mut reg)
 }
@@ -168,7 +168,7 @@ pub fn MetricsServer.poll_once(mut srv: MetricsServer, exp: MetricsExporter) -> 
 /// Like `poll_once`, but records platform gauges into the caller's `MetricRegistry` and renders them from it.
 /// Platform probes (cgroup, Apple GPU, thermal) are refreshed once per pass that accepts a client, before
 /// serving, so every scrape reads fresh values without spawning probes on idle ticks.
-pub fn MetricsServer.poll_once_into(mut srv: MetricsServer, exp: MetricsExporter, mut reg: MetricRegistry) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn MetricsServer.poll_once_into(mut srv: MetricsServer, exp: MetricsExporter, mut reg: MetricRegistry) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if srv.listener_fd < 0 { return 0u64 }
     let listener = std.os.from_raw(srv.listener_fd)
     let served = 0u64
@@ -190,7 +190,7 @@ pub fn MetricsServer.poll_once_into(mut srv: MetricsServer, exp: MetricsExporter
 }
 
 /// Closes the listening socket if open.
-pub fn MetricsServer.close(mut srv: MetricsServer) needs { std.sys.Net } {
+pub fn MetricsServer.close(mut srv: MetricsServer) needs { std.sys.Net, std.os.Libc } {
     if srv.listener_fd >= 0 {
         let fd = std.os.from_raw(srv.listener_fd)
         srv.listener_fd = -1

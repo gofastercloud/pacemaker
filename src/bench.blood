@@ -237,7 +237,7 @@ pub fn format_bench_json(results: [BenchSampleResult], cfg: BenchConfig, peak_rs
 }
 
 /// Entrypoint for `telltale bench`. Returns 0 on success, 1 on incomplete/failed e2e run, 2 on bad CLI args.
-pub fn bench_main(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, ProbeBackend } {
+pub fn bench_main(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, ProbeBackend, std.os.Libc } {
     let cfg = parse_bench_args(argv) catch {
         e => {
             std.sys.Stdio.eprintln("telltale bench: ${e.message}\n${bench_usage_text()}")

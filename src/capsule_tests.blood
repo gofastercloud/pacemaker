@@ -243,7 +243,7 @@ test "pressure runway calculation and domain-neutral SSE formatting and scoping"
 }
 
 test "GET /v1/capsule over HTTP and pressure SSE emission over /v1/events work end to end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let st = cap_state()
         let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
         let ts = std.sys.Clock.now()
@@ -312,7 +312,7 @@ test "build_capsule_for enforces CAPSULE_MAX_BYTES even with heavily escaped top
 }
 
 test "read_response_bounded enforces exact cap and rejects oversize replies" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         // 1. Exact-cap multi-chunk reply succeeds.
         let (r1, w1) = std.sys.Unix.pair() catch { _ => { assert(false); return } }
         std.sys.Fs.write_all(w1, std.bytes.of_str("0123456789").view_of()) catch { _ => assert(false) }

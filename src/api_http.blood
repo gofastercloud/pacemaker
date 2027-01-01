@@ -81,7 +81,7 @@ fn send_resp_and_close(move fd: std.os.Fd, resp: str) needs { std.sys.Fs, std.sy
 }
 
 /// Starts listeners. UDS is verified/created as a same-UID mode 0700 socket; HTTP binds 127.0.0.1 only.
-pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { TelltaleError } {
+pub fn ApiServer.start(uds_path: Option<str>, http_port: Option<u16>) -> ApiServer needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc } fails { TelltaleError } {
     let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
     if uds_path is .Some(p) {
         let my_uid = current_uid_checked()?
@@ -329,7 +329,7 @@ pub fn accept_some_with_hosts(
     expected_port: Option<u16>,
     allowed_hosts: [str],
     allow_tailnet_readonly_webui: bool,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let listener = std.os.from_raw(raw)
     let mutated = false
     for _i in 0..8u64 {
@@ -374,7 +374,7 @@ pub fn accept_some(
     check_uid: Option<u32>,
     is_http: bool,
     expected_port: Option<u16>,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let empty: Vec<str> = []
     accept_some_with_hosts(mut st, mut srv, raw, check_uid, is_http, expected_port, empty.view_of(), false)
 }
@@ -388,7 +388,7 @@ pub fn ApiServer.pump_with_hosts(
     my_uid: u32,
     allowed_hosts: [str],
     allow_tailnet_readonly_webui: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     st.record_clock(std.sys.Clock.now())
     let empty: Vec<str> = []
     if srv.uds >= 0 {
@@ -407,7 +407,7 @@ pub fn ApiServer.pump_with_hosts(
 }
 
 /// One non-blocking service cycle that accepts pending clients (same-UID only on UDS; CSRF-guarded on HTTP) then pushes SSE events.
-pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+pub fn ApiServer.pump(mut srv: ApiServer, mut st: ApiState, my_uid: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let empty: Vec<str> = []
     srv.pump_with_hosts(mut st, my_uid, empty.view_of(), false)
 }

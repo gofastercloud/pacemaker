@@ -1,7 +1,7 @@
 /// SSE lifecycle and UDS cleanup helpers split from `api_http.blood`.
 namespace telltale
 
-fn cleanup_uds(mut srv: ApiServer) needs { std.sys.Fs } {
+fn cleanup_uds(mut srv: ApiServer) needs { std.sys.Fs, std.os.Libc } {
     if srv.uds >= 0 {
         close_quiet(std.os.from_raw(srv.uds))
         srv.uds = -1
@@ -13,7 +13,7 @@ fn cleanup_uds(mut srv: ApiServer) needs { std.sys.Fs } {
 }
 
 /// Non-blockingly probes connected SSE sockets and closes/prunes any disconnected peers on idle ticks.
-pub fn prune_idle_sse(mut srv: ApiServer, mut st: ApiState) needs { std.sys.Fs, std.sys.Net } {
+pub fn prune_idle_sse(mut srv: ApiServer, mut st: ApiState) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     if srv.sse.is_empty() {
         return
     }
@@ -42,7 +42,7 @@ pub fn prune_idle_sse(mut srv: ApiServer, mut st: ApiState) needs { std.sys.Fs, 
     srv.sse = alive
 }
 
-fn flush_sse_events(mut srv: ApiServer, mut st: ApiState, evs: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+fn flush_sse_events(mut srv: ApiServer, mut st: ApiState, evs: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let alive: Vec<i32> = []
     for i in 0..srv.sse.len() {
         let raw_fd = srv.sse[i]

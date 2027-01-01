@@ -208,7 +208,7 @@ fn drain_tcp_response(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Net 
 
 /// Live 0700 UDS `POST /v1/ingest` HTTP/1.1 round-trip benchmark across `cfg.series` series.
 /// Counts ONLY HTTP 200 accepted responses in timed throughput/percentile population.
-pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let pid = std.sys.Process.pid()
     let sock_path = "/tmp/telltale-bench-${pid}-${std.sys.Clock.now()}.sock"
     let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
@@ -269,7 +269,7 @@ pub fn run_uds_ingest_e2e(cfg: BenchConfig) -> BenchSampleResult needs { std.sys
 
 /// Live `TelltaleEngine.step` host probe + loopback HTTP/1.1 `GET /metrics` scrape benchmark.
 /// Counts ONLY HTTP 200 ok scrapes in timed throughput/percentile population.
-pub fn run_host_step_scrape_e2e(cfg: BenchConfig) -> BenchSampleResult needs { ProbeBackend, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+pub fn run_host_step_scrape_e2e(cfg: BenchConfig) -> BenchSampleResult needs { ProbeBackend, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let pcfg = TelltaleConfig.defaults()
     pcfg.anomalies_only = true
     let engine = TelltaleEngine.new(pcfg)

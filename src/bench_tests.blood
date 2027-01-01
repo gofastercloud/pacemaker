@@ -109,7 +109,7 @@ test "formatters clearly separate in-process and e2e sections with caveats" {
 }
 
 test "run_micro_benchmarks executes all four honest microbenchmarks deterministically" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let cfg = BenchConfig.defaults()
         cfg.iters = 32u64
         cfg.series = 8u64
@@ -124,7 +124,7 @@ test "run_micro_benchmarks executes all four honest microbenchmarks deterministi
 }
 
 test "run_uds_ingest_e2e completes live 0700 UDS HTTP/1.1 round-trips with zero drops" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let cfg = BenchConfig.defaults()
         cfg.e2e_iters = 8u64
         cfg.series = 4u64
@@ -148,7 +148,7 @@ layer BenchMockProbe: ProbeBackend {
 }
 
 test "run_host_step_scrape_e2e and sample_peak_rss_kib succeed deterministically with mock probe" {
-    provide { std.sys.Host, BenchMockProbe } {
+    provide { std.sys.Host, std.os.Libc, BenchMockProbe } {
         let (rss, src) = sample_peak_rss_kib(0u64)
         assert(rss > 0u64 && !src.is_empty())
         let cfg = BenchConfig.defaults()

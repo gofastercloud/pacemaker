@@ -205,7 +205,7 @@ test "render_for_scrape appends the supplied platform body and drops it when emp
 }
 
 test "a served /metrics scrape carries the collected platform probe series" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let exp = MetricsExporter.new(4u64)
         let srv = MetricsServer.bind("127.0.0.1:0") catch {
             _ => {
@@ -238,7 +238,7 @@ test "a served /metrics scrape carries the collected platform probe series" {
 }
 
 test "poll_once_into records platform gauges into the caller's MetricRegistry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let exp = MetricsExporter.new(4u64)
         let srv = MetricsServer.bind("127.0.0.1:0") catch {
             _ => {
@@ -348,7 +348,7 @@ test "record_snapshot and MetricsExporter propagate proc_capacity and omit unava
 }
 
 test "SystemProbe proc_capacity enforces scope parity on live host" {
-    provide { std.sys.Host, SystemProbe } {
+    provide { std.sys.Host, std.os.Libc, SystemProbe } {
         let cfg = TelltaleConfig.defaults()
         let empty_snap = try { ProbeBackend.collect(cfg, 100u64)? }
         let .Ok(s0) = empty_snap else { assert(false); return }
@@ -411,7 +411,7 @@ test "PlatformProbeCache.is_stale handles cold start, TTL expiry, and clock roll
 }
 
 test "PlatformProbeCache.get_or_refresh returns cached snapshot when fresh and refreshes on expiry or rollback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let sentinel = PlatformSnapshot {
             gpu: .Some(GpuStat {
                 model: "sentinel-gpu",

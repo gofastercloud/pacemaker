@@ -392,7 +392,7 @@ pub fn IngestSocketServer.start(
 }
 
 /// Closes the listener fd and removes the socket path.
-pub fn IngestSocketServer.stop(mut srv: IngestSocketServer) needs { std.sys.Fs } {
+pub fn IngestSocketServer.stop(mut srv: IngestSocketServer) needs { std.sys.Fs, std.os.Libc } {
     if srv.listener_fd >= 0 {
         close_ingest_fd(std.os.from_raw(srv.listener_fd))
         srv.listener_fd = -1
@@ -431,7 +431,7 @@ pub fn IngestSocketServer.pump_once(
     mut eng: IngestEngine,
     mut reg: MetricRegistry,
     now_ns: u64,
-) -> IngestPumpReport needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+) -> IngestPumpReport needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let rep = IngestPumpReport { accepted: 0u64, rejected: 0u64, timed_out: 0u64, read_blocked: 0u64 }
     if srv.listener_fd < 0 { return rep }
     let listener = std.os.from_raw(srv.listener_fd)

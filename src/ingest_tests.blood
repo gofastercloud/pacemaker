@@ -106,7 +106,7 @@ test "ingest router validation and Prometheus /metrics exposition" {
 }
 
 test "POST /v1/ingest works non-blocking over 0700 UDS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-ingest-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
@@ -173,7 +173,7 @@ test "ingest defaults ts_ns == 0 to default_ts_ns and std.sys.Clock.now()" {
     let pts = reg.recent("app_def", [], 2u64)
     assert(pts.len() == 2u64 && pts[0].ts_ns == 777u64 && pts[1].ts_ns == 42u64)
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let eng2 = IngestEngine.with_defaults()
         let reg2 = MetricRegistry.with_defaults()
         assert(eng2.ingest_with_clock(mut reg2, IngestSample { name: "app_clk", labels: [], kind: .Gauge, value: 5.0, ts_ns: 0u64 }).accepted)
@@ -183,7 +183,7 @@ test "ingest defaults ts_ns == 0 to default_ts_ns and std.sys.Clock.now()" {
 }
 
 test "pump_daemon_api defaults omitted and zero POST /v1/ingest timestamps over UDS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-ingest-ts-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }

@@ -155,7 +155,7 @@ test "record_snapshot populates API registry with host metrics" {
 }
 
 test "api_setup returns disabled server when env vars are unset" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { std.sys.Env.Empty } {
             let srv = api_setup()?
             assert(srv.uds == -1 && srv.http == -1)
@@ -164,7 +164,7 @@ test "api_setup returns disabled server when env vars are unset" {
 }
 
 test "api_setup validates TELLTALE_API_HTTP_PORT and fails on invalid or out-of-range values" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set("TELLTALE_API_HTTP_PORT", "not-a-port")
             let bad_parse = try { api_setup()? }
@@ -183,7 +183,7 @@ test "api_setup validates TELLTALE_API_HTTP_PORT and fails on invalid or out-of-
 
 test "api_setup starts UDS listener when TELLTALE_API_UDS is set" {
     let sock_path = "/tmp/telltale-api-setup-test.sock"
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let _ = std.sys.Fs.remove(sock_path) catch { _ => () }
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set("TELLTALE_API_UDS", sock_path)
@@ -258,7 +258,7 @@ test "should_flush_events and pump_daemon_api skip collect_events on idle ticks 
     st.ingest.pending_events.push("{\"type\":\"ingest_anomaly\"}")
     assert(should_flush_events(gate, st, registry_sample_gen(st.registry)))
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-idle-gate-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
@@ -322,7 +322,7 @@ test "should_flush_events and pump_daemon_api skip collect_events on idle ticks 
 }
 
 test "pump_daemon_api runs a single accept_some batch on a dirty flush tick" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let pid = std.sys.Process.pid()
         let path = "/tmp/telltale-single-accept-${pid}.sock"
         let _ = std.sys.Fs.remove(path) catch { _ => () }
@@ -435,7 +435,7 @@ test "check_loopback_csrf_with_hosts allows exact Tailscale Serve authorities wh
     assert(check_loopback_csrf_with_hosts(std.bytes.of_str("GET /v1/metrics HTTP/1.1\r\nHost: mac-mini.tail1234.ts.net").view_of(), "GET", "/v1/metrics", .Some(9408u16), bad_raw) is .Some(_))
 }
 
-fn send_http_with_hosts(mut st: ApiState, req: str, hosts: [str], allow_ro: bool) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+fn send_http_with_hosts(mut st: ApiState, req: str, hosts: [str], allow_ro: bool) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
     let srv = ApiServer { uds: -1, http: -1, sse: [], uds_path: "" }
     let (c, s) = std.sys.Unix.pair() catch { _ => { assert(false); return "" } }
     std.sys.Fs.write_all(c, std.bytes.of_str(req).view_of()) catch { _ => assert(false) }
@@ -448,7 +448,7 @@ fn send_http_with_hosts(mut st: ApiState, req: str, hosts: [str], allow_ro: bool
 }
 
 test "api_setup and serve_http_conn_with_hosts honour TELLTALE_API_ALLOWED_HOSTS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set(API_ENV_ALLOWED_HOSTS, "*.ts.net:443")
             assert((try { api_setup()? }) is .Err(.InvalidConfig { .. }))
@@ -482,7 +482,7 @@ test "api_setup and serve_http_conn_with_hosts honour TELLTALE_API_ALLOWED_HOSTS
 }
 
 test "TELLTALE_API_TAILNET_READONLY_WEBUI allows opt-in read-only GETs and keeps mutations closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let hosts: Vec<str> = ["node.tail1234.ts.net:443"]; let empty: Vec<str> = []
         let st = ApiState.new(MetricRegistry.with_defaults())
         let grants: Vec<NamespaceGrant> = [NamespaceGrant { ns: "alpha", max_series: 2u64, can_read: true, can_write: false, uids: [], credential_hashes: [sha256_hex("tt_ro_tok")] }]

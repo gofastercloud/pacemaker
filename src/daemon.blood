@@ -114,7 +114,7 @@ pub fn format_compact_snapshot(s: SystemSnapshot) -> str {
 pub fn TelltaleEngine.step(
     mut engine: TelltaleEngine,
     now_ns: u64,
-) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { TelltaleError } {
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } fails { TelltaleError } {
     let reg = MetricRegistry.new(RegistryConfig { retention_secs: 1u64, sample_interval_ms: 1000u64, max_series: 10000u64 })
     engine.step_with_registry(now_ns, mut reg)?
 }
@@ -124,7 +124,7 @@ pub fn TelltaleEngine.step_with_registry(
     mut engine: TelltaleEngine,
     now_ns: u64,
     mut reg: MetricRegistry,
-) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { TelltaleError } {
+) -> StepResult needs { ProbeBackend, EventSink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc } fails { TelltaleError } {
     // Initialize metrics server BEFORE mutating ring/exporter; sets metrics_init only on success.
     if !engine.metrics_init {
         engine.init_metrics()?
